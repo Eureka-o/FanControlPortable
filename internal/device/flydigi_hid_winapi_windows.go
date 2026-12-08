@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -33,11 +34,17 @@ var (
 )
 
 type flyDigiHIDDevice struct {
-	handle    windows.Handle
-	usb       *blackSharkUSBDevice
-	path      string
-	vendorID  uint16
-	productID uint16
+	handle      windows.Handle
+	usb         *blackSharkUSBDevice
+	path        string
+	vendorID    uint16
+	productID   uint16
+	readEvent   windows.Handle
+	stopMu      sync.Mutex
+	stopEvent   windows.Handle
+	readBuf     [hidLightReportLen]byte
+	readOver    windows.Overlapped
+	readPending bool
 }
 
 type flyDigiHIDCandidate struct {
@@ -207,7 +214,24 @@ func openHIDPath(path string) (*flyDigiHIDDevice, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &flyDigiHIDDevice{handle: handle, path: path}, nil
+	stopEvent, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	return &flyDigiHIDDevice{handle: handle, path: path, stopEvent: stopEvent}, nil
+}
+
+func (d *flyDigiHIDDevice) InterruptRead() {
+	if d == nil {
+		return
+	}
+	d.stopMu.Lock()
+	ev := d.stopEvent
+	if ev != 0 {
+		_ = windows.SetEvent(ev)
+	}
+	d.stopMu.Unlock()
 }
 
 func (d *flyDigiHIDDevice) Close() error {
@@ -218,6 +242,17 @@ func (d *flyDigiHIDDevice) Close() error {
 		err := d.usb.close()
 		d.usb = nil
 		return err
+	}
+	d.cancelPendingRead()
+	d.stopMu.Lock()
+	if d.stopEvent != 0 {
+		_ = windows.CloseHandle(d.stopEvent)
+		d.stopEvent = 0
+	}
+	d.stopMu.Unlock()
+	if d.readEvent != 0 {
+		_ = windows.CloseHandle(d.readEvent)
+		d.readEvent = 0
 	}
 	if d.handle == 0 || d.handle == windows.InvalidHandle {
 		return nil
@@ -252,6 +287,9 @@ func (d *flyDigiHIDDevice) WriteReport(report []byte, timeout time.Duration) err
 	if err := d.writeFileReport(report, timeout); err == nil {
 		return nil
 	} else {
+		if isFlyDigiHIDDisconnectError(err) {
+			return fmt.Errorf("flydigi hid write failed (WriteFile: %w)", err)
+		}
 		failures = append(failures, fmt.Sprintf("WriteFile: %v", err))
 	}
 	if err := d.setOutputReport(report); err == nil {
@@ -291,7 +329,7 @@ func (d *flyDigiHIDDevice) writeFileReport(report []byte, timeout time.Duration)
 	if err == nil {
 		return nil
 	}
-	return waitOverlapped(d.handle, &ov, &done, timeout, false)
+	return waitWriteOverlapped(d.handle, &ov, &done, timeout)
 }
 
 func (d *flyDigiHIDDevice) setOutputReport(report []byte) error {
@@ -324,36 +362,95 @@ func (d *flyDigiHIDDevice) ReadReport(timeout time.Duration) ([]byte, error) {
 		return nil, fmt.Errorf("hid device is not open")
 	}
 
-	buf := make([]byte, hidLightReportLen)
-	event, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer windows.CloseHandle(event)
-
-	ov := windows.Overlapped{HEvent: event}
-	var done uint32
-	err = windows.ReadFile(d.handle, buf, &done, &ov)
-	if err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
-		return nil, err
-	}
-	if err != nil {
-		if err := waitOverlapped(d.handle, &ov, &done, timeout, true); err != nil {
+	if d.readEvent == 0 {
+		event, err := windows.CreateEvent(nil, 1, 0, nil)
+		if err != nil {
 			return nil, err
 		}
+		d.readEvent = event
 	}
-	return buf[:done], nil
+
+	if !d.readPending {
+		if err := windows.ResetEvent(d.readEvent); err != nil {
+			return nil, err
+		}
+		d.readOver = windows.Overlapped{HEvent: d.readEvent}
+		var done uint32
+		err := windows.ReadFile(d.handle, d.readBuf[:], &done, &d.readOver)
+		if err == nil {
+			out := make([]byte, done)
+			copy(out, d.readBuf[:done])
+			return out, nil
+		}
+		if !errors.Is(err, windows.ERROR_IO_PENDING) {
+			return nil, err
+		}
+		d.readPending = true
+	}
+
+	ms := overlappedTimeoutMillis(timeout)
+	var (
+		waitRes uint32
+		err     error
+	)
+	if d.stopEvent != 0 {
+		waitRes, err = windows.WaitForMultipleObjects([]windows.Handle{d.readEvent, d.stopEvent}, false, ms)
+	} else {
+		waitRes, err = windows.WaitForSingleObject(d.readEvent, ms)
+	}
+	if err != nil {
+		d.cancelPendingRead()
+		return nil, err
+	}
+	switch waitRes {
+	case waitObject0:
+		d.readPending = false
+		var done uint32
+		if err := windows.GetOverlappedResult(d.handle, &d.readOver, &done, false); err != nil {
+			return nil, err
+		}
+		out := make([]byte, done)
+		copy(out, d.readBuf[:done])
+		return out, nil
+	case waitObject0 + 1:
+		d.cancelPendingRead()
+		return nil, errFlyDigiHIDTimeout
+	case waitTimeout:
+		// 保持单次重叠 ReadFile 常驻，避免每 500ms 反复 CancelIoEx 造成蓝牙 HID IRP 抖动。
+		return nil, errFlyDigiHIDTimeout
+	case waitFailed:
+		lastErr := windows.GetLastError()
+		d.cancelPendingRead()
+		return nil, lastErr
+	default:
+		d.cancelPendingRead()
+		return nil, fmt.Errorf("unexpected overlapped wait result 0x%X", waitRes)
+	}
 }
 
-func waitOverlapped(handle windows.Handle, ov *windows.Overlapped, done *uint32, timeout time.Duration, read bool) error {
+func (d *flyDigiHIDDevice) cancelPendingRead() {
+	if d == nil || !d.readPending || d.handle == 0 || d.handle == windows.InvalidHandle {
+		return
+	}
+	_ = windows.CancelIoEx(d.handle, &d.readOver)
+	var done uint32
+	_ = windows.GetOverlappedResult(d.handle, &d.readOver, &done, true)
+	d.readPending = false
+}
+
+func overlappedTimeoutMillis(timeout time.Duration) uint32 {
 	if timeout <= 0 {
 		timeout = 500 * time.Millisecond
 	}
 	ms := uint32(timeout / time.Millisecond)
 	if ms == 0 {
-		ms = 1
+		return 1
 	}
-	event, err := windows.WaitForSingleObject(ov.HEvent, ms)
+	return ms
+}
+
+func waitWriteOverlapped(handle windows.Handle, ov *windows.Overlapped, done *uint32, timeout time.Duration) error {
+	event, err := windows.WaitForSingleObject(ov.HEvent, overlappedTimeoutMillis(timeout))
 	if err != nil {
 		return err
 	}
@@ -363,9 +460,6 @@ func waitOverlapped(handle windows.Handle, ov *windows.Overlapped, done *uint32,
 	case waitTimeout:
 		_ = windows.CancelIoEx(handle, ov)
 		_ = windows.GetOverlappedResult(handle, ov, done, true)
-		if read {
-			return errFlyDigiHIDTimeout
-		}
 		return fmt.Errorf("hid write timeout")
 	case waitFailed:
 		_ = windows.CancelIoEx(handle, ov)

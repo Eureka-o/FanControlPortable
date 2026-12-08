@@ -3,6 +3,7 @@ package coreapp
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/deviceprofiles"
@@ -22,8 +23,45 @@ func (f deviceConnectionFlow) enterPhase(phase int32) func() {
 	if f.app == nil {
 		return func() {}
 	}
-	previous := f.app.connectionPhase.Swap(phase)
-	return func() { f.app.connectionPhase.Store(previous) }
+	f.app.phaseMutex.Lock()
+	switch phase {
+	case deviceConnectionPhaseDiscovering:
+		f.app.discoveringPhaseCount++
+	case deviceConnectionPhaseConnecting:
+		f.app.connectingPhaseCount++
+	}
+	f.app.updateConnectionPhaseLocked()
+	f.app.phaseMutex.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			f.app.phaseMutex.Lock()
+			switch phase {
+			case deviceConnectionPhaseDiscovering:
+				if f.app.discoveringPhaseCount > 0 {
+					f.app.discoveringPhaseCount--
+				}
+			case deviceConnectionPhaseConnecting:
+				if f.app.connectingPhaseCount > 0 {
+					f.app.connectingPhaseCount--
+				}
+			}
+			f.app.updateConnectionPhaseLocked()
+			f.app.phaseMutex.Unlock()
+		})
+	}
+}
+
+func (a *CoreApp) updateConnectionPhaseLocked() {
+	switch {
+	case a.connectingPhaseCount > 0:
+		a.connectionPhase.Store(deviceConnectionPhaseConnecting)
+	case a.discoveringPhaseCount > 0:
+		a.connectionPhase.Store(deviceConnectionPhaseDiscovering)
+	default:
+		a.connectionPhase.Store(deviceConnectionPhaseNone)
+	}
 }
 
 func (f deviceConnectionFlow) setRuntimeConnected() {
@@ -33,6 +71,7 @@ func (f deviceConnectionFlow) setRuntimeConnected() {
 	f.app.mutex.Unlock()
 	f.app.connectionFlights.record(connectionFlightEvent{Stage: connectionFlightStageConnected})
 	f.app.wakeSceneLoop()
+	f.app.wakeBlackSharkHostFx()
 }
 
 func (f deviceConnectionFlow) setRuntimeReady(settings *types.DeviceSettings) {
@@ -42,6 +81,7 @@ func (f deviceConnectionFlow) setRuntimeReady(settings *types.DeviceSettings) {
 	f.app.mutex.Unlock()
 	f.app.connectionFlights.record(connectionFlightEvent{Stage: connectionFlightStageReady})
 	f.app.wakeSceneLoop()
+	f.app.wakeBlackSharkHostFx()
 }
 
 func (f deviceConnectionFlow) setRuntimeDisconnected(reason string) bool {
@@ -53,6 +93,7 @@ func (f deviceConnectionFlow) setRuntimeDisconnected(reason string) bool {
 	f.app.lastPublishedFanData = nil
 	f.app.mutex.Unlock()
 	f.app.connectionFlights.record(connectionFlightEvent{Stage: connectionFlightStageDisconnected, Reason: reason})
+	f.app.wakeBlackSharkHostFx()
 	return wasConnected
 }
 

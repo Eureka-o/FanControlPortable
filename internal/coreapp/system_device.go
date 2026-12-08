@@ -181,7 +181,17 @@ func (a *CoreApp) onDeviceDisconnect() {
 		return
 	}
 
-	a.requestReconnect("device-disconnect", nil)
+	a.requestReconnect("device-disconnect", deviceDisconnectReconnectDelays())
+}
+
+func deviceDisconnectReconnectDelays() []time.Duration {
+	return []time.Duration{
+		400 * time.Millisecond,
+		2 * time.Second,
+		5 * time.Second,
+		10 * time.Second,
+		30 * time.Second,
+	}
 }
 
 func defaultReconnectDelays() []time.Duration {
@@ -395,7 +405,7 @@ func reconnectReasonPriority(reason string) int32 {
 	switch reason {
 	case "monitor-only-disabled":
 		return 100
-	case "blackshark-usb-arrival", "hid-interface-arrival", "ble-interface-arrival":
+	case "blackshark-usb-arrival", "blackshark-usb-takeover", "hid-interface-arrival", "ble-interface-arrival":
 		return 90
 	case "system-resume":
 		return 80
@@ -500,6 +510,9 @@ func (a *CoreApp) runReconnectLoopWithWake(
 			a.logDebug("系统进入挂起状态，停止重连流程: %s", reason)
 			return
 		}
+		if a.monitorOnlyActive() {
+			return
+		}
 
 		// 再次检查连接状态
 		a.mutex.RLock()
@@ -557,28 +570,38 @@ func (a *CoreApp) runReconnectLoopWithWake(
 }
 
 func (a *CoreApp) completeReconnectAttempt(ctx context.Context, generation uint64, result reconnectAttemptResult, caller string) (bool, bool) {
-	current := false
-	connected := false
-	func() {
-		a.reconnectMutex.Lock()
-		defer a.reconnectMutex.Unlock()
-		current = ctx.Err() == nil &&
-			a.reconnectGeneration == generation &&
-			!a.autoReconnectSuppressed.Load() &&
-			!a.systemSuspended.Load()
-		if current && result.connected {
-			connected = result.isConnected == nil || result.isConnected()
-			if connected && !result.alreadyConnected {
-				a.finishSuccessfulDeviceConnection(result.deviceInfo, caller)
-			}
-		} else if result.connected {
-			if result.disconnect != nil {
-				result.disconnect()
-			}
+	// 单独串行化提交与过时重连清理，保证旧 generation 清理完后新 generation 再提交，
+	// 同时避免在 reconnectMutex 下做慢 I/O 或触发 onDeviceDisconnect → requestReconnect 锁重入。
+	a.reconnectCommitMu.Lock()
+	defer a.reconnectCommitMu.Unlock()
+
+	a.reconnectMutex.Lock()
+	current := ctx.Err() == nil &&
+		a.reconnectGeneration == generation &&
+		!a.autoReconnectSuppressed.Load() &&
+		!a.systemSuspended.Load() &&
+		!a.monitorOnlyActive()
+	a.reconnectMutex.Unlock()
+
+	if current && result.connected {
+		connected := result.isConnected == nil || result.isConnected()
+		if connected && !result.alreadyConnected {
+			a.finishSuccessfulDeviceConnection(result.deviceInfo, caller)
+		}
+		return true, connected
+	}
+
+	if result.connected {
+		if result.disconnect != nil {
+			result.disconnect()
+		}
+		stillConnected := (result.isConnected != nil && result.isConnected()) ||
+			(a.deviceManager != nil && a.deviceManager.IsConnected())
+		if !stillConnected {
 			newDeviceConnectionFlow(a).setRuntimeDisconnected("stale-reconnect")
 		}
-	}()
-	return current, connected
+	}
+	return current, false
 }
 
 func waitForReconnectDelay(ctx context.Context, delay time.Duration) bool {
@@ -1007,8 +1030,25 @@ func (a *CoreApp) onBlackSharkUSBArrival(devicePath string) {
 	if !a.deviceManager.BlackSharkUSBInterfacePresent() {
 		return
 	}
-	a.logInfo("黑鲨：USB 接口到达，重连以切到 USB（原走 BLE）: %s", devicePath)
-	a.requestReconnect("blackshark-usb-arrival", []time.Duration{0})
+	a.takeOverBlackSharkUSB("blackshark-usb-arrival", "黑鲨：USB 接口到达，切换至 USB（原走 BLE）: "+devicePath)
+}
+
+func (a *CoreApp) takeOverBlackSharkUSB(reason, logMsg string) {
+	if a == nil {
+		return
+	}
+	a.safeGo("blackshark-usb-takeover@"+reason, func() {
+		a.connectMutex.Lock()
+		if !a.blackSharkShouldTakeOverUSB() || !a.deviceManager.BlackSharkUSBInterfacePresent() {
+			a.connectMutex.Unlock()
+			return
+		}
+		a.logInfo("%s", logMsg)
+		newDeviceConnectionFlow(a).disconnectForSwitch()
+		a.connectMutex.Unlock()
+
+		a.requestReconnect(reason, []time.Duration{0})
+	})
 }
 
 // triggerResumeRecovery 以节流方式触发唤醒恢复，避免电源事件与基于时间间隔的检测重复执行。
@@ -1026,6 +1066,7 @@ func (a *CoreApp) triggerResumeRecovery(source string, gap time.Duration, forceR
 	atomic.StoreInt64(&a.lastResumeRecoveryUnix, nowUnix)
 
 	a.safeGo("systemResumeRecovery@"+source, func() {
+		defer a.wakeSceneLoop()
 		defer a.resumeRecoveryRunning.Store(false)
 		a.handleSystemResume(source, gap, forceReconnect)
 	})
@@ -1349,14 +1390,17 @@ func (a *CoreApp) GetDeviceStatus() map[string]any {
 	smartControlDecision := a.getSmartControlDecision()
 	if !snapshot.Connected {
 		return map[string]any{
-			"connected":            false,
-			"monitorOnly":          a.monitorOnlyActive(),
-			"monitoring":           monitoring,
-			"currentData":          nil,
-			"temperature":          currentTemp,
-			"runtime":              snapshot.Runtime,
-			"connectionFlight":     connectionFlight,
-			"smartControlDecision": smartControlDecision,
+			"connected":              false,
+			"monitorOnly":            a.monitorOnlyActive(),
+			"monitorOnlySession":     a.monitorOnlySessionActive(),
+			"monitorOnlyBatteryAuto": a.batteryAutoMonitorOnly.Load(),
+			"onBattery":              a.onBatteryPower.Load(),
+			"monitoring":             monitoring,
+			"currentData":            nil,
+			"temperature":            currentTemp,
+			"runtime":                snapshot.Runtime,
+			"connectionFlight":       connectionFlight,
+			"smartControlDecision":   smartControlDecision,
 		}
 	}
 
@@ -1366,9 +1410,12 @@ func (a *CoreApp) GetDeviceStatus() map[string]any {
 	}
 
 	return map[string]any{
-		"connected":            true,
-		"monitorOnly":          a.monitorOnlyActive(),
-		"monitoring":           monitoring,
+		"connected":              true,
+		"monitorOnly":            a.monitorOnlyActive(),
+		"monitorOnlySession":     a.monitorOnlySessionActive(),
+		"monitorOnlyBatteryAuto": a.batteryAutoMonitorOnly.Load(),
+		"onBattery":              a.onBatteryPower.Load(),
+		"monitoring":             monitoring,
 		"currentData":          snapshot.CurrentData,
 		"temperature":          currentTemp,
 		"productId":            productIDHex,

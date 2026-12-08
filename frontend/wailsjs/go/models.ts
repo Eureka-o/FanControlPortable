@@ -1861,6 +1861,7 @@ export namespace types {
 	    gpuPowerSpoofOffsetWatts: number;
 	    windowsAutoStart: boolean;
 	    monitorOnly: boolean;
+	    batteryMonitorOnlyMode: string;
 	    themeMode: string;
 	    windowBlur: string;
 	    smartStartStop: string;
@@ -1946,6 +1947,7 @@ export namespace types {
 	        this.gpuPowerSpoofOffsetWatts = source["gpuPowerSpoofOffsetWatts"];
 	        this.windowsAutoStart = source["windowsAutoStart"];
 	        this.monitorOnly = source["monitorOnly"];
+	        this.batteryMonitorOnlyMode = source["batteryMonitorOnlyMode"];
 	        this.themeMode = source["themeMode"];
 	        this.windowBlur = source["windowBlur"];
 	        this.smartStartStop = source["smartStartStop"];

@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"context"
 	"errors"
 	"io"
 	"strings"
@@ -99,6 +100,50 @@ func TestSendCommandUnsafeSharesSingleDeadline(t *testing.T) {
 	}
 	if elapsed > 2700*time.Millisecond {
 		t.Fatalf("sendCommandUnsafe() elapsed = %s, want shared <=2s deadline (got write+read double timeout)", elapsed)
+	}
+}
+
+func TestWaitForReadyHonorsContextCancellationAndStopClearsStarting(t *testing.T) {
+	m := NewManager(testLogger{})
+	ctx, cancel := context.WithCancel(context.Background())
+	lineCh := make(chan string)
+
+	started := time.Now()
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+	}()
+	err := m.waitForReady(ctx, lineCh, 5*time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitForReady() err = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("waitForReady() did not abort promptly on cancel: %s", elapsed)
+	}
+
+	// Simulate an in-flight start cancelled by Stop().
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	startDone := make(chan struct{})
+	m.startMu.Lock()
+	m.startGen = 1
+	m.starting.Store(true)
+	m.startCancel = stopCancel
+	m.startDone = startDone
+	m.startMu.Unlock()
+	go func() {
+		<-stopCtx.Done()
+		close(startDone)
+	}()
+
+	m.Stop()
+	if m.IsStarting() {
+		t.Fatal("Stop() left starting=true")
+	}
+	m.mutex.Lock()
+	state := m.state
+	m.mutex.Unlock()
+	if state != BridgeStateStopped {
+		t.Fatalf("state after Stop() = %q, want %q", state, BridgeStateStopped)
 	}
 }
 

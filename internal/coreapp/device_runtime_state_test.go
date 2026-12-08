@@ -123,6 +123,28 @@ func TestDeviceConnectionFlowPhaseScopeRestoresNestedPhase(t *testing.T) {
 	}
 }
 
+func TestDeviceConnectionFlowPhaseScopeHandlesOverlappingAndIdempotentLeaves(t *testing.T) {
+	app := &CoreApp{}
+	flow := newDeviceConnectionFlow(app)
+
+	leaveDiscovery := flow.enterPhase(deviceConnectionPhaseDiscovering)
+	leaveConnecting := flow.enterPhase(deviceConnectionPhaseConnecting)
+	if got := app.connectionPhase.Load(); got != deviceConnectionPhaseConnecting {
+		t.Fatalf("overlapping phase = %d, want %d", got, deviceConnectionPhaseConnecting)
+	}
+	// Outer scope finishes before inner scope; connecting must remain active and not leak discovery.
+	leaveDiscovery()
+	leaveDiscovery() // idempotent
+	if got := app.connectionPhase.Load(); got != deviceConnectionPhaseConnecting {
+		t.Fatalf("after outer leave phase = %d, want %d", got, deviceConnectionPhaseConnecting)
+	}
+	leaveConnecting()
+	leaveConnecting() // idempotent
+	if got := app.connectionPhase.Load(); got != deviceConnectionPhaseNone {
+		t.Fatalf("after all leaves phase = %d, want %d", got, deviceConnectionPhaseNone)
+	}
+}
+
 func TestDeviceRuntimeSnapshotRejectsStaleCoreConnection(t *testing.T) {
 	app := newDeviceProfileTestApp(t, types.GetDefaultConfig(false))
 	app.isConnected = true

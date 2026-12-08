@@ -809,3 +809,142 @@ func TestCoreAppIsMemoryReleaseBusy(t *testing.T) {
 		t.Fatal("expired bulk device op guard should no longer block memory release")
 	}
 }
+
+func TestApplyStartupBatteryMonitorOnly(t *testing.T) {
+	// Default autostart mode: autostart on battery enables single-session monitor-only without persisting.
+	autoBattery := &CoreApp{isAutoStartLaunch: true}
+	if !autoBattery.applyStartupBatteryMonitorOnly(false, types.BatteryMonitorOnlyAutoStart, true) {
+		t.Fatal("expected autostart on battery to activate session monitor-only")
+	}
+	if !autoBattery.sessionMonitorOnly.Load() || !autoBattery.batteryAutoMonitorOnly.Load() || !autoBattery.onBatteryPower.Load() {
+		t.Fatal("autostart battery flags were not set")
+	}
+	if !autoBattery.monitorOnlySessionActive() {
+		t.Fatal("monitorOnlySessionActive() should be true for battery autostart")
+	}
+
+	// Default autostart mode: manual launch (or restart) on battery must NOT re-enter battery monitor-only.
+	manualBattery := &CoreApp{isAutoStartLaunch: false}
+	if manualBattery.applyStartupBatteryMonitorOnly(false, types.BatteryMonitorOnlyAutoStart, true) {
+		t.Fatal("manual launch/restart on battery must not auto-enable monitor-only in autostart mode")
+	}
+	if manualBattery.sessionMonitorOnly.Load() || manualBattery.batteryAutoMonitorOnly.Load() {
+		t.Fatal("manual launch/restart should stay out of session monitor-only")
+	}
+	if !manualBattery.onBatteryPower.Load() {
+		t.Fatal("manual launch on battery should still track onBatteryPower for power savings")
+	}
+
+	// Every-startup mode: manual launch on battery enters single-session monitor-only unless explicitly skipped.
+	startupBattery := &CoreApp{isAutoStartLaunch: false}
+	if !startupBattery.applyStartupBatteryMonitorOnly(false, types.BatteryMonitorOnlyStartup, true) {
+		t.Fatal("startup mode on battery should activate session monitor-only on manual launch")
+	}
+	if !startupBattery.sessionMonitorOnly.Load() || !startupBattery.batteryAutoMonitorOnly.Load() {
+		t.Fatal("startup mode battery flags were not set")
+	}
+
+	skippedStartup := &CoreApp{isAutoStartLaunch: false}
+	skippedStartup.SetSkipBatteryAutoMonitorOnly(true)
+	if skippedStartup.applyStartupBatteryMonitorOnly(false, types.BatteryMonitorOnlyStartup, true) {
+		t.Fatal("explicit skip flag must prevent re-entering battery monitor-only when exiting from Home")
+	}
+
+	// Off mode: autostart on battery stays in normal mode.
+	offBattery := &CoreApp{isAutoStartLaunch: true}
+	if offBattery.applyStartupBatteryMonitorOnly(false, types.BatteryMonitorOnlyOff, true) {
+		t.Fatal("off mode must not auto-enable monitor-only on battery")
+	}
+
+	// Autostart on AC must NOT enable monitor-only.
+	autoAC := &CoreApp{isAutoStartLaunch: true}
+	if autoAC.applyStartupBatteryMonitorOnly(false, types.BatteryMonitorOnlyAutoStart, false) || autoAC.sessionMonitorOnly.Load() {
+		t.Fatal("autostart on AC should not enable session monitor-only")
+	}
+
+	// Persisted monitor-only should not be reported as temporary session-only.
+	persisted := &CoreApp{isAutoStartLaunch: true}
+	if persisted.applyStartupBatteryMonitorOnly(true, types.BatteryMonitorOnlyAutoStart, true) || persisted.sessionMonitorOnly.Load() {
+		t.Fatal("persisted monitor-only should not mark temporary battery session flag")
+	}
+}
+
+func TestHealthCheckAndMemoryReleaseBatteryIntervals(t *testing.T) {
+	if got := healthCheckInterval(true, true, false); got != healthCheckIntervalBatteryIdle {
+		t.Fatalf("healthCheckInterval(battery, monitorOnly, headless) = %v, want %v", got, healthCheckIntervalBatteryIdle)
+	}
+	if got := healthCheckInterval(true, true, true); got != healthCheckIntervalNormal {
+		t.Fatalf("healthCheckInterval(battery, monitorOnly, foreground) = %v, want %v", got, healthCheckIntervalNormal)
+	}
+	if got := healthCheckInterval(true, false, false); got != healthCheckIntervalNormal {
+		t.Fatalf("healthCheckInterval(battery, activeDevice, headless) = %v, want %v", got, healthCheckIntervalNormal)
+	}
+	if got := healthCheckInterval(false, true, false); got != healthCheckIntervalNormal {
+		t.Fatalf("healthCheckInterval(AC, monitorOnly, headless) = %v, want %v", got, healthCheckIntervalNormal)
+	}
+
+	if got := corePeriodicMemoryReleaseInterval(true, false); got != periodicMemoryReleaseIntervalBattery {
+		t.Fatalf("corePeriodicMemoryReleaseInterval(battery, headless) = %v, want %v", got, periodicMemoryReleaseIntervalBattery)
+	}
+	if got := corePeriodicMemoryReleaseInterval(true, true); got != periodicMemoryReleaseInterval {
+		t.Fatalf("corePeriodicMemoryReleaseInterval(battery, foreground) = %v, want %v", got, periodicMemoryReleaseInterval)
+	}
+	if got := corePeriodicMemoryReleaseInterval(false, false); got != periodicMemoryReleaseInterval {
+		t.Fatalf("corePeriodicMemoryReleaseInterval(AC, headless) = %v, want %v", got, periodicMemoryReleaseInterval)
+	}
+
+	app := &CoreApp{}
+	app.syncPowerEconomyState(true)
+	if !app.ecoQoSApplied.Load() {
+		t.Fatal("syncPowerEconomyState(true) should enable EcoQoS on battery even outside monitor-only")
+	}
+	app.syncPowerEconomyState(false)
+	if app.ecoQoSApplied.Load() {
+		t.Fatal("syncPowerEconomyState(false) should restore normal QoS on AC")
+	}
+}
+
+func TestBatteryIdleSamplingIntervalCappedAtThreeSeconds(t *testing.T) {
+	if idleTemperatureMonitorInterval > 3*time.Second {
+		t.Fatalf("idleTemperatureMonitorInterval = %v, want <= 3s", idleTemperatureMonitorInterval)
+	}
+	if got := monitorOnlySamplingInterval(activeTemperatureMonitorInterval(1, false, false), true); got > 3*time.Second {
+		t.Fatalf("background monitor-only sampling interval = %v, want <= 3s", got)
+	}
+}
+
+func TestBuildMonitoringTemperatureSelectionProtectsGpuOnBattery(t *testing.T) {
+	app := &CoreApp{}
+	app.onBatteryPower.Store(true)
+
+	sel, _ := app.buildMonitoringTemperatureSelection(types.TemperatureSelection{
+		GpuReadMode:           types.GPUReadModeAuto,
+		GpuLowPowerProtection: false,
+	}, true)
+	if !sel.GpuLowPowerProtection {
+		t.Fatal("auto GPU mode on battery should enforce GpuLowPowerProtection")
+	}
+	if !sel.LowPowerMode {
+		t.Fatal("on battery should mark TemperatureSelection.LowPowerMode=true")
+	}
+
+	forced, _ := app.buildMonitoringTemperatureSelection(types.TemperatureSelection{
+		GpuReadMode:           types.GPUReadModeAlways,
+		GpuLowPowerProtection: false,
+	}, true)
+	if forced.GpuLowPowerProtection {
+		t.Fatal("explicit always GPU mode should respect user override")
+	}
+	if !forced.LowPowerMode {
+		t.Fatal("explicit always GPU mode on battery should still forward LowPowerMode=true")
+	}
+
+	app.onBatteryPower.Store(false)
+	acSel, _ := app.buildMonitoringTemperatureSelection(types.TemperatureSelection{
+		GpuReadMode:           types.GPUReadModeAuto,
+		GpuLowPowerProtection: true,
+	}, true)
+	if acSel.LowPowerMode {
+		t.Fatal("on AC should mark TemperatureSelection.LowPowerMode=false")
+	}
+}

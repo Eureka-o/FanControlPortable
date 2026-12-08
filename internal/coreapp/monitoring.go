@@ -9,6 +9,7 @@ import (
 
 	"github.com/Eureka-o/FanControlPortable/internal/bridge"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
+	"github.com/Eureka-o/FanControlPortable/internal/powernotify"
 	"github.com/Eureka-o/FanControlPortable/internal/smartcontrol"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 )
@@ -18,6 +19,19 @@ const (
 	idleGpuBridgeRecycleDelay          = 2 * time.Minute
 	idleGpuBridgeRecycleCooldown       = 5 * time.Minute
 )
+
+func (a *CoreApp) buildMonitoringTemperatureSelection(base types.TemperatureSelection, hasClients bool) (types.TemperatureSelection, bool) {
+	wantSensorLists := hasClients && a.isSensorCatalogActive()
+	selection := base
+	selection.OmitSensorLists = !wantSensorLists
+	selection.ForcePollGpu = wantSensorLists && a.isGpuSensorProbeActive()
+	onBattery := a.onBatteryPower.Load()
+	selection.LowPowerMode = onBattery
+	if onBattery && selection.GpuReadMode != types.GPUReadModeAlways {
+		selection.GpuLowPowerProtection = true
+	}
+	return selection, wantSensorLists
+}
 
 func shouldRecycleIdleGpuBridge(
 	temp types.TemperatureData,
@@ -122,18 +136,23 @@ const curveFollowingWorkModeLabel = "自动模式(实时转速)"
 const smartControlLearningSaveInterval = 2 * time.Minute
 
 // idleTemperatureMonitorInterval 是后台空闲（无 GUI 连接且未开启智能控温）时的温度采样间隔下限。
-// 此时温度读取仅用于托盘提示与历史记录，放慢采样可降低桥接传感器扫描带来的后台 CPU 占用。
-const idleTemperatureMonitorInterval = 5 * time.Second
+// 控制在 3s 以内以保证后台历史数据记录精度，同时避免 1s 高频唤醒。
+const idleTemperatureMonitorInterval = 3 * time.Second
 
 const monitorOnlyTemperatureInterval = 2 * time.Second
+
+// batteryAutostartTempDefer 电池开机自启动仅监控时延迟启动温度桥接，避开登录期 CPU/磁盘尖峰；
+// 若用户提前打开前台窗口，会立即结束等待并读取温度，启动后仍保持 ≤3s 后台采样记录。
+const batteryAutostartTempDefer = 8 * time.Second
 
 const (
 	// idleMemoryReleaseCooldown 限制 GUI 断开后与启动稳态归还内存的最小间隔，避免频繁开关 GUI 时反复触发 GC。
 	idleMemoryReleaseCooldown = 30 * time.Second
 	// periodicMemoryReleaseInterval 与 GUI(170s)、TempBridge(165s) 错开，且避开 60s 历史落盘节拍。
-	periodicMemoryReleaseInterval = 155 * time.Second
-	memoryReleaseBusyDefer        = 20 * time.Second
-	recentBulkDeviceOpGuard       = 15 * time.Second
+	periodicMemoryReleaseInterval        = 155 * time.Second
+	periodicMemoryReleaseIntervalBattery = 5 * time.Minute
+	memoryReleaseBusyDefer               = 20 * time.Second
+	recentBulkDeviceOpGuard              = 15 * time.Second
 )
 
 func (a *CoreApp) isMemoryReleaseBusy(now time.Time) bool {
@@ -160,9 +179,34 @@ func (a *CoreApp) isMemoryReleaseBusy(now time.Time) bool {
 	return false
 }
 
+func corePeriodicMemoryReleaseInterval(onBattery, hasClients bool) time.Duration {
+	if onBattery && !hasClients {
+		return periodicMemoryReleaseIntervalBattery
+	}
+	return periodicMemoryReleaseInterval
+}
+
 func evaluateCoreMemoryRelease(
 	now, startedAt, lastRelease, deferUntil time.Time,
 	startupReleased, prevHasClients, hasClients, busy bool,
+) (run bool, trimWorkingSet bool, nextDeferUntil time.Time) {
+	return evaluateCoreMemoryReleaseWithInterval(
+		now,
+		startedAt,
+		lastRelease,
+		deferUntil,
+		startupReleased,
+		prevHasClients,
+		hasClients,
+		busy,
+		periodicMemoryReleaseInterval,
+	)
+}
+
+func evaluateCoreMemoryReleaseWithInterval(
+	now, startedAt, lastRelease, deferUntil time.Time,
+	startupReleased, prevHasClients, hasClients, busy bool,
+	periodicInterval time.Duration,
 ) (run bool, trimWorkingSet bool, nextDeferUntil time.Time) {
 	startupDue := !startupReleased && !hasClients && now.Sub(startedAt) >= idleMemoryReleaseCooldown
 	disconnectDue := prevHasClients && !hasClients && (lastRelease.IsZero() || now.Sub(lastRelease) >= idleMemoryReleaseCooldown)
@@ -170,7 +214,7 @@ func evaluateCoreMemoryRelease(
 	if ref.IsZero() {
 		ref = startedAt
 	}
-	periodicDue := !ref.IsZero() && now.Sub(ref) >= periodicMemoryReleaseInterval
+	periodicDue := !ref.IsZero() && now.Sub(ref) >= periodicInterval
 
 	if !startupDue && !disconnectDue && !periodicDue {
 		return false, false, time.Time{}
@@ -265,6 +309,33 @@ func (a *CoreApp) startTemperatureMonitoring() {
 	// EnterAutoMode 和转速设置会在首次成功读取温度后，由 SetFanSpeed 内部统一完成。
 
 	cfg, cfgRevision := a.configManager.GetWithRevision()
+	initialHasClients := a.ipcServer != nil && a.ipcServer.HasInteractiveClients()
+	if a.isAutoStartLaunch && a.onBatteryPower.Load() && a.monitorOnlyActive() && !initialHasClients {
+		a.logInfo("电池开机仅监控模式：延迟 %v 启动温度桥接以降低开机功耗（打开界面将立即唤醒）", batteryAutostartTempDefer)
+		deferTimer := time.NewTimer(batteryAutostartTempDefer)
+		var wakeCh <-chan struct{}
+		if a.ipcServer != nil {
+			wakeCh = a.ipcServer.InteractiveClientWake()
+		}
+		for !a.ipcServerHasInteractiveClients() {
+			select {
+			case <-ctx.Done():
+				deferTimer.Stop()
+				return
+			case <-deferTimer.C:
+				goto deferDone
+			case <-wakeCh:
+				if a.ipcServerHasInteractiveClients() {
+					initialHasClients = true
+					goto deferDone
+				}
+			}
+		}
+		initialHasClients = true
+	deferDone:
+		deferTimer.Stop()
+	}
+
 	updateInterval := monitorOnlySamplingInterval(temperatureMonitorInterval(cfg.TempUpdateRate), a.monitorOnlyActive())
 
 	// 0x07 主机信息推送：节拍归 device 侧的推送循环（官方挂点也在"启动监控"这里）。
@@ -302,7 +373,12 @@ func (a *CoreApp) startTemperatureMonitoring() {
 		GpuLowPowerProtection: cfg.GpuLowPowerProtection,
 	}
 	selectionRevision := cfgRevision
-	initialTemp := a.tempReader.Read(cachedSelection)
+	initialHasClients = a.ipcServer != nil && a.ipcServer.HasInteractiveClients()
+	if !initialHasClients && (a.isSensorCatalogActive() || a.isGpuSensorProbeActive()) {
+		a.clearSensorCatalogLeases()
+	}
+	initialReadSelection, _ := a.buildMonitoringTemperatureSelection(cachedSelection, initialHasClients)
+	initialTemp := a.tempReader.Read(initialReadSelection)
 	if initialTemp.ControlTemp > 0 {
 		rawTempHistory = append(rawTempHistory, initialTemp.ControlTemp)
 	}
@@ -455,6 +531,8 @@ func (a *CoreApp) startTemperatureMonitoring() {
 			if !hasClients && (a.isSensorCatalogActive() || a.isGpuSensorProbeActive()) {
 				a.clearSensorCatalogLeases()
 			}
+			onBattery := powernotify.IsOnBatteryPower()
+			a.syncPowerEconomyState(onBattery)
 			autoControlActive := cfg.AutoControl && a.deviceControlReady()
 			updateInterval = monitorOnlySamplingInterval(activeTemperatureMonitorInterval(cfg.TempUpdateRate, hasClients, autoControlActive), a.monitorOnlyActive())
 			wasConnected := prevHasClients
@@ -467,10 +545,7 @@ func (a *CoreApp) startTemperatureMonitoring() {
 				wifiOverviewTimerArmed = false
 			}
 
-			wantSensorLists := hasClients && a.isSensorCatalogActive()
-			readSelection := cachedSelection
-			readSelection.OmitSensorLists = !wantSensorLists
-			readSelection.ForcePollGpu = wantSensorLists && a.isGpuSensorProbeActive()
+			readSelection, wantSensorLists := a.buildMonitoringTemperatureSelection(cachedSelection, hasClients)
 			temp := a.tempReader.Read(readSelection)
 			staleBridgeTelemetry := false
 			if temp.BridgeOk {
@@ -969,7 +1044,7 @@ func (a *CoreApp) startTemperatureMonitoring() {
 			}
 
 			memBusy := a.isMemoryReleaseBusy(now) || recycleIdleGpuBridge || staleBridgeTelemetry
-			if runMemRelease, trimWS, nextDefer := evaluateCoreMemoryRelease(
+			if runMemRelease, trimWS, nextDefer := evaluateCoreMemoryReleaseWithInterval(
 				now,
 				startedAt,
 				lastMemRelease,
@@ -978,6 +1053,7 @@ func (a *CoreApp) startTemperatureMonitoring() {
 				wasConnected,
 				hasClients,
 				memBusy,
+				corePeriodicMemoryReleaseInterval(onBattery, hasClients),
 			); runMemRelease {
 				startupMemReleased = true
 				lastMemRelease = now
@@ -1000,6 +1076,10 @@ func (a *CoreApp) startTemperatureMonitoring() {
 		}
 	}
 
+}
+
+func (a *CoreApp) ipcServerHasInteractiveClients() bool {
+	return a != nil && a.ipcServer != nil && a.ipcServer.HasInteractiveClients()
 }
 
 func (a *CoreApp) beginTemperatureMonitoring() (context.Context, chan struct{}, bool) {

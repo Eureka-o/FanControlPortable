@@ -2,6 +2,7 @@ package device
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -10,6 +11,30 @@ const (
 	deviceSendMaxAttempts = 3
 	deviceSendRetryDelay  = 120 * time.Millisecond
 )
+
+type unretryableDeviceSendError struct {
+	err error
+}
+
+func (e unretryableDeviceSendError) Error() string {
+	return e.err.Error()
+}
+
+func (e unretryableDeviceSendError) Unwrap() error {
+	return e.err
+}
+
+func markDeviceSendUnretryable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return unretryableDeviceSendError{err: err}
+}
+
+func isUnretryableDeviceSendError(err error) bool {
+	var target unretryableDeviceSendError
+	return errors.As(err, &target)
+}
 
 func retryDeviceSend(label string, send func() error) error {
 	return retryDeviceSendContext(context.Background(), label, send)
@@ -28,6 +53,9 @@ func retryDeviceSendContext(ctx context.Context, label string, send func() error
 			return nil
 		} else {
 			lastErr = err
+			if isUnretryableDeviceSendError(err) {
+				return fmt.Errorf("%s aborted: %w", label, err)
+			}
 		}
 		if attempt < deviceSendMaxAttempts {
 			timer := time.NewTimer(time.Duration(attempt) * deviceSendRetryDelay)

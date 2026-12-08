@@ -8,7 +8,6 @@ using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
-using Newtonsoft.Json;
 using LibreHardwareMonitor.Hardware;
 using LibreHardwareMonitor.PawnIo;
 
@@ -28,15 +27,10 @@ namespace FanControl.TempBridge
         public string CpuModel { get; set; }
         public string GpuModel { get; set; }
         public bool GpuMonitoringActive { get; set; }
-        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public TemperatureSensor[] CpuSensors { get; set; }
-        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public TemperatureSensor[] GpuSensors { get; set; }
-        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public PowerSensor[] CpuPowerSensors { get; set; }
-        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public PowerSensor[] GpuPowerSensors { get; set; }
-        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public TemperatureGpuDevice[] GpuDevices { get; set; }
         public long UpdateTime { get; set; }
         public bool Success { get; set; }
@@ -114,6 +108,7 @@ namespace FanControl.TempBridge
         public bool GpuLowPowerProtection { get; set; }
         public bool OmitSensorLists { get; set; }
         public bool ForcePollGpu { get; set; }
+        public bool LowPowerMode { get; set; }
 
         public TemperatureSelection()
         {
@@ -199,6 +194,8 @@ namespace FanControl.TempBridge
 
     public class HardwareProfile
     {
+        public const int CurrentSchemaVersion = 2;
+
         public int SchemaVersion { get; set; }
         public string GeneratedAt { get; set; }
         public string Signature { get; set; }
@@ -207,7 +204,7 @@ namespace FanControl.TempBridge
 
         public HardwareProfile()
         {
-            SchemaVersion = 1;
+            SchemaVersion = CurrentSchemaVersion;
             GeneratedAt = string.Empty;
             Signature = string.Empty;
             PreferredGpuProbe = "windows";
@@ -285,12 +282,14 @@ namespace FanControl.TempBridge
         private const int ConsecutiveFailuresBeforeReinit = 5;
         private const int MaxReasonableTemperature = 150;
         private const int MemoryTrimIntervalSeconds = 165;
+        private const int BatteryMemoryTrimIntervalSeconds = 360;
         private const int StartupMemoryTrimDelaySeconds = 35;
         private const int MemoryTrimDeferSeconds = 15;
         private const int IntelMsrRuntimeFailureThreshold = 3;
         private const int IntelMsrProbeRetryCooldownSeconds = 15;
         private const int IntelRaplProbeRetryCooldownSeconds = 30;
         private const int WindowsThermalCounterRetryCooldownSeconds = 5;
+        private const int WindowsWmiThermalRetryCooldownSeconds = 30;
         private const int HardwareMonitorInitRetryBaseCooldownSeconds = 5;
         private const int HardwareMonitorInitRetryMaxCooldownSeconds = 60;
         private const string MsrUnavailableMarker = "[msr-unavailable]";
@@ -322,6 +321,8 @@ namespace FanControl.TempBridge
         private static bool startupMemoryTrimmed = false;
         private static bool pendingGpuSleepMemoryTrim = false;
         private static bool lastCommandInteractive = false;
+        private static bool lowPowerModeActive = false;
+        private static bool? appliedProcessEcoQoS = null;
         private static bool lastShouldPollGpuTracked = false;
         private static bool currentGpuMonitoringEnabled = false;
         private static HardwareSensorTopology sensorTopology;
@@ -342,6 +343,8 @@ namespace FanControl.TempBridge
         private static DateTime lastIntelPackageEnergyAt = DateTime.MinValue;
         private static PerformanceCounter windowsThermalCounter;
         private static DateTime nextWindowsThermalCounterProbeUtc = DateTime.MinValue;
+        private static DateTime nextWindowsWmiThermalProbeUtc = DateTime.MinValue;
+        private static bool hasEverReadHardwareCpuTemp = false;
         private static readonly string[] preferredWindowsThermalCounterInstances =
         {
             @"\_TZ.THRM",
@@ -350,21 +353,123 @@ namespace FanControl.TempBridge
         };
         private static readonly string windowsCpuModel = ReadWindowsCpuModel();
 
+        private const int ProcessPowerThrottlingClass = 4;
+        private const uint ProcessPowerThrottlingVersion = 1;
+        private const uint ProcessPowerThrottlingExecSpeed = 0x1;
+        private const uint ProcessPowerThrottlingIgnoreTimer = 0x4;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_POWER_THROTTLING_STATE
+        {
+            public uint Version;
+            public uint ControlMask;
+            public uint StateMask;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public uint BatteryLifeTime;
+            public uint BatteryFullLifeTime;
+        }
+
         [DllImport("kernel32.dll")]
         private static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr minimumWorkingSetSize, IntPtr maximumWorkingSetSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetProcessInformation(
+            IntPtr hProcess,
+            int processInformationClass,
+            ref PROCESS_POWER_THROTTLING_STATE processInformation,
+            int processInformationSize);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+
+        static bool IsSystemOnBattery()
+        {
+            try
+            {
+                if (!GetSystemPowerStatus(out SYSTEM_POWER_STATUS status))
+                {
+                    return false;
+                }
+                return status.ACLineStatus == 0 && status.BatteryFlag != 128;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        static void SyncProcessEcoQoS(bool enabled)
+        {
+            if (appliedProcessEcoQoS.HasValue && appliedProcessEcoQoS.Value == enabled)
+            {
+                return;
+            }
+            appliedProcessEcoQoS = enabled;
+            try
+            {
+                using (var currentProcess = Process.GetCurrentProcess())
+                {
+                    var full = new PROCESS_POWER_THROTTLING_STATE
+                    {
+                        Version = ProcessPowerThrottlingVersion,
+                        ControlMask = ProcessPowerThrottlingExecSpeed | ProcessPowerThrottlingIgnoreTimer,
+                        StateMask = enabled ? (ProcessPowerThrottlingExecSpeed | ProcessPowerThrottlingIgnoreTimer) : 0u
+                    };
+                    if (SetProcessInformation(currentProcess.Handle, ProcessPowerThrottlingClass, ref full, Marshal.SizeOf(typeof(PROCESS_POWER_THROTTLING_STATE))))
+                    {
+                        return;
+                    }
+                    var fallback = new PROCESS_POWER_THROTTLING_STATE
+                    {
+                        Version = ProcessPowerThrottlingVersion,
+                        ControlMask = ProcessPowerThrottlingExecSpeed,
+                        StateMask = enabled ? ProcessPowerThrottlingExecSpeed : 0u
+                    };
+                    SetProcessInformation(currentProcess.Handle, ProcessPowerThrottlingClass, ref fallback, Marshal.SizeOf(typeof(PROCESS_POWER_THROTTLING_STATE)));
+                }
+            }
+            catch
+            {
+                // Non-fatal: older Windows builds may reject power throttling hints.
+            }
+        }
 
         static void Main(string[] args)
         {
             Console.InputEncoding = Utf8NoBom;
             Console.OutputEncoding = Utf8NoBom;
+            Console.SetError(new StreamWriter(Console.OpenStandardError(), Utf8NoBom) { AutoFlush = true });
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            {
+                LogUnhandledException("AppDomain", e.ExceptionObject as Exception);
+            };
+            System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, e) =>
+            {
+                LogUnhandledException("TaskScheduler", e.Exception);
+                e.SetObserved();
+            };
             bool msrSelfTest = HasArg(args, "--self-test-msr");
             bool powerSelectionSelfTest = HasArg(args, "--self-test-power-selection");
             bool gpuActivitySelfTest = HasArg(args, "--self-test-gpu-activity");
             bool memoryTrimSelfTest = HasArg(args, "--self-test-memory-trim");
+            bool jsonSelfTest = HasArg(args, "--self-test-json");
             bool diagnosticMode = ShouldRunDiagnosticMode(args);
             bool pipeMode = ShouldRunPipeMode(args);
             try
             {
+                if (jsonSelfTest)
+                {
+                    BridgeJson.RunSelfTest();
+                    return;
+                }
                 if (powerSelectionSelfTest)
                 {
                     RunPowerSensorSelectionSelfTest();
@@ -391,6 +496,8 @@ namespace FanControl.TempBridge
                     RunConsoleDiagnostics();
                     return;
                 }
+                lowPowerModeActive = IsSystemOnBattery();
+                SyncProcessEcoQoS(lowPowerModeActive);
                 if (!pipeMode)
                 {
                     RunStdioMode();
@@ -412,7 +519,7 @@ namespace FanControl.TempBridge
             }
             catch (Exception ex)
             {
-                if (powerSelectionSelfTest)
+                if (powerSelectionSelfTest || jsonSelfTest)
                 {
                     Console.Error.WriteLine(ex.Message);
                     Environment.ExitCode = 1;
@@ -441,6 +548,23 @@ namespace FanControl.TempBridge
                     singleInstanceMutex.Dispose();
                     singleInstanceMutex = null;
                 }
+            }
+        }
+
+        static void LogUnhandledException(string source, Exception ex)
+        {
+            if (ex == null)
+            {
+                return;
+            }
+
+            try
+            {
+                Console.Error.WriteLine("[fatal] " + source + ": " + ex);
+                Console.Error.Flush();
+            }
+            catch
+            {
             }
         }
         static void RunStdioMode()
@@ -1410,6 +1534,44 @@ namespace FanControl.TempBridge
                 IsGpuHardware(HardwareType.Cpu))
                 throw new InvalidOperationException("GPU hardware classification self-test failed");
 
+            if (GpuActivityDetector.IsDiscreteGpu("amd", "AMD Radeon(TM) 780M Graphics", @"PCI\VEN_1002&DEV_15BF", 4UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("amd", "AMD Radeon(TM) Graphics", @"PCI\VEN_1002&DEV_15E7", 2UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("amd", "AMD Radeon 680M", string.Empty, 2UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("amd", "AMD Radeon 890M", string.Empty, 2UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("amd", "AMD Radeon(TM) Vega 8 Graphics", string.Empty, 2UL * 1024UL * 1024UL * 1024UL) ||
+                !GpuActivityDetector.IsDiscreteGpu("amd", "AMD Radeon RX 7600M XT", string.Empty, 8UL * 1024UL * 1024UL * 1024UL) ||
+                !GpuActivityDetector.IsDiscreteGpu("amd", "AMD Radeon RX 6700 XT", string.Empty, 12UL * 1024UL * 1024UL * 1024UL) ||
+                !GpuActivityDetector.IsDiscreteGpu("nvidia", "NVIDIA GeForce RTX 4060 Laptop GPU", string.Empty, 8UL * 1024UL * 1024UL * 1024UL) ||
+                IsDiscreteSensorCandidate(new GpuCandidate { Vendor = "amd", Model = "AMD Radeon(TM) 780M Graphics", Key = "gpu/amd/0" }))
+                throw new InvalidOperationException("AMD/NVIDIA discrete GPU classification self-test failed");
+
+            if (GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) B390 Graphics", @"PCI\VEN_8086&DEV_B080", 4UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) B390 Graphics", @"PCI\VEN_8086&DEV_B080", 4UL * 1024UL * 1024UL * 1024UL, GpuActivityDetector.D3dkmtAdapterTypeHybridDiscrete) ||
+                GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) B370 Graphics", string.Empty, 4UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) 140V GPU", string.Empty, 4UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) 140T GPU", string.Empty, 4UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) Graphics", string.Empty, 2UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Iris(R) Xe Graphics", string.Empty, 128UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) UHD Graphics", string.Empty, 128UL * 1024UL * 1024UL) ||
+                IsDiscreteSensorCandidate(new GpuCandidate { Vendor = "intel", Model = "Intel(R) Arc(TM) B390 Graphics", Key = "intel:0:Intel(R) Arc(TM) B390 Graphics" }))
+                throw new InvalidOperationException("Intel integrated GPU classification self-test failed");
+
+            if (!GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) B580 Graphics", string.Empty, 12UL * 1024UL * 1024UL * 1024UL) ||
+                !GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) B570 Graphics", string.Empty, 10UL * 1024UL * 1024UL * 1024UL) ||
+                !GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) A770 Graphics", string.Empty, 16UL * 1024UL * 1024UL * 1024UL) ||
+                !GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) A730M Graphics", string.Empty, 12UL * 1024UL * 1024UL * 1024UL) ||
+                !GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Arc(TM) Pro B60", string.Empty, 24UL * 1024UL * 1024UL * 1024UL) ||
+                !GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Iris(R) Xe MAX Graphics", string.Empty, 4UL * 1024UL * 1024UL * 1024UL) ||
+                GpuActivityDetector.IsDiscreteGpu("nvidia", "NVIDIA GeForce RTX 4060", string.Empty, 8UL * 1024UL * 1024UL * 1024UL, GpuActivityDetector.D3dkmtAdapterTypeSoftwareDevice) ||
+                GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Unknown GPU", string.Empty, 4UL * 1024UL * 1024UL * 1024UL, GpuActivityDetector.D3dkmtAdapterTypeHybridIntegrated) ||
+                !GpuActivityDetector.IsDiscreteGpu("intel", "Intel(R) Unknown GPU", string.Empty, 4UL * 1024UL * 1024UL * 1024UL, GpuActivityDetector.D3dkmtAdapterTypeHybridDiscrete))
+                throw new InvalidOperationException("Intel discrete GPU / WDDM adapter flag self-test failed");
+
+            if (GetGpuCandidatePriority(HardwareType.GpuAmd, "amd", "AMD Radeon RX 7600M XT", "amd:1:AMD Radeon RX 7600M XT") <= GetGpuCandidatePriority(HardwareType.GpuAmd, "amd", "AMD Radeon(TM) 780M Graphics", "amd:0:AMD Radeon(TM) 780M Graphics") ||
+                GetGpuCandidatePriority(HardwareType.GpuIntel, "intel", "Intel(R) Arc(TM) A730M Graphics", "intel:1:Intel(R) Arc(TM) A730M Graphics") <= GetGpuCandidatePriority(HardwareType.GpuAmd, "amd", "AMD Radeon(TM) 780M Graphics", "amd:0:AMD Radeon(TM) 780M Graphics") ||
+                GetGpuCandidatePriority(HardwareType.GpuNvidia, "nvidia", "NVIDIA GeForce RTX 5060 Laptop GPU", "nvidia:1:RTX 5060") <= GetGpuCandidatePriority(HardwareType.GpuIntel, "intel", "Intel(R) Arc(TM) B390 Graphics", "intel:0:B390"))
+                throw new InvalidOperationException("GPU candidate priority self-test failed");
+
             var forcedSel = NormalizeTemperatureSelection(new TemperatureSelection
             {
                 GpuReadMode = "auto",
@@ -1458,6 +1620,12 @@ namespace FanControl.TempBridge
 
             if (!EvaluateMemoryTrimDecision(firstTrim.AddSeconds(5), t0, firstTrim, DateTime.MinValue, true, true, false, false, out compactGen2, out nextDefer) || !compactGen2)
                 throw new InvalidOperationException("Pending discrete GPU sleep trim must run when idle");
+
+            if (EvaluateMemoryTrimDecision(firstTrim.AddSeconds(MemoryTrimIntervalSeconds), t0, firstTrim, DateTime.MinValue, true, false, false, false, out compactGen2, out nextDefer, true))
+                throw new InvalidOperationException("Low-power mode should extend periodic memory trim interval");
+
+            if (!EvaluateMemoryTrimDecision(firstTrim.AddSeconds(BatteryMemoryTrimIntervalSeconds), t0, firstTrim, DateTime.MinValue, true, false, false, false, out compactGen2, out nextDefer, true) || !compactGen2)
+                throw new InvalidOperationException("Low-power mode must run periodic memory trim once extended interval elapses");
 
             if (!EvaluateMemoryTrimDecision(firstTrim, t0, firstTrim, DateTime.MinValue, true, false, true, true, out compactGen2, out nextDefer) || !compactGen2)
                 throw new InvalidOperationException("Forced trim must bypass schedule and busy guard");
@@ -1632,7 +1800,7 @@ namespace FanControl.TempBridge
             {
                 if (File.Exists(profilePath))
                 {
-                    profile = JsonConvert.DeserializeObject<HardwareProfile>(File.ReadAllText(profilePath));
+                    profile = BridgeJson.DeserializeHardwareProfile(File.ReadAllText(profilePath));
                 }
             }
             catch (Exception ex)
@@ -1641,7 +1809,7 @@ namespace FanControl.TempBridge
             }
 
             if (profile == null ||
-                profile.SchemaVersion != 1 ||
+                profile.SchemaVersion != HardwareProfile.CurrentSchemaVersion ||
                 string.IsNullOrWhiteSpace(profile.Signature) ||
                 !string.Equals(profile.Signature, currentSignature, StringComparison.Ordinal))
             {
@@ -1668,7 +1836,7 @@ namespace FanControl.TempBridge
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(profilePath));
-                File.WriteAllText(profilePath, JsonConvert.SerializeObject(profile, Formatting.Indented));
+                File.WriteAllText(profilePath, BridgeJson.SerializeHardwareProfile(profile));
                 LogInitProgress("hardware profile saved: " + profilePath);
             }
             catch (Exception ex)
@@ -1767,7 +1935,7 @@ namespace FanControl.TempBridge
                     Name = candidate.Model ?? string.Empty,
                     Vendor = candidate.Vendor ?? string.Empty,
                     PnpDeviceId = candidate.Key ?? string.Empty,
-                    Discrete = IsDiscreteSensorVendor(candidate.Vendor)
+                    Discrete = IsDiscreteSensorCandidate(candidate)
                 })
                 .Where(device => !string.IsNullOrWhiteSpace(device.Name) || !string.IsNullOrWhiteSpace(device.PnpDeviceId))
                 .ToArray();
@@ -1777,20 +1945,48 @@ namespace FanControl.TempBridge
                 return;
             }
 
-            string sensorSignature = BuildHardwareSignature(detectedDevices);
+            string normalizedDetected = BuildNormalizedDeviceClassificationSignature(detectedDevices);
             lock (hardwareProfileLock)
             {
                 var profile = cachedHardwareProfile ?? LoadOrRefreshHardwareProfile();
-                if (string.Equals(profile.Signature, sensorSignature, StringComparison.Ordinal))
+                if (profile != null &&
+                    profile.SchemaVersion == HardwareProfile.CurrentSchemaVersion &&
+                    string.Equals(BuildNormalizedDeviceClassificationSignature(profile.GpuDevices), normalizedDetected, StringComparison.Ordinal))
                 {
                     cachedHardwareProfile = profile;
                     return;
                 }
 
-                profile = BuildHardwareProfileFromSensorDevices(detectedDevices, sensorSignature);
+                string signature = profile != null && !string.IsNullOrWhiteSpace(profile.Signature)
+                    ? profile.Signature
+                    : BuildCurrentGpuSignature();
+                if (string.IsNullOrWhiteSpace(signature))
+                {
+                    signature = normalizedDetected;
+                }
+                profile = BuildHardwareProfileFromSensorDevices(detectedDevices, signature);
                 cachedHardwareProfile = profile;
                 SaveHardwareProfile(GetHardwareProfilePath(), profile);
             }
+        }
+
+        static string BuildNormalizedDeviceClassificationSignature(System.Collections.Generic.IEnumerable<HardwareGpuDevice> devices)
+        {
+            if (devices == null)
+            {
+                return string.Empty;
+            }
+            var parts = devices
+                .Where(device => device != null)
+                .Select(device => string.Join("|", new[]
+                {
+                    (device.Vendor ?? string.Empty).Trim(),
+                    (device.Name ?? string.Empty).Trim(),
+                    device.Discrete ? "1" : "0"
+                }))
+                .OrderBy(part => part, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            return string.Join(";", parts);
         }
 
         static HardwareProfile BuildHardwareProfileFromSensorDevices(HardwareGpuDevice[] devices, string signature)
@@ -1841,31 +2037,12 @@ namespace FanControl.TempBridge
 
         static bool IsDiscreteVideoController(string name, string pnpDeviceId, ulong adapterRam)
         {
-            string text = ((name ?? string.Empty) + " " + (pnpDeviceId ?? string.Empty)).ToLowerInvariant();
-            if (IsVirtualVideoController(name, pnpDeviceId))
-            {
-                return false;
-            }
-            if (text.Contains("nvidia") || text.Contains("ven_10de"))
-            {
-                return true;
-            }
-            if ((text.Contains("amd") || text.Contains("radeon") || text.Contains("ven_1002")) && !text.Contains("intel"))
-            {
-                return adapterRam >= 512UL * 1024UL * 1024UL;
-            }
-            return false;
+            return GpuActivityDetector.IsDiscreteGpu(DetectGpuVendor(name, pnpDeviceId), name, pnpDeviceId, adapterRam);
         }
 
         static bool IsVirtualVideoController(string name, string pnpDeviceId)
         {
-            string text = ((name ?? string.Empty) + " " + (pnpDeviceId ?? string.Empty)).ToLowerInvariant();
-            return text.Contains("virtual") ||
-                   text.Contains("microsoft basic") ||
-                   text.Contains("idd") ||
-                   text.Contains("indirect") ||
-                   text.Contains("remotefx") ||
-                   text.Contains("todesk");
+            return GpuActivityDetector.IsVirtualAdapter(name, pnpDeviceId);
         }
 
         static string DetectGpuVendor(string name, string pnpDeviceId)
@@ -1886,10 +2063,17 @@ namespace FanControl.TempBridge
             return "unknown";
         }
 
-        static bool IsDiscreteSensorVendor(string vendor)
+        static bool IsDiscreteSensorCandidate(GpuCandidate candidate)
         {
-            return string.Equals(vendor, "nvidia", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(vendor, "amd", StringComparison.OrdinalIgnoreCase);
+            if (candidate == null)
+            {
+                return false;
+            }
+            return GpuActivityDetector.IsDiscreteGpu(
+                candidate.Vendor,
+                candidate.Model,
+                candidate.Key,
+                512UL * 1024UL * 1024UL);
         }
 
         static ulong ReadUInt64(object value)
@@ -1934,7 +2118,8 @@ namespace FanControl.TempBridge
             bool force,
             bool busy,
             out bool compactGen2,
-            out DateTime nextDeferUntil)
+            out DateTime nextDeferUntil,
+            bool lowPowerMode = false)
         {
             if (force)
             {
@@ -1945,7 +2130,8 @@ namespace FanControl.TempBridge
 
             bool startupDue = !startupTrimmed && (nowUtc - started).TotalSeconds >= StartupMemoryTrimDelaySeconds;
             DateTime referenceUtc = lastTrim == DateTime.MinValue ? started : lastTrim;
-            bool periodicDue = (nowUtc - referenceUtc).TotalSeconds >= MemoryTrimIntervalSeconds;
+            int periodicIntervalSeconds = lowPowerMode ? BatteryMemoryTrimIntervalSeconds : MemoryTrimIntervalSeconds;
+            bool periodicDue = (nowUtc - referenceUtc).TotalSeconds >= periodicIntervalSeconds;
 
             if (!startupDue && !pendingGpuSleepTrim && !periodicDue)
             {
@@ -1988,7 +2174,8 @@ namespace FanControl.TempBridge
                 force,
                 busy,
                 out compactGen2,
-                out nextDeferUntil))
+                out nextDeferUntil,
+                lowPowerModeActive))
             {
                 memoryTrimDeferUntilUtc = nextDeferUntil;
                 return;
@@ -2067,9 +2254,9 @@ namespace FanControl.TempBridge
                     {
                         continue;
                     }
-                    var command = JsonConvert.DeserializeObject<Command>(commandJson) ?? new Command();
+                    var command = BridgeJson.DeserializeCommand(commandJson) ?? new Command();
                     var response = ProcessCommand(command);
-                    string responseJson = JsonConvert.SerializeObject(response);
+                    string responseJson = BridgeJson.SerializeResponse(response);
                     writer.WriteLine(responseJson);
                     writer.Flush();
                     if (string.Equals(command.Type, "Exit", StringComparison.Ordinal))
@@ -2086,7 +2273,7 @@ namespace FanControl.TempBridge
                         Success = false,
                         Error = ex.Message
                     };
-                    string errorJson = JsonConvert.SerializeObject(errorResponse);
+                    string errorJson = BridgeJson.SerializeResponse(errorResponse);
                     writer.WriteLine(errorJson);
                     writer.Flush();
                     break;
@@ -2102,6 +2289,8 @@ namespace FanControl.TempBridge
                     case "GetTemperature":
                         var selection = ParseTemperatureSelection(command.Data);
                         lastCommandInteractive = !selection.OmitSensorLists || selection.ForcePollGpu;
+                        lowPowerModeActive = selection.LowPowerMode;
+                        SyncProcessEcoQoS(lowPowerModeActive);
                         var data = GetTemperatureData(selection);
                         return new Response
                         {
@@ -2210,7 +2399,7 @@ namespace FanControl.TempBridge
             try
             {
                 return NormalizeTemperatureSelection(
-                    JsonConvert.DeserializeObject<TemperatureSelection>(raw) ?? new TemperatureSelection()
+                    BridgeJson.DeserializeTemperatureSelection(raw) ?? new TemperatureSelection()
                 );
             }
             catch
@@ -2387,7 +2576,11 @@ namespace FanControl.TempBridge
                     }
                 }
 
-                if (!hasAnyCpuTemp)
+                if (hasAnyCpuTemp && cpuTemp > 0)
+                {
+                    hasEverReadHardwareCpuTemp = true;
+                }
+                else if (!hasAnyCpuTemp && !(PawnIo.IsInstalled && hasEverReadHardwareCpuTemp))
                 {
                     var fallbackCpuSensor = TryReadWindowsCpuTemperatureSensor();
                     if (fallbackCpuSensor != null)
@@ -2501,7 +2694,7 @@ namespace FanControl.TempBridge
                     }
                 }
 
-                if (cpuSensors.Count == 0)
+                if (cpuSensors.Count == 0 && !(PawnIo.IsInstalled && hasEverReadHardwareCpuTemp))
                 {
                     var fallbackCpuSensor = TryReadWindowsCpuTemperatureSensor();
                     if (fallbackCpuSensor != null)
@@ -2544,6 +2737,10 @@ namespace FanControl.TempBridge
                 }
 
                 cpuTemp = SelectTemperature(cpuSensors, selection.CpuSensor, PreferredCpuTempNames);
+                if (cpuTemp > 0 && !(PawnIo.IsInstalled && cpuModel == "Windows Thermal Zone"))
+                {
+                    hasEverReadHardwareCpuTemp = true;
+                }
                 gpuTemp = SelectTemperature(gpuSensors, selection.GpuSensor, PreferredGpuTempNames);
 
                 result.CpuSensors = cpuSensors.ToArray();
@@ -2791,6 +2988,12 @@ namespace FanControl.TempBridge
 
         static int TryReadWmiCpuTemperature()
         {
+            DateTime now = DateTime.UtcNow;
+            if (now < nextWindowsWmiThermalProbeUtc)
+            {
+                return 0;
+            }
+
             int best = 0;
             try
             {
@@ -2818,8 +3021,12 @@ namespace FanControl.TempBridge
             }
             catch
             {
+                best = 0;
             }
 
+            nextWindowsWmiThermalProbeUtc = best > 0
+                ? DateTime.MinValue
+                : now.AddSeconds(WindowsWmiThermalRetryCooldownSeconds);
             return best;
         }
 
@@ -3294,7 +3501,14 @@ namespace FanControl.TempBridge
                 return 0;
             }
 
-            return GetGpuHardwarePriority(candidate.HardwareType);
+            return GetGpuCandidatePriority(candidate.HardwareType, candidate.Vendor, candidate.Model, candidate.Key);
+        }
+
+        static int GetGpuCandidatePriority(HardwareType hardwareType, string vendor, string model, string key)
+        {
+            int basePriority = GetGpuHardwarePriority(hardwareType);
+            bool discrete = GpuActivityDetector.IsDiscreteGpu(vendor, model, key, 512UL * 1024UL * 1024UL);
+            return discrete ? basePriority + 1000 : basePriority;
         }
 
         static int GetGpuHardwarePriority(HardwareType hardwareType)
@@ -3625,7 +3839,7 @@ namespace FanControl.TempBridge
 
                     bool ignored;
                     int validCount = CountValidTemperatureBindings(gpu.Sensors, null, out ignored);
-                    int priority = GetGpuHardwarePriority(gpu.HardwareType);
+                    int priority = GetGpuCandidatePriority(gpu.HardwareType, gpu.Vendor, gpu.Model, gpu.Key);
 
                     if (bestFallback == null || priority > bestFallbackPriority || (priority == bestFallbackPriority && validCount > bestFallbackCount))
                     {

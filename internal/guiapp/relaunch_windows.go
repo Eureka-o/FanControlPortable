@@ -62,13 +62,15 @@ func ScheduleGUIRestart(monitorOnly bool) error {
 
 	childArgs := make([]string, 0, len(os.Args))
 	for _, arg := range os.Args[1:] {
-		if arg == relaunchAfterCoreFlag || strings.TrimSpace(arg) == strconv.Itoa(os.Getpid()) || arg == "--monitor-only-session" {
+		if arg == relaunchAfterCoreFlag || strings.TrimSpace(arg) == strconv.Itoa(os.Getpid()) || arg == "--monitor-only-session" || arg == "--no-battery-monitor-only" {
 			continue
 		}
 		childArgs = append(childArgs, arg)
 	}
 	if monitorOnly {
 		childArgs = append(childArgs, "--monitor-only-session")
+	} else {
+		childArgs = append(childArgs, "--no-battery-monitor-only")
 	}
 
 	helperArgs := []string{relaunchAfterCoreFlag, strconv.Itoa(os.Getpid())}

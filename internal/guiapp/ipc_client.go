@@ -114,6 +114,14 @@ func (a *App) handleCoreEvent(event ipc.Event) {
 			a.emit("blackshark-connection-snapshot", payload)
 		}
 
+	case ipc.EventPowerStatusUpdate:
+		var payload ipc.PowerStatusPayload
+		if err := json.Unmarshal(event.Data, &payload); err == nil {
+			a.onBattery.Store(payload.OnBattery)
+			a.syncProcessEcoQoS()
+			a.emit("power-status-update", payload)
+		}
+
 	case ipc.EventTemperatureUpdate:
 		var temp types.TemperatureData
 		if err := json.Unmarshal(event.Data, &temp); err == nil {
@@ -265,7 +273,13 @@ func (a *App) connectIPCLocked() error {
 	if !EnsureCoreServiceRunning() {
 		return fmt.Errorf("核心服务未运行且启动失败")
 	}
-	return a.ipcClient.Connect()
+	if err := a.ipcClient.Connect(); err != nil {
+		return err
+	}
+	if a.windowHidden.Load() {
+		a.syncCoreVisibilityAsync(false)
+	}
+	return nil
 }
 
 func (a *App) ensureIPCConnected() error {
@@ -285,7 +299,7 @@ func (a *App) sendRequestWithTimeout(reqType ipc.RequestType, data any, timeout 
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	if reqType != ipc.ReqPing {
+	if reqType != ipc.ReqPing && reqType != ipc.ReqSetClientVisibility {
 		a.lastUserActivityNs.Store(time.Now().UnixNano())
 	}
 	if !a.ipcClient.IsConnected() {

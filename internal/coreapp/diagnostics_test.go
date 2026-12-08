@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Eureka-o/FanControlPortable/internal/config"
@@ -15,14 +17,28 @@ import (
 )
 
 func TestExportDiagnosticsIncludesCachedRuntimeSnapshotsWithoutConnecting(t *testing.T) {
-	configManager := config.NewManager(t.TempDir(), nil)
+	installDir := t.TempDir()
+	configManager := config.NewManager(installDir, nil)
 	profile := types.FlyDigiBS1Profile()
 	cfg := types.GetDefaultConfig(false)
 	cfg.DeviceTransport = types.DeviceTransportBLE
 	cfg.DeviceProfiles = []types.DeviceProfile{profile}
 	cfg.ActiveDeviceProfileID = profile.ID
 	cfg.ActiveDeviceProfileIDsByTransport = map[string]string{types.DeviceTransportBLE: profile.ID}
+	cfg.ThemeMode = types.ThemeModeDark
+	cfg.WindowBlur = types.WindowBlurMica
+	cfg.MonitorOnly = true
+	cfg.PowerSpoofEnabled = true
+	configDir := filepath.Join(installDir, "config")
+	if err := os.MkdirAll(configDir, 0755); err != nil {
+		t.Fatalf("mkdir config dir: %v", err)
+	}
+	cfg.ConfigPath = filepath.Join(configDir, "config.json")
 	configManager.Set(cfg)
+	hardwareProfileJSON := `{"SchemaVersion":2,"GpuDevices":[{"Name":"AMD Radeon(TM) 780M Graphics","Discrete":false}]}`
+	if err := os.WriteFile(filepath.Join(configDir, "hardware-profile.json"), []byte(hardwareProfileJSON), 0644); err != nil {
+		t.Fatalf("write hardware-profile.json: %v", err)
+	}
 
 	deviceManager := device.NewManager(nil)
 	if !deviceManager.ConfigureProfile(profile, "") {
@@ -57,13 +73,29 @@ func TestExportDiagnosticsIncludesCachedRuntimeSnapshotsWithoutConnecting(t *tes
 
 	files := readDiagnosticsFiles(t, bundle.DataBase64)
 	for _, name := range []string{
+		"config-summary.json",
 		"connection-flight.json",
+		"hardware-profile.json",
 		"smart-control-decision.json",
 		"runtime-device-profile.json",
 	} {
 		if _, ok := files[name]; !ok {
 			t.Fatalf("diagnostics bundle is missing %s", name)
 		}
+	}
+
+	var configSummary diagnosticsConfigSummary
+	if err := json.Unmarshal(files["config-summary.json"], &configSummary); err != nil {
+		t.Fatalf("decode config summary: %v", err)
+	}
+	if configSummary.ThemeMode != types.ThemeModeDark ||
+		configSummary.WindowBlur != types.WindowBlurMica ||
+		!configSummary.MonitorOnly ||
+		!configSummary.PowerSpoofEnabled {
+		t.Fatalf("config summary = %+v", configSummary)
+	}
+	if string(files["hardware-profile.json"]) != hardwareProfileJSON {
+		t.Fatalf("hardware-profile.json = %s, want %s", string(files["hardware-profile.json"]), hardwareProfileJSON)
 	}
 
 	var flight connectionFlightSnapshot

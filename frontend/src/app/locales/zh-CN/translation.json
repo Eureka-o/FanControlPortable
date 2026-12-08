@@ -503,6 +503,15 @@
       "cancel": "取消",
       "confirm": "确认启用",
       "restartFailed": "启用仅监控模式失败：{{error}}",
+      "exitSwitchLabel": "仅监控模式",
+      "exitDialogTitle": "关闭仅监控模式并重启",
+      "exitDialogDescription": "应用将先退出前端，重启后台服务后自动恢复正常模式。",
+      "exitDialogHint": "重启后将恢复设备搜索、连接与风扇控制（使用电池时仍保持节能显示与独显低功耗保护）。",
+      "exitConfirm": "关闭并重启",
+      "exitRestartFailed": "关闭仅监控模式失败：{{error}}",
+      "batteryAutoBadge": "电池自动节能",
+      "batteryAutoActive": "检测到开机使用电池，已自动启用单次仅监控模式；关闭开关重启即可恢复正常模式",
+      "sessionActive": "单次仅监控模式生效中；关闭右侧开关重启即可恢复正常模式",
       "sensorOnly": "仅监控模式：设备连接与控制已关闭",
       "heroTitle": "仅监控模式",
       "heroBadge": "传感监控中",
@@ -1448,6 +1457,9 @@
       "monitorOnlyTitle": "仅监控模式",
       "monitorOnlyDescription": "如果设备长期不在身边可开启，仅保留性能监控并关闭设备连接与控制。",
       "monitorOnlyTip": "开启后会重启前端和后台服务。",
+      "batteryMonitorOnlyTitle": "离电启动仅监控（节能）",
+      "batteryMonitorOnlyDescription": "在电池供电启动时自动进入单次仅监控，跳过外设搜索与连接以降低续航损耗。",
+      "batteryMonitorOnlyTip": "仅在启动时判断，不影响运行中插拔电源；在首页退出仅监控即可恢复正常模式。",
       "temperatureHistoryTitle": "后台历史记录",
       "temperatureHistoryDescription": "在后台持续记录温度、功耗和风扇趋势，自动保存并同步到首页与曲线页。",
       "temperatureHistoryRetentionTitle": "历史保留时长",
@@ -1750,6 +1762,11 @@
         "acrylic": "Acrylic",
         "mica": "Mica",
         "tabbed": "Mica Alt",
+        "off": "关闭"
+      },
+      "batteryMonitorOnly": {
+        "autostart": "仅开机自启离电",
+        "startup": "每次离电启动",
         "off": "关闭"
       },
       "lightMode": {

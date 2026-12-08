@@ -5,6 +5,7 @@ import (
 	"github.com/Eureka-o/FanControlPortable/internal/deviceproto"
 	"maps"
 	"math"
+	"strings"
 )
 
 // FanCurvePoint 风扇曲线点
@@ -22,10 +23,14 @@ const (
 	ThemeModeDark                       = "dark"
 	ThemeModeClassic                    = "fancontrol-classic"
 	ThemeModeTHRM                       = "thrm" // legacy configuration value
-	WindowBlurAcrylic                   = "acrylic"
-	WindowBlurMica                      = "mica"
-	WindowBlurTabbed                    = "tabbed"
-	WindowBlurOff                       = "off"
+	WindowBlurAcrylic = "acrylic"
+	WindowBlurMica    = "mica"
+	WindowBlurTabbed  = "tabbed"
+	WindowBlurOff     = "off"
+
+	BatteryMonitorOnlyAutoStart = "autostart"
+	BatteryMonitorOnlyStartup   = "startup"
+	BatteryMonitorOnlyOff       = "off"
 	TempSourceMax                       = "max"
 	TempSourceCPU                       = "cpu"
 	TempSourceGPU                       = "gpu"
@@ -162,9 +167,11 @@ func NormalizeThemeMode(mode string) string {
 	return ThemeModeSystem
 }
 
-// NormalizeWindowBlur 归一化窗口材质，旧版 on/auto 与非法值回退为 Acrylic。
+// NormalizeWindowBlur 归一化窗口材质，旧版 on/auto 与非法值回退为 Mica。
 func NormalizeWindowBlur(mode string) string {
 	switch mode {
+	case WindowBlurAcrylic:
+		return WindowBlurAcrylic
 	case WindowBlurMica:
 		return WindowBlurMica
 	case WindowBlurTabbed:
@@ -172,7 +179,21 @@ func NormalizeWindowBlur(mode string) string {
 	case WindowBlurOff:
 		return WindowBlurOff
 	default:
-		return WindowBlurAcrylic
+		return WindowBlurMica
+	}
+}
+
+// NormalizeBatteryMonitorOnlyMode 归一化离电启动仅监控节能方案，旧版空值与非法值回退为 autostart。
+func NormalizeBatteryMonitorOnlyMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case BatteryMonitorOnlyAutoStart:
+		return BatteryMonitorOnlyAutoStart
+	case BatteryMonitorOnlyStartup:
+		return BatteryMonitorOnlyStartup
+	case BatteryMonitorOnlyOff:
+		return BatteryMonitorOnlyOff
+	default:
+		return BatteryMonitorOnlyAutoStart
 	}
 }
 
@@ -291,6 +312,7 @@ type TemperatureSelection struct {
 	GpuLowPowerProtection bool   `json:"gpuLowPowerProtection"`
 	OmitSensorLists       bool   `json:"omitSensorLists,omitempty"`
 	ForcePollGpu          bool   `json:"forcePollGpu,omitempty"`
+	LowPowerMode          bool   `json:"lowPowerMode,omitempty"`
 }
 
 // NormalizeTemperatureSelection 归一化温度选择配置。
@@ -763,6 +785,7 @@ type AppConfig struct {
 	GPUPowerSpoofOffsetWatts float64            `json:"gpuPowerSpoofOffsetWatts"`
 	WindowsAutoStart         bool               `json:"windowsAutoStart"`                 // Windows开机自启动
 	MonitorOnly              bool               `json:"monitorOnly"`                      // 仅监控模式（持久配置）
+	BatteryMonitorOnlyMode   string             `json:"batteryMonitorOnlyMode"`           // 离电启动仅监控节能方案: autostart/startup/off
 	ThemeMode                string             `json:"themeMode"`                        // 主题模式: system/light/dark/thrm
 	WindowBlur               string             `json:"windowBlur"`                       // 窗口材质: acrylic/mica/tabbed/off
 	SmartStartStop           string             `json:"smartStartStop"`                   // 智能启停
@@ -1265,8 +1288,9 @@ func GetDefaultConfig(isAutoStart bool) AppConfig {
 		GPUPowerSpoofPercent:     100,
 		GPUPowerSpoofOffsetWatts: 0,
 		WindowsAutoStart:         false,
+		BatteryMonitorOnlyMode:   BatteryMonitorOnlyAutoStart,
 		ThemeMode:                ThemeModeSystem,
-		WindowBlur:               WindowBlurAcrylic,
+		WindowBlur:               WindowBlurMica,
 		SmartStartStop:           "off",
 		Brightness:               100,
 		TempUpdateRate:           2,

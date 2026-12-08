@@ -1,6 +1,7 @@
 package coreapp
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -63,10 +64,39 @@ func TestWakeBlackSharkHostFxIsSafeAndNonBlocking(t *testing.T) {
 	}
 }
 
-func TestBlackSharkHostFxTickSlowsWhenDisconnected(t *testing.T) {
+func TestBlackSharkHostFxTickParksWhenDisconnected(t *testing.T) {
 	app := &CoreApp{}
 	fx := newBlackSharkHostFx()
-	if got := fx.tick(app); got != blackSharkHostFxDisconnectedPollInterval {
-		t.Fatalf("disconnected host fx poll interval = %s, want %s", got, blackSharkHostFxDisconnectedPollInterval)
+	if got := fx.tick(app); got != 0 {
+		t.Fatalf("disconnected host fx poll interval = %s, want 0 (parked until wake)", got)
+	}
+}
+
+func TestExclusiveOperationsWakeSceneLoopOnCompletion(t *testing.T) {
+	app := &CoreApp{
+		sceneWake: make(chan struct{}, 1),
+	}
+	_, done, err := app.beginBlackSharkImageTransfer(context.Background())
+	if err != nil {
+		t.Fatalf("beginBlackSharkImageTransfer() err = %v", err)
+	}
+	done()
+	select {
+	case <-app.sceneWake:
+	default:
+		t.Fatal("expected image transfer completion to wake scene loop")
+	}
+
+	app.noiseDiagnosticLease = &noiseDiagnosticLease{
+		sessionID: "test-session",
+		done:      make(chan struct{}),
+	}
+	if err := app.finishNoiseDiagnostic("test-session", "test"); err != nil {
+		t.Fatalf("finishNoiseDiagnostic() err = %v", err)
+	}
+	select {
+	case <-app.sceneWake:
+	default:
+		t.Fatal("expected noise diagnostic completion to wake scene loop")
 	}
 }

@@ -627,8 +627,8 @@ func TestLoadAppearanceAndPredictionDefaultsPreserveExplicitChoices(t *testing.T
 		delete(smart, "temperatureRisePrediction")
 
 		loaded := NewManager(writeConfig(t, cfg), nil).Load(false)
-		if loaded.WindowBlur != "acrylic" {
-			t.Fatalf("WindowBlur = %q, want acrylic", loaded.WindowBlur)
+		if loaded.WindowBlur != "mica" {
+			t.Fatalf("WindowBlur = %q, want mica", loaded.WindowBlur)
 		}
 		if !loaded.SmartControl.TemperatureRisePrediction {
 			t.Fatal("missing temperatureRisePrediction should migrate to enabled")
@@ -637,13 +637,13 @@ func TestLoadAppearanceAndPredictionDefaultsPreserveExplicitChoices(t *testing.T
 
 	t.Run("explicit choices survive upgrade", func(t *testing.T) {
 		cfg := defaultMap(t)
-		cfg["windowBlur"] = "mica"
+		cfg["windowBlur"] = "acrylic"
 		smart := cfg["smartControl"].(map[string]any)
 		smart["temperatureRisePrediction"] = false
 
 		loaded := NewManager(writeConfig(t, cfg), nil).Load(false)
-		if loaded.WindowBlur != "mica" {
-			t.Fatalf("WindowBlur = %q, want mica", loaded.WindowBlur)
+		if loaded.WindowBlur != "acrylic" {
+			t.Fatalf("WindowBlur = %q, want acrylic", loaded.WindowBlur)
 		}
 		if loaded.SmartControl.TemperatureRisePrediction {
 			t.Fatal("explicit disabled temperatureRisePrediction should be preserved")

@@ -35,6 +35,10 @@ type App struct {
 	latestFanData     *types.FanData
 	latestHostEffects *types.BlackSharkHostEffects
 	windowHidden           atomic.Bool
+	onBattery              atomic.Bool
+	ecoQoSApplied          atomic.Bool
+	watchdogWakeMu         sync.Mutex
+	watchdogWake           chan struct{}
 	sensorCatalogWanted    atomic.Bool
 	telemetryDirty         atomic.Bool
 	historyDirty           atomic.Bool
@@ -134,27 +138,37 @@ type (
 	NoiseDiagnosticTargetResult = types.NoiseDiagnosticTargetResult
 )
 
-var guiLogger *zap.SugaredLogger
+var (
+	guiLogger         *zap.SugaredLogger
+	guiLoggerInitOnce sync.Once
+)
+
+func ensureGUILogger() *zap.SugaredLogger {
+	guiLoggerInitOnce.Do(func() {
+		dir, err := guiLogDir()
+		if err == nil {
+			if custom, lerr := logger.NewPrefixedLogger(false, dir, "gui"); lerr == nil {
+				// 用 GetDirectSugar 而不是 GetSugar：GUI 直接调 sugar.Infof，
+				// 而 GetSugar 的 caller skip 是为包装方法准备的，直接用会让 caller 错一层。
+				// 详见 logger.GetDirectSugar 的注释。
+				guiLogger = custom.GetDirectSugar()
+				return
+			} else {
+				err = lerr
+			}
+		}
+		// 退回 stderr。这条 warn 在无控制台时也看不见，所以原因必须写进 err 里；
+		// 而且这是"日志系统坏了"，属于必须让人尽快知道的故障。
+		fallback, _ := zap.NewProduction()
+		guiLogger = fallback.Sugar()
+		guiLogger.Warnf("GUI 文件日志初始化失败（%v）：已退回 stderr，无控制台时 GUI 侧日志会丢失", err)
+	})
+	return guiLogger
+}
 
 // init 初始化 GUI 侧日志。
 func init() {
-	dir, err := guiLogDir()
-	if err == nil {
-		if custom, lerr := logger.NewPrefixedLogger(false, dir, "gui"); lerr == nil {
-			// 用 GetDirectSugar 而不是 GetSugar：GUI 直接调 sugar.Infof，
-			// 而 GetSugar 的 caller skip 是为包装方法准备的，直接用会让 caller 错一层。
-			// 详见 logger.GetDirectSugar 的注释。
-			guiLogger = custom.GetDirectSugar()
-			return
-		} else {
-			err = lerr
-		}
-	}
-	// 退回 stderr。这条 warn 在无控制台时也看不见，所以原因必须写进 err 里；
-	// 而且这是"日志系统坏了"，属于必须让人尽快知道的故障。
-	fallback, _ := zap.NewProduction()
-	guiLogger = fallback.Sugar()
-	guiLogger.Warnf("GUI 文件日志初始化失败（%v）：已退回 stderr，无控制台时 GUI 侧日志会丢失", err)
+	ensureGUILogger()
 }
 
 // guiLogDir 返回 GUI 日志应落的目录（与核心同一个 logs/ 目录，文件名不同）。

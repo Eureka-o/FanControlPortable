@@ -56,6 +56,9 @@ func (a *CoreApp) handleWindowIPCRequest(req ipc.Request) (ipc.Response, bool) {
 		// GUI 自己处理隐藏
 		return a.successResponse(true), true
 
+	case ipc.ReqSetClientVisibility:
+		return a.successResponse(true), true
+
 	case ipc.ReqRestartCore:
 		var params ipc.RestartCoreParams
 		if len(req.Data) > 0 {

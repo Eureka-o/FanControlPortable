@@ -503,6 +503,15 @@
       "cancel": "Cancel",
       "confirm": "Enable",
       "restartFailed": "Failed to enable monitor-only mode: {{error}}",
+      "exitSwitchLabel": "Monitor-only",
+      "exitDialogTitle": "Exit monitor-only mode and restart",
+      "exitDialogDescription": "The frontend and background service will restart to restore normal mode.",
+      "exitDialogHint": "Device discovery, connection, and fan control will resume after restart (battery power-saving UI and GPU protection stay active while on battery).",
+      "exitConfirm": "Exit & restart",
+      "exitRestartFailed": "Failed to exit monitor-only mode: {{error}}",
+      "batteryAutoBadge": "Battery saver",
+      "batteryAutoActive": "Started on battery: temporary monitor-only mode is active. Turn off the switch to restart into normal mode.",
+      "sessionActive": "Temporary monitor-only mode is active. Turn off the switch to restart into normal mode.",
       "sensorOnly": "Monitor-only mode: device connection and control are disabled",
       "heroTitle": "Monitor-only mode",
       "heroBadge": "Sensors active",
@@ -1448,6 +1457,9 @@
       "monitorOnlyTitle": "Monitor-only mode",
       "monitorOnlyDescription": "Enable this when the device is away for a long time. Performance monitoring stays on while device connection and control are disabled.",
       "monitorOnlyTip": "The frontend and background service restart when this changes.",
+      "batteryMonitorOnlyTitle": "Battery launch monitor-only",
+      "batteryMonitorOnlyDescription": "Automatically enter single-session monitor-only mode when launching on battery, skipping device discovery and connection to save power.",
+      "batteryMonitorOnlyTip": "Evaluated only at launch without mid-session switching. Exit monitor-only from Home to restore normal mode.",
       "temperatureHistoryTitle": "Background history recording",
       "temperatureHistoryDescription": "Continuously record temperature, power, and fan trends in the background, saved automatically and synced between Home and Curve.",
       "temperatureHistoryRetentionTitle": "History retention",
@@ -1750,6 +1762,11 @@
         "acrylic": "Acrylic",
         "mica": "Mica",
         "tabbed": "Mica Alt",
+        "off": "Off"
+      },
+      "batteryMonitorOnly": {
+        "autostart": "Autostart on battery",
+        "startup": "Every battery launch",
         "off": "Off"
       },
       "lightMode": {

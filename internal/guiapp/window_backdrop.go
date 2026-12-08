@@ -2,19 +2,24 @@ package guiapp
 
 import (
 	"github.com/Eureka-o/FanControlPortable/internal/config"
+	"github.com/Eureka-o/FanControlPortable/internal/powernotify"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 )
 
 var resolvedBlurEnabled bool
 var resolvedLaunchDarkMode bool
+var resolvedLaunchThemeMode = types.ThemeModeSystem
+var resolvedLaunchWindowBlur = types.WindowBlurMica
 
 // ResolveWindowsOptions returns the Windows backdrop used for this app launch.
 // Wails only applies this at window creation time, so changes require restart.
 func ResolveWindowsOptions() *windows.Options {
 	cfg := resolveLaunchAppearanceConfig()
+	resolvedLaunchThemeMode = cfg.ThemeMode
+	resolvedLaunchWindowBlur = cfg.WindowBlur
 	resolvedLaunchDarkMode = darkModeForLaunchTheme(cfg.ThemeMode)
-	backdrop := resolveWindowBackdrop(cfg.WindowBlur, cfg.ThemeMode, isWindowsBackdropSupported())
+	backdrop := resolveWindowBackdropForPower(cfg.WindowBlur, cfg.ThemeMode, isWindowsBackdropSupported(), powernotify.IsOnBatteryPower())
 	resolvedBlurEnabled = backdrop != windows.None
 
 	opts := &windows.Options{
@@ -46,11 +51,21 @@ func (a *App) WindowBlurEnabled() bool {
 	return resolvedBlurEnabled
 }
 
+func resolveWindowBackdropForPower(mode string, themeMode string, supported bool, onBattery bool) windows.BackdropType {
+	backdrop := resolveWindowBackdrop(mode, themeMode, supported)
+	if onBattery && backdrop == windows.Acrylic {
+		return windows.Mica
+	}
+	return backdrop
+}
+
 func resolveWindowBackdrop(mode string, themeMode string, supported bool) windows.BackdropType {
 	if !supported || !isBuiltinLaunchTheme(themeMode) {
 		return windows.None
 	}
 	switch types.NormalizeWindowBlur(mode) {
+	case types.WindowBlurAcrylic:
+		return windows.Acrylic
 	case types.WindowBlurMica:
 		return windows.Mica
 	case types.WindowBlurTabbed:
@@ -58,7 +73,7 @@ func resolveWindowBackdrop(mode string, themeMode string, supported bool) window
 	case types.WindowBlurOff:
 		return windows.None
 	default:
-		return windows.Acrylic
+		return windows.Mica
 	}
 }
 

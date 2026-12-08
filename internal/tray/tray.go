@@ -17,9 +17,30 @@ import (
 
 const (
 	// trayAutoStartSettleDelay 是自启动首次注册托盘前，要求任务栏通知区域持续稳定的时长。
-	trayAutoStartSettleDelay = 3 * time.Second
-	// trayAutoStartSettleTimeout 是等待通知区域稳定的最长时间，超时后本次注册重试。
+	trayAutoStartSettleDelay = 2 * time.Second
+	// trayFirstRegisterSettleDelay 是登录初期非自启动进程首次注册前的短稳定等待时长。
+	trayFirstRegisterSettleDelay = 1 * time.Second
+	// trayAutoStartSettleTimeout 是等待通知区域稳定的最长时间，超时后仍继续尝试注册并由后续监控兜底。
 	trayAutoStartSettleTimeout = 25 * time.Second
+	// trayLoginPhaseWindow 开机后视为登录初期的窗口；超过此时长才启动的实例不再追加稳定等待。
+	trayLoginPhaseWindow = 3 * time.Minute
+	// trayStartupIconWatchWindow 注册后持续核验托盘图标是否真实存在的开机/启动观察窗口。
+	trayStartupIconWatchWindow = 60 * time.Second
+	// trayStartupIconWatchInterval 启动观察窗口内检查通知区域和图标状态的间隔。
+	trayStartupIconWatchInterval = 2 * time.Second
+	// trayShellRestartWatchInterval 启动观察窗结束后的稳态检查间隔，兼顾 Explorer 重启检测与极低唤醒开销。
+	trayShellRestartWatchInterval = 10 * time.Second
+	// trayMissingIconReannounceCooldown 避免图标丢失探测在启动窗口或手动刷新期间高频重复补发消息。
+	trayMissingIconReannounceCooldown = 4 * time.Second
+	// trayHealthMissingIconMaxBackoff 定期健康检查在图标持续不可见（如锁屏桌面不可访问）时的最大退避间隔。
+	trayHealthMissingIconMaxBackoff = 5 * time.Minute
+	// trayStartupReadyTimeout systray.Run 进入后若长期未回调 onTrayReady，则尽快重建恢复。
+	trayStartupReadyTimeout = 15 * time.Second
+	// trayStartupReadyPollInterval 启动就绪看门狗轮询间隔，仅在 onTrayReady 回调前的极短阶段运行。
+	trayStartupReadyPollInterval = 250 * time.Millisecond
+	// trayStartupWindowReadyGrace fyne/systray 在 NIM_ADD 失败后会保留已创建的 SystrayClass 窗口并
+	// 继续卡在 GetMessageW；若窗口已创建超过此时长仍未进入 onTrayReady，则立即关闭并由 supervise 重试。
+	trayStartupWindowReadyGrace = 1500 * time.Millisecond
 	// trayShellRestartSettleDelay 是 Explorer/通知区域重建后补注册托盘前的稳定等待时间。
 	trayShellRestartSettleDelay = 2 * time.Second
 	// trayShellRestartSettleTimeout 是补注册托盘前等待通知区域恢复的最长时间。
@@ -27,9 +48,7 @@ const (
 	// trayShellRestartReannounceAttempts covers the short race between a stable
 	// TrayNotifyWnd and Explorer accepting the first NIM_ADD.
 	trayShellRestartReannounceAttempts = 3
-	trayAutoStartRecoveryDelay         = 2 * time.Second
-	trayAutoStartRecoveryRetryDelay    = 8 * time.Second
-	trayReadyRecoveryDelay             = 75 * time.Second
+	trayReadyRecoveryDelay             = 30 * time.Second
 	trayRestartThrottle                = 45 * time.Second
 	maxSystrayInstances                = 200
 )
@@ -67,10 +86,14 @@ type Manager struct {
 	toggleAutoInFlight int32
 	quitInFlight       int32
 
-	// 开机自启动相关：自启动时延时注册，等待任务栏通知区域稳定后再注册托盘。
-	autoStartLaunch  int32 // atomic: 1=本次进程由开机自启动触发
-	autoStartSettled int32 // atomic: 1=首次托盘注册前通知区域已稳定
-	instanceCount    int32 // atomic: systray 实例运行计数，用于限制重建次数
+	// 开机自启动相关：自启动或登录初期首次注册前等待任务栏通知区域稳定。
+	autoStartLaunch     int32 // atomic: 1=本次进程由开机自启动触发
+	autoStartSettled    int32 // atomic: 1=首次托盘注册前稳定等待已执行
+	instanceCount       int32 // atomic: systray 实例运行计数，用于限制重建次数
+	systrayRunning      int32 // atomic: 1=当前正处于 systray.Run 生命周期中
+	lastReannounceUnix  atomic.Int64
+	missingIconAttempts atomic.Int32
+	missingIconLogged   atomic.Bool
 
 	// Explorer 重启时系统通知区会删除所有图标；防止补注册动作重复堆积。
 	shellReannounceInFlight int32
@@ -338,6 +361,16 @@ func (m *Manager) supervise() {
 	}
 }
 
+func firstRegisterSettleDelay(isAutoStart bool, uptime time.Duration) time.Duration {
+	if isAutoStart {
+		return trayAutoStartSettleDelay
+	}
+	if uptime <= trayLoginPhaseWindow {
+		return trayFirstRegisterSettleDelay
+	}
+	return 0
+}
+
 // runSystrayInstance 运行一次完整的 systray 生命周期，阻塞直到消息循环退出，返回本次运行时长。
 func (m *Manager) runSystrayInstance() (ran time.Duration) {
 	defer func() {
@@ -354,7 +387,6 @@ func (m *Manager) runSystrayInstance() (ran time.Duration) {
 	m.curveMenuItems = make(map[string]*systray.MenuItem)
 	m.instanceMu.Unlock()
 	atomic.StoreInt32(&m.readyState, 0)
-	m.readyFalseSince.Store(time.Now().Unix())
 
 	// 等待 Windows 外壳就绪，避免 Shell_NotifyIcon(NIM_ADD) 在外壳未启动时失败。
 	if !waitForShellReady(m.done, 60*time.Second) {
@@ -362,24 +394,45 @@ func (m *Manager) runSystrayInstance() (ran time.Duration) {
 		return 0
 	}
 
-	// 开机自启动时外壳窗口可能创建很早，但通知区域尚未稳定，过早注册会导致图标被
-	// 静默丢弃。仅对首次注册追加稳定等待；后续因 Explorer 重启等触发的重建无需再延时。
-	atomic.AddInt32(&m.instanceCount, 1)
-	if m.isAutoStartLaunch() && atomic.LoadInt32(&m.autoStartSettled) == 0 {
-		m.logInfo("自启动模式：等待任务栏通知区域稳定后再注册系统托盘")
-		if !waitForTraySettle(m.done, trayAutoStartSettleDelay, trayAutoStartSettleTimeout) {
-			close(instanceDone)
-			return 0
-		}
+	// 开机阶段外壳窗口可能创建得很早，但通知区域尚未稳定，过早注册会导致图标被
+	// 静默丢弃；自启动及登录初期首次启动均短暂等待其稳定，超时后仍继续尝试注册并
+	// 由后续监控兜底，避免卡死在空等循环里。
+	if atomic.LoadInt32(&m.autoStartSettled) == 0 {
+		settle := firstRegisterSettleDelay(m.isAutoStartLaunch(), systemUptime())
 		atomic.StoreInt32(&m.autoStartSettled, 1)
-		select {
-		case <-m.done:
-			close(instanceDone)
-			return 0
-		default:
+		if settle > 0 {
+			m.logInfo("等待任务栏通知区域稳定 %v 后再注册系统托盘（自启动=%v）", settle, m.isAutoStartLaunch())
+			if !waitForTraySettle(m.done, settle, trayAutoStartSettleTimeout) {
+				select {
+				case <-m.done:
+					close(instanceDone)
+					return 0
+				default:
+				}
+				m.logInfo("任务栏通知区域未在 %v 内完全稳定，继续尝试注册系统托盘", trayAutoStartSettleTimeout)
+			} else {
+				select {
+				case <-m.done:
+					close(instanceDone)
+					return 0
+				default:
+				}
+				m.logInfo("任务栏通知区域已就绪，开始注册系统托盘")
+			}
 		}
-		m.logInfo("任务栏通知区域已就绪，开始注册系统托盘")
 	}
+
+	select {
+	case <-m.done:
+		close(instanceDone)
+		return 0
+	default:
+	}
+
+	atomic.AddInt32(&m.instanceCount, 1)
+	m.readyFalseSince.Store(time.Now().Unix())
+	atomic.StoreInt32(&m.systrayRunning, 1)
+	go m.watchStartupReadyTimeout(instanceDone)
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -396,11 +449,76 @@ func (m *Manager) runSystrayInstance() (ran time.Duration) {
 	}()
 	ran = time.Since(start)
 
+	atomic.StoreInt32(&m.systrayRunning, 0)
 	atomic.StoreInt32(&m.readyState, 0)
 	m.readyFalseSince.Store(time.Now().Unix())
 	// 通知本实例的附属 goroutine 退出。
 	close(instanceDone)
 	return ran
+}
+
+func shouldAbortStalledStartupTray(elapsed, windowElapsed time.Duration, hasWindow bool) (bool, string) {
+	if hasWindow && windowElapsed >= trayStartupWindowReadyGrace {
+		return true, "托盘窗口已创建但启动初始化未就绪，立即重建"
+	}
+	if elapsed >= trayStartupReadyTimeout {
+		return true, "托盘启动初始化未就绪，准备重建"
+	}
+	return false, ""
+}
+
+func (m *Manager) watchStartupReadyTimeout(instanceDone <-chan struct{}) {
+	startedAt := time.Now()
+	var windowSeenAt time.Time
+	ticker := time.NewTicker(trayStartupReadyPollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+		case <-instanceDone:
+			return
+		case <-m.done:
+			return
+		}
+
+		if atomic.LoadInt32(&m.readyState) != 0 || atomic.LoadInt32(&m.systrayRunning) == 0 {
+			return
+		}
+
+		now := time.Now()
+		hasWindow := hasOwnSystrayWindow()
+		var windowElapsed time.Duration
+		if hasWindow {
+			if windowSeenAt.IsZero() {
+				windowSeenAt = now
+			}
+			windowElapsed = now.Sub(windowSeenAt)
+		} else {
+			windowSeenAt = time.Time{}
+		}
+
+		shouldAbort, reason := shouldAbortStalledStartupTray(now.Sub(startedAt), windowElapsed, hasWindow)
+		if !shouldAbort {
+			continue
+		}
+		if isShellReady() {
+			m.abortStalledStartupTray(reason)
+			return
+		}
+	}
+}
+
+// abortStalledStartupTray exits a startup systray.Run that stalled before onTrayReady.
+// Unlike requestTrayRestart, it bypasses the 45s runtime throttle so autostart can retry
+// promptly under supervise()'s exponential backoff until Explorer accepts NIM_ADD.
+func (m *Manager) abortStalledStartupTray(reason string) {
+	if atomic.LoadInt32(&m.readyState) != 0 || atomic.LoadInt32(&m.systrayRunning) == 0 {
+		return
+	}
+	m.logError("系统托盘状态异常，准备重建: %s", reason)
+	atomic.StoreInt32(&m.readyState, 0)
+	go m.quitSystrayInstance()
 }
 
 // currentInstanceDone 返回当前实例的停止信号通道。
@@ -420,6 +538,10 @@ func (m *Manager) onTrayReady() {
 	}()
 
 	m.logInfo("托盘回调函数已启动")
+
+	if !allowTaskbarCreatedMessage() {
+		m.logDebug("放行 TaskbarCreated 消息过滤器未生效，将依赖主动通知区域检测兜底")
+	}
 
 	if err := m.setupIcon(); err != nil {
 		m.logError("设置托盘图标失败: %v", err)
@@ -452,6 +574,8 @@ func (m *Manager) onTrayReady() {
 	m.readyFalseSince.Store(0)
 	m.lastIconRefresh.Store(time.Now().Unix())
 	m.consecutiveFails.Store(0)
+	m.missingIconAttempts.Store(0)
+	m.missingIconLogged.Store(false)
 	m.logInfo("系统托盘初始化完成")
 
 	// 处理托盘菜单事件
@@ -460,41 +584,11 @@ func (m *Manager) onTrayReady() {
 	// 定期更新托盘菜单状态
 	go m.updateMenuStatus(instanceDone)
 
-	// 启动托盘健康监控（定期刷新图标以应对 Explorer 重启等）
+	// 启动托盘健康监控（核验图标是否存在并在丢失时通过 NIM_ADD 恢复）
 	go m.startIconHealthMonitor(instanceDone)
 
-	// 监控 Explorer/通知区域重建；必要时补发 TaskbarCreated，让 systray 执行 NIM_ADD。
+	// 监控 Explorer/通知区域重建及启动稳定窗口；必要时补发 TaskbarCreated，让 systray 执行 NIM_ADD。
 	go m.startShellRestartMonitor(instanceDone)
-	if m.isAutoStartLaunch() {
-		go m.startAutoStartTrayRecovery(instanceDone)
-	}
-}
-
-func (m *Manager) startAutoStartTrayRecovery(instanceDone <-chan struct{}) {
-	for _, delay := range []time.Duration{trayAutoStartRecoveryDelay, trayAutoStartRecoveryRetryDelay} {
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-		case <-instanceDone:
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return
-		case <-m.done:
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return
-		}
-
-		if atomic.LoadInt32(&m.readyState) == 0 || !isShellReady() {
-			continue
-		}
-		if !postTaskbarCreated() {
-			m.logDebug("自启动托盘补注册消息发送失败")
-		}
-		m.refreshTrayIcon()
-	}
 }
 
 // setupIcon 设置托盘图标
@@ -507,6 +601,9 @@ func (m *Manager) setupIcon() (err error) {
 
 	if len(m.iconData) == 0 {
 		return fmt.Errorf("托盘图标数据为空")
+	}
+	if cacheErr := ensureSystrayTempIconFile(m.iconData); cacheErr != nil {
+		m.logDebug("校验或修复托盘临时图标缓存失败: %v", cacheErr)
 	}
 
 	systray.SetIcon(m.iconData)
@@ -917,7 +1014,7 @@ func (m *Manager) startIconHealthMonitor(instanceDone <-chan struct{}) {
 		}
 	}()
 
-	// 每30秒刷新一次托盘图标，更及时地恢复 Explorer 重启后的图标
+	// 每30秒核验托盘图标是否仍存在于通知区域；若已丢失则通过 TaskbarCreated (NIM_ADD) 恢复。
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
@@ -927,7 +1024,7 @@ func (m *Manager) startIconHealthMonitor(instanceDone <-chan struct{}) {
 			if atomic.LoadInt32(&m.readyState) == 0 || atomic.LoadInt32(&m.initialized) == 0 {
 				continue // 不退出，等待恢复
 			}
-			m.refreshTrayIcon()
+			m.ensureTrayIconPresent("health-monitor", false)
 		case <-instanceDone:
 			return
 		case <-m.done:
@@ -945,11 +1042,22 @@ func (m *Manager) startShellRestartMonitor(instanceDone <-chan struct{}) {
 
 	lastTray, lastPID := trayNotifyState()
 	shellWasMissing := lastTray == 0
-	ticker := time.NewTicker(2 * time.Second)
+	startedAt := time.Now()
+
+	// 注册后 500ms 先核验一次图标是否已被通知区域接收，应对登录期静默丢包。
+	initVerifyTimer := time.NewTimer(500 * time.Millisecond)
+	defer initVerifyTimer.Stop()
+
+	ticker := time.NewTicker(trayStartupIconWatchInterval)
 	defer ticker.Stop()
+	steadyWatch := false
 
 	for {
 		select {
+		case <-initVerifyTimer.C:
+			if atomic.LoadInt32(&m.readyState) != 0 && atomic.LoadInt32(&m.initialized) != 0 {
+				m.ensureTrayIconPresent("init-verify", false)
+			}
 		case <-ticker.C:
 			if atomic.LoadInt32(&m.readyState) == 0 || atomic.LoadInt32(&m.initialized) == 0 {
 				continue
@@ -970,8 +1078,8 @@ func (m *Manager) startShellRestartMonitor(instanceDone <-chan struct{}) {
 				if shellWasMissing {
 					shellWasMissing = false
 					m.reannounceTrayIconAfterShellRestart(instanceDone, 0, 0, currentTray, currentPID)
+					continue
 				}
-				continue
 			}
 
 			if shellWasMissing || currentTray != lastTray || (currentPID != 0 && currentPID != lastPID) {
@@ -981,6 +1089,16 @@ func (m *Manager) startShellRestartMonitor(instanceDone <-chan struct{}) {
 				lastPID = currentPID
 				shellWasMissing = false
 				m.reannounceTrayIconAfterShellRestart(instanceDone, previousTray, previousPID, currentTray, currentPID)
+				continue
+			}
+
+			// 登录/启动初期（尤其是 Win11 XAML 任务栏延迟初始化）可能不销毁 TrayNotifyWnd
+			// 句柄即丢失首次注册的图标；观察窗内通过 Shell_NotifyIconGetRect 主动校验，过窗后切到稳态间隔。
+			if time.Since(startedAt) <= trayStartupIconWatchWindow {
+				m.ensureTrayIconPresent("startup-watch", false)
+			} else if !steadyWatch {
+				ticker.Reset(trayShellRestartWatchInterval)
+				steadyWatch = true
 			}
 		case <-instanceDone:
 			return
@@ -994,6 +1112,7 @@ func (m *Manager) reannounceTrayIconAfterShellRestart(instanceDone <-chan struct
 	if !atomic.CompareAndSwapInt32(&m.shellReannounceInFlight, 0, 1) {
 		return
 	}
+	m.missingIconAttempts.Store(0)
 
 	go func() {
 		defer atomic.StoreInt32(&m.shellReannounceInFlight, 0)
@@ -1019,7 +1138,18 @@ func (m *Manager) reannounceTrayIconAfterShellRestart(instanceDone <-chan struct
 		default:
 		}
 
+		_ = allowTaskbarCreatedMessage()
+
 		for attempt := 0; attempt < trayShellRestartReannounceAttempts; attempt++ {
+			if attempt > 0 {
+				if checked, present := trayIconPresent(); checked && present {
+					m.missingIconLogged.Store(false)
+					m.consecutiveFails.Store(0)
+					m.lastIconRefresh.Store(time.Now().Unix())
+					m.logInfo("系统托盘图标在通知区域重建后已恢复")
+					return
+				}
+			}
 			if !postTaskbarCreated() {
 				m.logError("补发 TaskbarCreated 消息失败（第 %d/%d 次）", attempt+1, trayShellRestartReannounceAttempts)
 			}
@@ -1043,6 +1173,71 @@ func shouldRetryTrayReannounce(attempt int) bool {
 	return attempt+1 < trayShellRestartReannounceAttempts
 }
 
+func missingIconReannounceCooldown(source string, force bool, attempts int32) time.Duration {
+	if force {
+		return 0
+	}
+	if (source == "health-monitor" || source == "health-stale") && attempts > 0 {
+		shift := min(int(attempts), 4)
+		backoff := (30 * time.Second) << shift
+		if backoff > trayHealthMissingIconMaxBackoff {
+			return trayHealthMissingIconMaxBackoff
+		}
+		return backoff
+	}
+	return trayMissingIconReannounceCooldown
+}
+
+func (m *Manager) ensureTrayIconPresent(source string, force bool) {
+	if atomic.LoadInt32(&m.readyState) == 0 || !isShellReady() {
+		return
+	}
+
+	checked, present := trayIconPresent()
+	if checked && present {
+		m.consecutiveFails.Store(0)
+		m.missingIconAttempts.Store(0)
+		m.lastIconRefresh.Store(time.Now().Unix())
+		if m.missingIconLogged.Swap(false) {
+			m.logInfo("系统托盘图标已恢复显示（%s）", source)
+		}
+		return
+	}
+
+	if !checked {
+		if force || (source == "health-monitor" && !canVerifyTrayIconPresence()) {
+			m.refreshTrayIcon()
+		}
+		return
+	}
+
+	now := time.Now().Unix()
+	cooldown := missingIconReannounceCooldown(source, force, m.missingIconAttempts.Load())
+	if cooldown > 0 {
+		last := m.lastReannounceUnix.Load()
+		if last > 0 && now-last < int64(cooldown/time.Second) {
+			return
+		}
+		if !m.lastReannounceUnix.CompareAndSwap(last, now) {
+			return
+		}
+	} else {
+		m.lastReannounceUnix.Store(now)
+	}
+
+	if source == "health-monitor" || source == "health-stale" {
+		m.missingIconAttempts.Add(1)
+	}
+	if !m.missingIconLogged.Swap(true) {
+		m.logInfo("检测到系统托盘图标未在通知区域显示（%s），正在补注册（NIM_ADD）", source)
+	}
+	_ = allowTaskbarCreatedMessage()
+	if !postTaskbarCreated() {
+		m.logDebug("补发 TaskbarCreated 消息失败（%s）", source)
+	}
+	m.refreshTrayIcon()
+}
+
 // refreshTrayIcon 刷新托盘图标
 func (m *Manager) refreshTrayIcon() {
 	defer func() {
@@ -1057,6 +1252,9 @@ func (m *Manager) refreshTrayIcon() {
 			m.consecutiveFails.Add(1)
 			m.logError("刷新托盘图标失败: 图标数据为空")
 			return
+		}
+		if cacheErr := ensureSystrayTempIconFile(m.iconData); cacheErr != nil {
+			m.logDebug("校验或修复托盘临时图标缓存失败: %v", cacheErr)
 		}
 
 		systray.SetIcon(m.iconData)
@@ -1153,20 +1351,20 @@ func (m *Manager) Quit() {
 // RefreshIcon 主动刷新托盘图标。
 //
 // 主要用于系统从休眠/睡眠唤醒、或 Explorer 重启后，及时恢复通知区域图标，
-// 避免出现图标丢失或显示异常。仅在托盘就绪时生效。
+// 避免出现图标丢失或显示异常。
 func (m *Manager) RefreshIcon() {
 	if atomic.LoadInt32(&m.initialized) == 0 {
 		return
 	}
 	if atomic.LoadInt32(&m.readyState) == 0 {
-		// 电源恢复或 Explorer 重建期间，systray 可能已经退出但监督协程
-		// 尚未完成下一轮注册；主动刷新不能在这里静默丢失。
-		if isShellReady() {
+		// 电源恢复或 Explorer 重建期间，systray 可能已经退出或卡在初始化阶段；
+		// 仅在消息循环已进入 systray.Run 后才触发重启，避免过早调用 systray.Quit() 触发 panic。
+		if isShellReady() && atomic.LoadInt32(&m.systrayRunning) == 1 {
 			m.requestTrayRestart("主动刷新时托盘未就绪")
 		}
 		return
 	}
-	m.refreshTrayIcon()
+	m.ensureTrayIconPresent("manual-refresh", true)
 }
 
 // CheckHealth 检查托盘健康状态
@@ -1187,21 +1385,24 @@ func (m *Manager) CheckHealth() {
 	}
 	m.readyFalseSince.Store(0)
 
-	// 检查图标是否长时间未刷新
+	// 检查图标是否长时间未刷新；若后台健康监控已在退避重试缺失图标则不再重复强制触发。
 	lastRefresh := m.lastIconRefresh.Load()
-	if lastRefresh > 0 && time.Now().Unix()-lastRefresh > 90 {
-		m.logInfo("检测到托盘图标长时间未刷新，尝试刷新")
-		m.refreshTrayIcon()
+	if lastRefresh > 0 && time.Now().Unix()-lastRefresh > 90 && m.missingIconAttempts.Load() == 0 {
+		m.logInfo("检测到托盘图标长时间未刷新，尝试核验并恢复")
+		m.ensureTrayIconPresent("health-stale", true)
 	}
 
-	// 如果连续失败，也强制刷新图标
+	// 如果连续失败，也强制核验恢复图标
 	if m.consecutiveFails.Load() >= 3 {
-		m.logError("检测到托盘连续失败，尝试刷新图标")
-		m.refreshTrayIcon()
+		m.logError("检测到托盘连续失败，尝试核验并恢复图标")
+		m.ensureTrayIconPresent("health-fails", true)
 	}
 }
 
 func (m *Manager) recoverNotReadyTray() {
+	if atomic.LoadInt32(&m.systrayRunning) == 0 {
+		return
+	}
 	now := time.Now()
 	first := m.readyFalseSince.Load()
 	if first == 0 {
@@ -1240,6 +1441,9 @@ func (m *Manager) quitSystrayInstance() {
 		}
 	}()
 	if postSystrayClose() {
+		return
+	}
+	if atomic.LoadInt32(&m.systrayRunning) == 0 {
 		return
 	}
 	systray.Quit()

@@ -3,12 +3,14 @@
 package device
 
 import (
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/deviceproto"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
+	"golang.org/x/sys/windows"
 )
 
 func TestApplyFlyDigiRealtimeRPMCommand(t *testing.T) {
@@ -103,5 +105,34 @@ func TestFlyDigiRealtimeWriteFailuresTriggerRecovery(t *testing.T) {
 	}
 	if m.IsConnected() {
 		t.Fatal("recovery left the HID manager connected")
+	}
+}
+
+func TestFlyDigiHIDDisconnectErrorsFastFailReadAndRetry(t *testing.T) {
+	for _, err := range []error{
+		windows.ERROR_DEVICE_NOT_CONNECTED,
+		windows.ERROR_INVALID_HANDLE,
+		windows.ERROR_NO_SUCH_DEVICE,
+		errors.New("hidapi: The device is not connected."),
+	} {
+		if !isFlyDigiHIDDisconnectError(err) {
+			t.Fatalf("isFlyDigiHIDDisconnectError(%v) = false, want true", err)
+		}
+		next, stop := flyDigiHIDReadErrorState(err, 0)
+		if !stop || next != flyDigiHIDMaxConsecutiveReadErrors {
+			t.Fatalf("flyDigiHIDReadErrorState(%v, 0) = (%d, %v), want (%d, true)", err, next, stop, flyDigiHIDMaxConsecutiveReadErrors)
+		}
+	}
+
+	attempts := 0
+	err := retryDeviceSend("FlyDigi HID test", func() error {
+		attempts++
+		return markDeviceSendUnretryable(windows.ERROR_DEVICE_NOT_CONNECTED)
+	})
+	if err == nil || !errors.Is(err, windows.ERROR_DEVICE_NOT_CONNECTED) {
+		t.Fatalf("retryDeviceSend() error = %v, want ERROR_DEVICE_NOT_CONNECTED", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("retryDeviceSend() attempts = %d, want 1 for unretryable disconnect error", attempts)
 	}
 }

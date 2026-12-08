@@ -144,12 +144,14 @@ const LiveFanControlSection = memo(function LiveFanControlSection({
   isConnected,
   runtimeDeviceProfile,
   supportsCustomSpeed,
+  isActive,
 }: {
   config: types.AppConfig;
   onConfigChange: (config: types.AppConfig) => void;
   isConnected: boolean;
   runtimeDeviceProfile?: types.DeviceProfile | null;
   supportsCustomSpeed: boolean;
+  isActive: boolean;
 }) {
   const fanData = useAppStore(selectFanData);
   const rawTemperature = useAppStore(selectTemperature);
@@ -166,6 +168,7 @@ const LiveFanControlSection = memo(function LiveFanControlSection({
       temperature={temperature}
       runtimeDeviceProfile={runtimeDeviceProfile}
       supportsCustomSpeed={supportsCustomSpeed}
+      isActive={isActive}
     />
   );
 });
@@ -667,6 +670,7 @@ export default function ControlPanel({
         isConnected={isConnected}
         runtimeDeviceProfile={effectiveDeviceProfile || null}
         supportsCustomSpeed={currentDeviceSupportsCustomSpeed}
+        isActive={activeSettingsTab === 'fan'}
       />
     ),
     system: (

@@ -30,28 +30,40 @@ type healthTransportState struct {
 	lastError           string
 }
 
+const (
+	healthCheckIntervalNormal      = 30 * time.Second
+	healthCheckIntervalBatteryIdle = 120 * time.Second
+)
+
+func healthCheckInterval(onBattery, monitorOnly, hasClients bool) time.Duration {
+	if onBattery && monitorOnly && !hasClients {
+		return healthCheckIntervalBatteryIdle
+	}
+	return healthCheckIntervalNormal
+}
+
 // startHealthMonitoring 启动健康监控
 func (a *CoreApp) startHealthMonitoring() {
 	a.logInfo("启动健康监控系统")
 
-	a.healthCheckTicker = time.NewTicker(30 * time.Second)
-
 	a.safeGo("healthMonitoringLoop", func() {
-		defer a.healthCheckTicker.Stop()
+		currentInterval := healthCheckInterval(a.onBatteryPower.Load(), a.monitorOnlyActive(), a.ipcServerHasInteractiveClients())
+		timer := time.NewTimer(currentInterval)
+		defer timer.Stop()
 		lastHealthCheck := time.Now()
 
 		for {
 			select {
-			case <-a.healthCheckTicker.C:
+			case <-timer.C:
 				now := time.Now()
 				gap := now.Sub(lastHealthCheck)
 				lastHealthCheck = now
-				if a.maybeRecoverFromSystemResume("health-monitor", gap, 30*time.Second) {
-					continue
+				if !a.maybeRecoverFromSystemResume("health-monitor", gap, currentInterval) {
+					a.emitHeartbeat()
+					a.performHealthCheck()
 				}
-
-				a.emitHeartbeat()
-				a.performHealthCheck()
+				currentInterval = healthCheckInterval(a.onBatteryPower.Load(), a.monitorOnlyActive(), a.ipcServerHasInteractiveClients())
+				timer.Reset(currentInterval)
 			case <-a.cleanupChan:
 				a.logInfo("健康监控系统已停止")
 				return
@@ -217,8 +229,7 @@ func (a *CoreApp) maybeTakeOverBlackSharkUSB() {
 	if !a.deviceManager.BlackSharkUSBInterfacePresent() {
 		return
 	}
-	a.logInfo("黑鲨：检测到 USB 接口，重连以切到 USB（当前走 BLE）")
-	a.requestReconnect("blackshark-usb-takeover", []time.Duration{0})
+	a.takeOverBlackSharkUSB("blackshark-usb-takeover", "黑鲨：检测到 USB 接口，切换至 USB（当前走 BLE）")
 }
 
 func healthReconnectBackoff(failures int32) time.Duration {

@@ -31,9 +31,11 @@ func main() {
 		return
 	}
 	for _, arg := range os.Args {
-		if arg == "--monitor-only-session" {
+		switch arg {
+		case "--monitor-only-session":
 			guiapp.SetMonitorOnlySession(true)
-			break
+		case "--no-battery-monitor-only":
+			guiapp.SetSkipBatteryAutoMonitorOnly(true)
 		}
 	}
 	themeManager := newThemeManager()

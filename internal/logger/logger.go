@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +14,99 @@ import (
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+// utf8BOMWriteSyncer wraps a lumberjack logger and writes a UTF-8 BOM whenever a
+// new or empty log file is started so Windows viewers decode Chinese reliably.
+type utf8BOMWriteSyncer struct {
+	mu       sync.Mutex
+	filename string
+	target   *lumberjack.Logger
+}
+
+func newUTF8BOMWriteSyncer(filename string, target *lumberjack.Logger) *utf8BOMWriteSyncer {
+	return &utf8BOMWriteSyncer{filename: filename, target: target}
+}
+
+func (w *utf8BOMWriteSyncer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.filename != "" {
+		if info, err := os.Stat(w.filename); os.IsNotExist(err) || (err == nil && info.Size() == 0) {
+			if _, bomErr := w.target.Write(utf8BOM); bomErr != nil {
+				return 0, bomErr
+			}
+		}
+	}
+	return w.target.Write(p)
+}
+
+func (w *utf8BOMWriteSyncer) Sync() error {
+	return nil
+}
+
+func (w *utf8BOMWriteSyncer) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.target != nil {
+		return w.target.Close()
+	}
+	return nil
+}
+
+func bracketLevelEncoder(lvl zapcore.Level, enc zapcore.PrimitiveArrayEncoder) {
+	switch lvl {
+	case zapcore.DebugLevel:
+		enc.AppendString("[DEBUG]")
+	case zapcore.InfoLevel:
+		enc.AppendString("[INFO ]")
+	case zapcore.WarnLevel:
+		enc.AppendString("[WARN ]")
+	case zapcore.ErrorLevel:
+		enc.AppendString("[ERROR]")
+	case zapcore.DPanicLevel, zapcore.PanicLevel:
+		enc.AppendString("[PANIC]")
+	case zapcore.FatalLevel:
+		enc.AppendString("[FATAL]")
+	default:
+		enc.AppendString("[" + lvl.CapitalString() + "]")
+	}
+}
+
+func isInteractiveTerminal(file *os.File) bool {
+	if file == nil {
+		return false
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+func newConsoleCore(atom zapcore.LevelEnabler, file *os.File) zapcore.Core {
+	cfg := zapcore.EncoderConfig{
+		TimeKey:          "time",
+		LevelKey:         "level",
+		NameKey:          "logger",
+		CallerKey:        "caller",
+		FunctionKey:      zapcore.OmitKey,
+		MessageKey:       "msg",
+		StacktraceKey:    "stacktrace",
+		LineEnding:       zapcore.DefaultLineEnding,
+		ConsoleSeparator: " | ",
+		EncodeLevel:      bracketLevelEncoder,
+		EncodeTime:       zapcore.TimeEncoderOfLayout("2006-01-02 15:04:05.000"),
+		EncodeDuration:   zapcore.StringDurationEncoder,
+		EncodeCaller:     zapcore.ShortCallerEncoder,
+	}
+	if isInteractiveTerminal(file) {
+		cfg.EncodeLevel = zapcore.CapitalColorLevelEncoder
+	}
+	return zapcore.NewCore(zapcore.NewConsoleEncoder(cfg), zapcore.AddSync(file), atom)
+}
 
 // CustomLogger zap 日志记录器封装
 type CustomLogger struct {
@@ -63,24 +157,22 @@ func newLogger(debugMode bool, installDir, appName, debugName string) (*CustomLo
 		Compress:   true,
 	}
 
-	// 编码器配置
+	// 编码器配置（人类可读纯文本格式，无 ANSI 转义序列）
 	encoderConfig := zapcore.EncoderConfig{
-		TimeKey:        "time",
-		LevelKey:       "level",
-		NameKey:        "logger",
-		CallerKey:      "caller",
-		FunctionKey:    zapcore.OmitKey,
-		MessageKey:     "msg",
-		StacktraceKey:  "stacktrace",
-		LineEnding:     zapcore.DefaultLineEnding,
-		EncodeLevel:    zapcore.CapitalLevelEncoder,
-		EncodeTime:     zapcore.ISO8601TimeEncoder,
-		EncodeDuration: zapcore.StringDurationEncoder,
-		EncodeCaller:   zapcore.ShortCallerEncoder,
+		TimeKey:          "time",
+		LevelKey:         "level",
+		NameKey:          "logger",
+		CallerKey:        "caller",
+		FunctionKey:      zapcore.OmitKey,
+		MessageKey:       "msg",
+		StacktraceKey:    "stacktrace",
+		LineEnding:       zapcore.DefaultLineEnding,
+		ConsoleSeparator: " | ",
+		EncodeLevel:      bracketLevelEncoder,
+		EncodeTime:       zapcore.TimeEncoderOfLayout("2006-01-02 15:04:05.000"),
+		EncodeDuration:   zapcore.StringDurationEncoder,
+		EncodeCaller:     zapcore.ShortCallerEncoder,
 	}
-
-	consoleEncoderConfig := encoderConfig
-	consoleEncoderConfig.EncodeLevel = zapcore.CapitalColorLevelEncoder
 
 	// 设置日志级别
 	atom := zap.NewAtomicLevel()
@@ -92,13 +184,13 @@ func newLogger(debugMode bool, installDir, appName, debugName string) (*CustomLo
 		atom.SetLevel(zapcore.InfoLevel)
 	}
 
-	// 创建多个核心
-	consoleEncoder := zapcore.NewConsoleEncoder(consoleEncoderConfig)
-	fileEncoder := zapcore.NewJSONEncoder(encoderConfig)
+	fileEncoder := zapcore.NewConsoleEncoder(encoderConfig)
+	appSyncer := newUTF8BOMWriteSyncer(logFilePath, appLogRotate)
+	debugSyncer := newUTF8BOMWriteSyncer(debugFilePath, debugLogRotate)
 
 	appCore := zapcore.NewCore(
 		fileEncoder,
-		zapcore.AddSync(appLogRotate),
+		appSyncer,
 		zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
 			return lvl >= zapcore.InfoLevel
 		}),
@@ -106,18 +198,14 @@ func newLogger(debugMode bool, installDir, appName, debugName string) (*CustomLo
 
 	debugCore := zapcore.NewCore(
 		fileEncoder,
-		zapcore.AddSync(debugLogRotate),
+		debugSyncer,
 		zap.LevelEnablerFunc(func(lvl zapcore.Level) bool {
 			return debugEnabled.Load() && lvl < zapcore.InfoLevel
 		}),
 	)
 
-	// 控制台输出核心
-	consoleCore := zapcore.NewCore(
-		consoleEncoder,
-		zapcore.AddSync(os.Stdout),
-		atom,
-	)
+	// 控制台输出核心（重定向到文件时自动剥离 ANSI 颜色码）
+	consoleCore := newConsoleCore(atom, os.Stdout)
 
 	// 合并核心
 	core := zapcore.NewTee(appCore, debugCore, consoleCore)

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +43,8 @@ type Manager struct {
 	startMu                  sync.Mutex
 	starting                 atomic.Bool
 	startDone                chan struct{}
+	startCancel              context.CancelFunc
+	startGen                 uint64
 	lastTemp                 types.BridgeTemperatureData
 	lastTempAt               int64
 	temperatureCooldownUntil time.Time
@@ -155,8 +158,12 @@ func (m *Manager) beginStartAsync() <-chan struct{} {
 		return done
 	}
 
+	m.startGen++
+	gen := m.startGen
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	m.startDone = done
+	m.startCancel = cancel
 	m.starting.Store(true)
 	m.mutex.Lock()
 	m.setState(BridgeStateStarting, nil)
@@ -170,13 +177,18 @@ func (m *Manager) beginStartAsync() <-chan struct{} {
 				m.setState(BridgeStateFailed, fmt.Errorf("启动桥接程序时发生 panic: %v", recovered))
 				m.mutex.Unlock()
 			}
+			cancel()
 			m.startMu.Lock()
-			m.starting.Store(false)
-			close(done)
+			if m.startGen == gen {
+				m.starting.Store(false)
+				m.startCancel = nil
+				m.startDone = nil
+			}
 			m.startMu.Unlock()
+			close(done)
 		}()
 
-		if err := m.startStdio(); err != nil {
+		if err := m.startStdio(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			m.logger.Error("桥接程序后台启动失败: %v", err)
 		}
 	}()
@@ -188,13 +200,23 @@ func (m *Manager) IsStarting() bool {
 	return m.starting.Load()
 }
 
-func (m *Manager) startStdio() error {
+func (m *Manager) startStdio(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	setFailed := func(err error) {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		m.mutex.Lock()
 		if m.state != BridgeStateStopping && m.state != BridgeStateStopped {
 			m.setState(BridgeStateFailed, err)
 		}
 		m.mutex.Unlock()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	exeDir, err := filepath.Abs(filepath.Dir(os.Args[0]))
@@ -247,8 +269,10 @@ func (m *Manager) startStdio() error {
 	go m.forwardBridgeStderr(stderr)
 
 	lineCh := startLineReader(stdout)
-	if err := m.waitForReady(lineCh, bridgeStartupTimeout); err != nil {
-		m.logger.Error("桥接程序启动握手失败（已等待 %s）: %v", time.Since(startAt).Round(time.Millisecond), err)
+	if err := m.waitForReady(ctx, lineCh, bridgeStartupTimeout); err != nil {
+		if !errors.Is(err, context.Canceled) {
+			m.logger.Error("桥接程序启动握手失败（已等待 %s）: %v", time.Since(startAt).Round(time.Millisecond), err)
+		}
 		_ = stdin.Close()
 		_ = cmd.Process.Kill()
 		if job != nil {
@@ -262,7 +286,7 @@ func (m *Manager) startStdio() error {
 	}
 
 	m.mutex.Lock()
-	if m.state == BridgeStateStopping || m.state == BridgeStateStopped {
+	if ctx.Err() != nil || m.state == BridgeStateStopping || m.state == BridgeStateStopped {
 		m.mutex.Unlock()
 		_ = stdin.Close()
 		_ = cmd.Process.Kill()
@@ -271,6 +295,9 @@ func (m *Manager) startStdio() error {
 		}
 		go func() { _ = cmd.Wait() }()
 		go drainLines(lineCh)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return fmt.Errorf("桥接程序已请求停止")
 	}
 	m.cmd = cmd
@@ -335,9 +362,12 @@ func drainLines(ch <-chan string) {
 	}
 }
 
-func (m *Manager) waitForReady(lineCh <-chan string, timeout time.Duration) error {
+func (m *Manager) waitForReady(ctx context.Context, lineCh <-chan string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			return fmt.Errorf("等待桥接程序启动握手超时 (timeout=%s)", timeout)
@@ -345,6 +375,9 @@ func (m *Manager) waitForReady(lineCh <-chan string, timeout time.Duration) erro
 
 		timer := time.NewTimer(remaining)
 		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
 		case line, ok := <-lineCh:
 			timer.Stop()
 			if !ok {
@@ -560,10 +593,28 @@ func (m *Manager) closeConnUnsafe() {
 
 func (m *Manager) Stop() {
 	m.startMu.Lock()
-	defer m.startMu.Unlock()
+	cancel := m.startCancel
+	done := m.startDone
+	m.startGen++
+	m.starting.Store(false)
+	m.startCancel = nil
+	m.startDone = nil
 	m.mutex.Lock()
-	defer m.mutex.Unlock()
 	m.stopUnsafe()
+	m.mutex.Unlock()
+	m.startMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		timer := time.NewTimer(bridgeProcessExitWait)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
 }
 
 func (m *Manager) stopUnsafe() {

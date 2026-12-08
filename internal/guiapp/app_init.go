@@ -9,6 +9,7 @@ import (
 	"github.com/Eureka-o/FanControlPortable/internal/appmeta"
 	"github.com/Eureka-o/FanControlPortable/internal/config"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
+	"github.com/Eureka-o/FanControlPortable/internal/powernotify"
 	"github.com/Eureka-o/FanControlPortable/internal/theme"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 	"github.com/Eureka-o/FanControlPortable/internal/version"
@@ -34,11 +35,16 @@ func (a *App) Startup(ctx context.Context) {
 	if a.startedAt.IsZero() {
 		a.startedAt = time.Now()
 	}
+	a.onBattery.Store(powernotify.IsOnBatteryPower())
+	a.syncProcessEcoQoS()
+	log := ensureGUILogger()
 	if err := restoreWindowState(ctx); err != nil {
-		guiLogger.Warnf("restore window state failed: %v", err)
+		log.Warnf("restore window state failed: %v", err)
 	}
 
-	guiLogger.Infof("=== %s GUI 启动 ===", appmeta.AppName)
+	log.Infof("=== %s GUI 启动 ===", appmeta.AppName)
+	log.Infof("GUI 启动环境: version=%s themeMode=%s windowBlur=%s blurEnabled=%v monitorOnlySession=%v",
+		version.Get(), resolvedLaunchThemeMode, resolvedLaunchWindowBlur, resolvedBlurEnabled, monitorOnlySession.Load())
 	if err := cleanupStaleUpdateArtifacts(
 		filepath.Join(os.TempDir(), "FanControl-update"),
 		updateDownloadDirectory(config.GetInstallDir()),

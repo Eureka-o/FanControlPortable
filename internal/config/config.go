@@ -156,6 +156,7 @@ func (m *Manager) tryLoadFromPathLocked(configPath string) bool {
 	applyMissingRTSSDefaults(&config, rawConfig)
 	applyMissingThemeDefaults(&config, rawConfig)
 	applyMissingWindowBlurDefaults(&config, rawConfig)
+	applyMissingBatteryMonitorOnlyDefaults(&config, rawConfig)
 	applyMissingTemperatureDefaults(&config, rawConfig)
 	normalizeSpeedConfig(&config)
 	normalizeBlackSharkConfig(&config)
@@ -447,10 +448,21 @@ func applyMissingWindowBlurDefaults(cfg *types.AppConfig, rawConfig map[string]j
 		return
 	}
 	if _, ok := rawConfig["windowBlur"]; !ok {
-		cfg.WindowBlur = types.WindowBlurAcrylic
+		cfg.WindowBlur = types.WindowBlurMica
 		return
 	}
 	cfg.WindowBlur = types.NormalizeWindowBlur(cfg.WindowBlur)
+}
+
+func applyMissingBatteryMonitorOnlyDefaults(cfg *types.AppConfig, rawConfig map[string]json.RawMessage) {
+	if cfg == nil {
+		return
+	}
+	if _, ok := rawConfig["batteryMonitorOnlyMode"]; !ok {
+		cfg.BatteryMonitorOnlyMode = types.BatteryMonitorOnlyAutoStart
+		return
+	}
+	cfg.BatteryMonitorOnlyMode = types.NormalizeBatteryMonitorOnlyMode(cfg.BatteryMonitorOnlyMode)
 }
 
 func applyMissingTemperatureDefaults(cfg *types.AppConfig, rawConfig map[string]json.RawMessage) {

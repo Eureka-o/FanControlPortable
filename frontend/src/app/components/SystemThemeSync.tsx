@@ -222,7 +222,7 @@ export default function SystemThemeSync() {
     const rawMode = (state.config as any)?.themeMode;
     return typeof rawMode === 'string' && rawMode.trim() ? rawMode.trim() : null;
   });
-  const windowBlurMode = useAppStore((state) => (state.config as any)?.windowBlur || 'acrylic');
+  const windowBlurMode = useAppStore((state) => (state.config as any)?.windowBlur || 'mica');
 
   useLayoutEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)');

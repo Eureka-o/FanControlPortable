@@ -146,8 +146,11 @@ test('treats sub-threshold CPU power as unavailable instead of rendering 0 W', (
 
 test('activates sensor catalog only while TemperatureBaselineSection is mounted and supports manual GPU probe without layout shift', () => {
   const baseline = readFileSync(new URL('../src/app/components/settings/TemperatureBaselineSection.tsx', import.meta.url), 'utf8');
+  assert.match(control, /isActive=\{activeSettingsTab === 'fan'\}/);
+  assert.match(baseline, /if \(!isActive\) \{\s*return;\s*\}/s);
   assert.match(baseline, /apiService\.setSensorCatalogActive\(true\)/);
   assert.match(baseline, /apiService\.setSensorCatalogActive\(false\)/);
+  assert.match(baseline, /\}, \[isActive\]\);/);
   assert.match(baseline, /apiService\.probeGpuSensors\(\)/);
   assert.equal((baseline.match(/flex h-8 items-center justify-between gap-2/g) ?? []).length, 2);
   assert.equal((baseline.match(/hintClassName="h-5 truncate leading-5"/g) ?? []).length, 2);
@@ -183,4 +186,27 @@ test('restores dark-mode orange accent and keeps thicker centered SemiGauge card
   assert.match(status, /<MetricGaugeSlot className="flex-1">\s*<TempGaugeDisplay temp=\{cpuDisplayTemp\}/);
   assert.match(status, /<MetricGaugeSlot[\s\S]*?className="flex-1"[\s\S]*?notice=\{gpuAutoIdleNote && gpuNotPolledTooltip[\s\S]*?<TempGaugeDisplay/);
   assert.match(status, /<MetricGaugeSlot className="flex-1">\s*<FanSpeedDisplay/);
+});
+
+test('exposes homepage exit switch for session monitor-only and wires battery foreground power saving', () => {
+  const motion = readFileSync(new URL('../src/app/components/MotionProvider.tsx', import.meta.url), 'utf8');
+  assert.match(status, /isMonitorOnlyHero && monitorOnlySession && onDisableMonitorOnlySession/);
+  assert.match(status, /data-monitor-only-session-exit="true"/);
+  assert.match(status, /deviceStatus\.monitorOnly\.exitSwitchLabel/);
+  assert.match(page, /await apiService\.restartCore\(false\)/);
+  assert.match(page, /onDisableMonitorOnlySession=\{\(\) => setExitMonitorOnlyDialogOpen\(true\)\}/);
+  assert.match(motion, /MotionConfig reducedMotion=\{onBattery \? 'always' : 'user'\}/);
+  assert.match(motion, /root\.dataset\.powerMode = 'battery'/);
+  assert.match(globalsCss, /html\[data-power-mode="battery"\]/);
+
+  for (const locale of ['zh-CN', 'en-US', 'ja-JP']) {
+    const messages = JSON.parse(readFileSync(new URL(`../src/app/locales/${locale}/translation.json`, import.meta.url), 'utf8'));
+    const mo = messages.deviceStatus?.monitorOnly;
+    assert.ok(mo?.exitSwitchLabel, `${locale} missing exitSwitchLabel`);
+    assert.ok(mo?.exitDialogTitle, `${locale} missing exitDialogTitle`);
+    assert.ok(mo?.exitConfirm, `${locale} missing exitConfirm`);
+    assert.ok(mo?.batteryAutoBadge, `${locale} missing batteryAutoBadge`);
+    assert.ok(mo?.batteryAutoActive, `${locale} missing batteryAutoActive`);
+    assert.ok(mo?.sessionActive, `${locale} missing sessionActive`);
+  }
 });

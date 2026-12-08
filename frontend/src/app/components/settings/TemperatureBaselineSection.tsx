@@ -15,6 +15,7 @@ interface TemperatureBaselineSectionProps {
   config: types.AppConfig;
   temperature: types.TemperatureData | null;
   loadingStates: Record<string, boolean>;
+  isActive?: boolean;
   onTempSourceChange: (source: string) => void | Promise<void>;
   onGpuReadModeChange: (mode: string) => void | Promise<void>;
   onGpuDeviceChange: (deviceKey: string) => void | Promise<void>;
@@ -72,6 +73,7 @@ export default function TemperatureBaselineSection({
   config,
   temperature,
   loadingStates,
+  isActive = true,
   onTempSourceChange,
   onGpuReadModeChange,
   onGpuDeviceChange,
@@ -91,6 +93,9 @@ export default function TemperatureBaselineSection({
   const [probingGpuSensors, setProbingGpuSensors] = useState(false);
 
   useEffect(() => {
+    if (!isActive) {
+      return;
+    }
     let cancelled = false;
     void apiService.setSensorCatalogActive(true)
       .then((fresh) => {
@@ -103,7 +108,7 @@ export default function TemperatureBaselineSection({
       cancelled = true;
       void apiService.setSensorCatalogActive(false).catch(() => {});
     };
-  }, []);
+  }, [isActive]);
 
   const handleProbeGpuSensors = async () => {
     if (probingGpuSensors) {

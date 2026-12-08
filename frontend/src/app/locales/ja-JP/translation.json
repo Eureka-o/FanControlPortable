@@ -503,6 +503,15 @@
       "cancel": "キャンセル",
       "confirm": "有効化",
       "restartFailed": "モニター専用モードの有効化に失敗しました: {{error}}",
+      "exitSwitchLabel": "モニター専用",
+      "exitDialogTitle": "モニター専用モードを終了して再起動",
+      "exitDialogDescription": "フロントエンドとバックグラウンドサービスを再起動して通常モードに戻します。",
+      "exitDialogHint": "再起動後はデバイスの検索・接続・ファン制御が再開されます（バッテリー駆動中の省電力表示と GPU 保護は維持されます）。",
+      "exitConfirm": "終了して再起動",
+      "exitRestartFailed": "モニター専用モードの終了に失敗しました: {{error}}",
+      "batteryAutoBadge": "バッテリー省電力",
+      "batteryAutoActive": "バッテリー起動を検出し、今回のみのモニター専用モードを有効にしました。スイッチをオフにして再起動すると通常モードに戻ります。",
+      "sessionActive": "今回のみのモニター専用モードが有効です。右側のスイッチをオフにして再起動すると通常モードに戻ります。",
       "sensorOnly": "モニター専用モード: デバイス接続と制御は無効です",
       "heroTitle": "モニター専用モード",
       "heroBadge": "センサー監視中",
@@ -1448,6 +1457,9 @@
       "monitorOnlyTitle": "モニター専用モード",
       "monitorOnlyDescription": "デバイスが長時間そばにない場合に有効にします。性能監視だけを残し、デバイス接続と制御を無効にします。",
       "monitorOnlyTip": "変更時にフロントエンドとバックグラウンドサービスを再起動します。",
+      "batteryMonitorOnlyTitle": "バッテリー起動時のモニター専用（省電力）",
+      "batteryMonitorOnlyDescription": "バッテリー駆動での起動時に1回限りのモニター専用モードへ入り、デバイス検索と接続を省いて消費電力を抑えます。",
+      "batteryMonitorOnlyTip": "起動時のみ判定し、稼働中の電源切替には影響しません。ホーム画面から解除すると通常モードへ戻ります。",
       "temperatureHistoryTitle": "バックグラウンド履歴記録",
       "temperatureHistoryDescription": "温度・電力・ファンの推移をバックグラウンドで記録して自動保存し、ホームとカーブ画面に同期します。",
       "temperatureHistoryRetentionTitle": "履歴の保持期間",
@@ -1750,6 +1762,11 @@
         "acrylic": "Acrylic",
         "mica": "Mica",
         "tabbed": "Mica Alt",
+        "off": "オフ"
+      },
+      "batteryMonitorOnly": {
+        "autostart": "自動起動・バッテリー時のみ",
+        "startup": "バッテリー起動ごとに有効",
         "off": "オフ"
       },
       "lightMode": {

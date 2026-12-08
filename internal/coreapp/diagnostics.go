@@ -55,6 +55,11 @@ type diagnosticsConfigSummary struct {
 	CustomSpeedRPM                    int                            `json:"customSpeedRPM"`
 	TempUpdateRate                    int                            `json:"tempUpdateRate"`
 	TempSampleCount                   int                            `json:"tempSampleCount"`
+	ThemeMode                         string                         `json:"themeMode,omitempty"`
+	WindowBlur                        string                         `json:"windowBlur,omitempty"`
+	MonitorOnly                       bool                           `json:"monitorOnly"`
+	BatteryMonitorOnlyMode            string                         `json:"batteryMonitorOnlyMode,omitempty"`
+	PowerSpoofEnabled                 bool                           `json:"powerSpoofEnabled"`
 	TemperatureSelection              types.TemperatureSelection     `json:"temperatureSelection"`
 	SmartControl                      diagnosticsSmartControlSummary `json:"smartControl"`
 	FanCurvePointCount                int                            `json:"fanCurvePointCount"`
@@ -199,6 +204,9 @@ func (a *CoreApp) ExportDiagnostics() (types.DiagnosticsBundle, error) {
 		}
 	}
 
+	if err := addHardwareProfileJSON(zw, installDir, cfg.ConfigPath); err != nil {
+		return types.DiagnosticsBundle{}, err
+	}
 	if err := addRecentLogs(zw, logDir, &skippedLogs); err != nil {
 		skippedLogs = append(skippedLogs, diagnosticsSkippedLog{Name: logDir, Reason: err.Error()})
 	}
@@ -264,6 +272,11 @@ func buildDiagnosticsConfigSummary(cfg types.AppConfig) diagnosticsConfigSummary
 		CustomSpeedRPM:                    cfg.CustomSpeedRPM,
 		TempUpdateRate:                    cfg.TempUpdateRate,
 		TempSampleCount:                   cfg.TempSampleCount,
+		ThemeMode:                         cfg.ThemeMode,
+		WindowBlur:                        cfg.WindowBlur,
+		MonitorOnly:                       cfg.MonitorOnly,
+		BatteryMonitorOnlyMode:            types.NormalizeBatteryMonitorOnlyMode(cfg.BatteryMonitorOnlyMode),
+		PowerSpoofEnabled:                 cfg.PowerSpoofEnabled,
 		TemperatureSelection: types.TemperatureSelection{
 			TempSource:            cfg.TempSource,
 			GpuDevice:             cfg.GpuDevice,
@@ -361,6 +374,30 @@ func cloneStringMap(in map[string]string) map[string]string {
 		out[key] = value
 	}
 	return out
+}
+
+func addHardwareProfileJSON(zw *zip.Writer, installDir, configPath string) error {
+	candidates := make([]string, 0, 2)
+	if trimmed := strings.TrimSpace(installDir); trimmed != "" {
+		candidates = append(candidates, filepath.Join(trimmed, "config", "hardware-profile.json"))
+	}
+	if trimmed := strings.TrimSpace(configPath); trimmed != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(trimmed), "hardware-profile.json"))
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	for _, candidate := range candidates {
+		cleaned := filepath.Clean(candidate)
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		data, err := os.ReadFile(cleaned)
+		if err != nil {
+			continue
+		}
+		return addZipBytes(zw, "hardware-profile.json", data)
+	}
+	return nil
 }
 
 func addRecentLogs(zw *zip.Writer, logDir string, skipped *[]diagnosticsSkippedLog) error {

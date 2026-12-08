@@ -1002,3 +1002,47 @@ func TestEventHandlerConcurrentUpdate(t *testing.T) {
 		t.Fatal("current-generation events were not delivered")
 	}
 }
+
+func TestClientVisibilityGatesInteractiveAndHighFreqBroadcast(t *testing.T) {
+	server := NewServer(func(req Request) Response {
+		return Response{Success: true}
+	}, nil)
+	state := newEventTestClient(t, server)
+	state.interactive.Store(true)
+	if !server.HasInteractiveClients() || !server.HasVisibleClients() {
+		t.Fatal("expected default client state to be visible and interactive")
+	}
+
+	// Marking client hidden removes it from interactive/visible sets and suppresses high-freq events.
+	state.hidden.Store(true)
+	if server.HasInteractiveClients() {
+		t.Fatal("hidden client should not count as interactive")
+	}
+	if server.HasVisibleClients() {
+		t.Fatal("hidden client should not count as visible")
+	}
+	server.BroadcastEvent(EventTemperatureUpdate, map[string]int{"cpuTemp": 65})
+	select {
+	case payload := <-state.writeCh:
+		t.Fatalf("high-frequency event was delivered to hidden client: %s", payload)
+	default:
+	}
+
+	// Critical events still deliver while hidden.
+	server.BroadcastEvent(EventConfigUpdate, map[string]bool{"ok": true})
+	if event := readQueuedEvent(t, state); event.Type != EventConfigUpdate {
+		t.Fatalf("critical event = %q, want %q", event.Type, EventConfigUpdate)
+	}
+
+	// Restoring visibility resumes interactive/visible checks and wake notification.
+	state.hidden.Store(false)
+	server.notifyInteractiveWake()
+	select {
+	case <-server.InteractiveClientWake():
+	default:
+		t.Fatal("expected InteractiveClientWake to be signaled")
+	}
+	if !server.HasInteractiveClients() || !server.HasVisibleClients() {
+		t.Fatal("restored client should be visible and interactive")
+	}
+}

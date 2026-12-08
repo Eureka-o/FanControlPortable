@@ -148,6 +148,7 @@ func (a *CoreApp) UpdateConfig(cfg types.AppConfig) error {
 	cfg.LightStrip, _ = normalizeLightStripConfig(cfg.LightStrip)
 	cfg.ThemeMode = types.NormalizeThemeMode(cfg.ThemeMode)
 	cfg.WindowBlur = types.NormalizeWindowBlur(cfg.WindowBlur)
+	cfg.BatteryMonitorOnlyMode = types.NormalizeBatteryMonitorOnlyMode(cfg.BatteryMonitorOnlyMode)
 	if cfg.DeviceTransport == "" {
 		cfg.DeviceTransport = oldCfg.DeviceTransport
 	}

@@ -8,10 +8,10 @@ func TestNormalizeWindowBlurMaterial(t *testing.T) {
 		"mica":    "mica",
 		"tabbed":  "tabbed",
 		"off":     "off",
-		"on":      "acrylic",
-		"auto":    "acrylic",
-		"":        "acrylic",
-		"unknown": "acrylic",
+		"on":      "mica",
+		"auto":    "mica",
+		"":        "mica",
+		"unknown": "mica",
 	}
 	for input, want := range tests {
 		if got := NormalizeWindowBlur(input); got != want {
@@ -20,10 +20,28 @@ func TestNormalizeWindowBlurMaterial(t *testing.T) {
 	}
 }
 
-func TestDefaultConfigUsesAcrylicAndTemperatureRisePrediction(t *testing.T) {
+func TestNormalizeBatteryMonitorOnlyMode(t *testing.T) {
+	tests := map[string]string{
+		"autostart": BatteryMonitorOnlyAutoStart,
+		"STARTUP":   BatteryMonitorOnlyStartup,
+		"off":       BatteryMonitorOnlyOff,
+		"":          BatteryMonitorOnlyAutoStart,
+		"invalid":   BatteryMonitorOnlyAutoStart,
+	}
+	for input, want := range tests {
+		if got := NormalizeBatteryMonitorOnlyMode(input); got != want {
+			t.Errorf("NormalizeBatteryMonitorOnlyMode(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestDefaultConfigUsesMicaAndTemperatureRisePrediction(t *testing.T) {
 	cfg := GetDefaultConfig(false)
-	if cfg.WindowBlur != "acrylic" {
-		t.Fatalf("WindowBlur = %q, want acrylic", cfg.WindowBlur)
+	if cfg.WindowBlur != "mica" {
+		t.Fatalf("WindowBlur = %q, want mica", cfg.WindowBlur)
+	}
+	if cfg.BatteryMonitorOnlyMode != BatteryMonitorOnlyAutoStart {
+		t.Fatalf("BatteryMonitorOnlyMode = %q, want %q", cfg.BatteryMonitorOnlyMode, BatteryMonitorOnlyAutoStart)
 	}
 	if !cfg.SmartControl.TemperatureRisePrediction {
 		t.Fatal("temperature rise prediction should default to enabled")

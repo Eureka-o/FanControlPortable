@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 )
@@ -184,5 +185,86 @@ func TestFormatPowerWattsHidesSubThresholdNoise(t *testing.T) {
 	}
 	if got := formatPowerWatts(0.06); got != "0.1 W" {
 		t.Fatalf("formatPowerWatts(0.06) = %q, want \"0.1 W\"", got)
+	}
+}
+
+func TestFirstRegisterSettleDelay(t *testing.T) {
+	if got := firstRegisterSettleDelay(true, 10*time.Hour); got != trayAutoStartSettleDelay {
+		t.Fatalf("autostart settle = %v, want %v", got, trayAutoStartSettleDelay)
+	}
+	if got := firstRegisterSettleDelay(false, 45*time.Second); got != trayFirstRegisterSettleDelay {
+		t.Fatalf("early-boot non-autostart settle = %v, want %v", got, trayFirstRegisterSettleDelay)
+	}
+	if got := firstRegisterSettleDelay(false, trayLoginPhaseWindow+time.Second); got != 0 {
+		t.Fatalf("late non-autostart settle = %v, want 0", got)
+	}
+}
+
+func TestPreRunQuitAndCheckHealthDoNotPanicOrRequestRestartBeforeRun(t *testing.T) {
+	m := NewManager(nil, []byte{1, 2, 3})
+	atomic.StoreInt32(&m.initialized, 1)
+	m.readyFalseSince.Store(time.Now().Add(-5 * time.Minute).Unix())
+
+	m.CheckHealth()
+	if m.lastRestartTry.Load() != 0 {
+		t.Fatal("CheckHealth must not trigger restart before systray.Run enters running state")
+	}
+
+	m.RefreshIcon()
+	if m.lastRestartTry.Load() != 0 {
+		t.Fatal("RefreshIcon must not trigger restart before systray.Run enters running state")
+	}
+
+	m.quitSystrayInstance()
+}
+
+func TestMissingIconReannounceCooldownAndHealthStaleBackoff(t *testing.T) {
+	if got := missingIconReannounceCooldown("manual-refresh", true, 4); got != 0 {
+		t.Fatalf("forced cooldown = %v, want 0", got)
+	}
+	if got := missingIconReannounceCooldown("startup-watch", false, 3); got != trayMissingIconReannounceCooldown {
+		t.Fatalf("startup-watch cooldown = %v, want %v", got, trayMissingIconReannounceCooldown)
+	}
+
+	cases := []struct {
+		attempts int32
+		want     time.Duration
+	}{
+		{0, trayMissingIconReannounceCooldown},
+		{1, 60 * time.Second},
+		{2, 120 * time.Second},
+		{3, 240 * time.Second},
+		{4, trayHealthMissingIconMaxBackoff},
+		{9, trayHealthMissingIconMaxBackoff},
+	}
+	for _, tc := range cases {
+		if got := missingIconReannounceCooldown("health-monitor", false, tc.attempts); got != tc.want {
+			t.Fatalf("health-monitor cooldown(attempts=%d) = %v, want %v", tc.attempts, got, tc.want)
+		}
+	}
+
+	m := NewManager(nil, []byte{1, 2, 3})
+	atomic.StoreInt32(&m.initialized, 1)
+	atomic.StoreInt32(&m.readyState, 1)
+	m.lastIconRefresh.Store(time.Now().Add(-5 * time.Minute).Unix())
+	m.missingIconAttempts.Store(1)
+	m.CheckHealth()
+	if m.lastReannounceUnix.Load() != 0 {
+		t.Fatal("CheckHealth should defer health-stale reannounce while missingIconAttempts > 0")
+	}
+}
+
+func TestShouldAbortStalledStartupTray(t *testing.T) {
+	if abort, _ := shouldAbortStalledStartupTray(2*time.Second, 0, false); abort {
+		t.Fatal("should not abort before startup timeout when no systray window exists")
+	}
+	if abort, _ := shouldAbortStalledStartupTray(2*time.Second, trayStartupWindowReadyGrace-time.Millisecond, true); abort {
+		t.Fatal("should allow grace period after systray window creation before aborting")
+	}
+	if abort, reason := shouldAbortStalledStartupTray(2*time.Second, trayStartupWindowReadyGrace, true); !abort || reason == "" {
+		t.Fatalf("expected fast abort once systray window stalls without onTrayReady, got (%v, %q)", abort, reason)
+	}
+	if abort, reason := shouldAbortStalledStartupTray(trayStartupReadyTimeout, 0, false); !abort || reason == "" {
+		t.Fatalf("expected fallback abort at trayStartupReadyTimeout, got (%v, %q)", abort, reason)
 	}
 }

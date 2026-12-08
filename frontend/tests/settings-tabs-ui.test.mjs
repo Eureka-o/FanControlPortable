@@ -178,3 +178,20 @@ test('prevents settings panels from trapping bottom scroll or showing click focu
   assert.match(styles, /\.app-scroll-root\s*\{[\s\S]*?overflow-anchor:\s*none/);
   assert.match(styles, /\[data-theme-ui="setting-section"\],[\s\S]*?overflow:\s*clip/);
 });
+
+test('exposes battery startup monitor-only scheme in System Settings with full locale coverage', () => {
+  assert.match(systemSettingsSource, /BATTERY_MONITOR_ONLY_OPTIONS/);
+  assert.match(systemSettingsSource, /controlPanel\.system\.batteryMonitorOnlyTitle/);
+  assert.match(systemSettingsSource, /batteryMonitorOnlyMode/);
+  assert.match(systemSettingsSource, /disabled=\{config\.monitorOnly === true\}/);
+
+  for (const locale of ['zh-CN', 'en-US', 'ja-JP']) {
+    const data = JSON.parse(readFileSync(new URL(`../src/app/locales/${locale}/translation.json`, import.meta.url), 'utf8'));
+    assert.ok(data.controlPanel?.system?.batteryMonitorOnlyTitle, `${locale} missing batteryMonitorOnlyTitle`);
+    assert.ok(data.controlPanel?.system?.batteryMonitorOnlyDescription, `${locale} missing batteryMonitorOnlyDescription`);
+    assert.ok(data.controlPanel?.system?.batteryMonitorOnlyTip, `${locale} missing batteryMonitorOnlyTip`);
+    for (const option of ['autostart', 'startup', 'off']) {
+      assert.ok(data.controlPanel?.options?.batteryMonitorOnly?.[option], `${locale} missing batteryMonitorOnly.${option}`);
+    }
+  }
+});

@@ -25,6 +25,13 @@ namespace FanControl.TempBridge
     internal static class GpuActivityDetector
     {
         private const ulong DiscreteMemoryThreshold = 512UL * 1024UL * 1024UL;
+        private const uint DxgiAdapterFlagSoftware = 2;
+        private const uint KmtQueryAdapterInfoTypeAdapterType = 15;
+        internal const uint D3dkmtAdapterTypeSoftwareDevice = 1u << 2;
+        internal const uint D3dkmtAdapterTypeHybridDiscrete = 1u << 4;
+        internal const uint D3dkmtAdapterTypeHybridIntegrated = 1u << 5;
+        internal const uint D3dkmtAdapterTypeIndirectDisplayDevice = 1u << 6;
+        internal const uint D3dkmtAdapterTypeParavirtualized = 1u << 7;
         private const double ActiveEngineUtilizationThreshold = 2;
         private const int AdapterCacheSeconds = 300;
         private const int PdhSampleIntervalMs = 50;
@@ -63,6 +70,33 @@ namespace FanControl.TempBridge
         private static readonly Regex EnginePidPattern = new Regex(
             @"pid_(\d+)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex ExplicitDiscreteAmdPattern = new Regex(
+            @"(?i)\b(rx\s*\d|radeon\s+pro|firepro|instinct|radeon\s+vii|vega\s*(56|64|frontier)|wx\s*\d|pro\s+w\d|r[579]\s*\d{3}|hd\s*\d{4})",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex IntegratedAmdModelPattern = new Regex(
+            @"(?i)\b(610|660|680|740|760|780|820|840|860|880|890)m\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex IntegratedAmdStrixHaloPattern = new Regex(
+            @"(?i)\b80[456]0s\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex IntegratedAmdVegaPattern = new Regex(
+            @"(?i)\bvega\s*(3|6|7|8|9|10|11)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex IntegratedAmdLegacyApuPattern = new Regex(
+            @"(?i)\bradeon(?:\(tm\))?\s+r[2-7]\s+graphics\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly string[] IntegratedAmdApuCodenames =
+        {
+            "renoir", "cezanne", "barcelo", "rembrandt", "phoenix",
+            "hawk point", "strix", "krackan", "van gogh", "mendocino",
+            "picasso", "raven"
+        };
+        private static readonly Regex IntegratedIntelArcPattern = new Regex(
+            @"(?i)\barc(?:\(tm\))?\s*(b3\d0|\d{3}[vt])\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex ExplicitDiscreteIntelPattern = new Regex(
+            @"(?i)\b(arc(?:\(tm\))?\s*(?:a[357]\d{2}m?|b[579]\d{2}m?|pro\s*[ab]\d{2,3}m?)|iris(?:\(r\))?\s*xe\s*max|dg[12])\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static DevPropKey DevPkeyDeviceDesc = new DevPropKey
         {
@@ -94,6 +128,28 @@ namespace FanControl.TempBridge
         {
             public uint LowPart;
             public int HighPart;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3dkmtOpenAdapterFromLuid
+        {
+            public Luid AdapterLuid;
+            public uint hAdapter;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3dkmtCloseAdapter
+        {
+            public uint hAdapter;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct D3dkmtQueryAdapterInfo
+        {
+            public uint hAdapter;
+            public uint Type;
+            public IntPtr pPrivateDriverData;
+            public uint PrivateDriverDataSize;
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -154,6 +210,15 @@ namespace FanControl.TempBridge
 
         [DllImport("gdi32.dll")]
         private static extern int D3DKMTQueryStatistics(IntPtr queryStatistics);
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTOpenAdapterFromLuid(ref D3dkmtOpenAdapterFromLuid openAdapter);
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTQueryAdapterInfo(ref D3dkmtQueryAdapterInfo queryAdapterInfo);
+
+        [DllImport("gdi32.dll")]
+        private static extern int D3DKMTCloseAdapter(ref D3dkmtCloseAdapter closeAdapter);
 
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
         private static extern uint CM_Get_Device_ID_List_SizeW(out uint pulLen, string pszFilter, uint ulFlags);
@@ -951,16 +1016,20 @@ namespace FanControl.TempBridge
                     try
                     {
                         DxgiAdapterDesc1 desc;
-                        if (adapter.GetDesc1(out desc) == 0)
+                        if (adapter.GetDesc1(out desc) == 0 && (desc.Flags & DxgiAdapterFlagSoftware) == 0)
                         {
                             string vendor = DetectVendor(desc.VendorId, desc.Description);
+                            uint adapterTypeFlags;
+                            uint? resolvedAdapterType = TryQueryD3dkmtAdapterType(desc.AdapterLuid, out adapterTypeFlags)
+                                ? (uint?)adapterTypeFlags
+                                : null;
                             adapters.Add(new AdapterInfo
                             {
                                 Name = desc.Description ?? string.Empty,
                                 Vendor = vendor,
                                 Luid = FormatLuid(desc.AdapterLuid),
                                 RawLuid = desc.AdapterLuid,
-                                Discrete = IsDiscreteAdapter(vendor, desc.DedicatedVideoMemory)
+                                Discrete = IsDiscreteGpu(vendor, desc.Description, string.Empty, desc.DedicatedVideoMemory.ToUInt64(), resolvedAdapterType)
                             });
                         }
                     }
@@ -1090,17 +1159,215 @@ namespace FanControl.TempBridge
             }
         }
 
-        private static bool IsDiscreteAdapter(string vendor, UIntPtr dedicatedVideoMemory)
+        internal static bool IsVirtualAdapter(string name, string pnpDeviceId)
         {
-            ulong dedicatedBytes = dedicatedVideoMemory.ToUInt64();
-            if (string.Equals(vendor, "nvidia", StringComparison.OrdinalIgnoreCase))
+            string text = ((name ?? string.Empty) + " " + (pnpDeviceId ?? string.Empty)).ToLowerInvariant();
+            return text.Contains("virtual") ||
+                   text.Contains("microsoft basic") ||
+                   text.Contains("idd") ||
+                   text.Contains("indirect") ||
+                   text.Contains("remotefx") ||
+                   text.Contains("todesk");
+        }
+
+        private static bool TryQueryD3dkmtAdapterType(Luid adapterLuid, out uint adapterTypeFlags)
+        {
+            adapterTypeFlags = 0;
+            uint hAdapter = 0;
+            IntPtr buffer = IntPtr.Zero;
+            try
+            {
+                var openAdapter = new D3dkmtOpenAdapterFromLuid
+                {
+                    AdapterLuid = adapterLuid
+                };
+                if (D3DKMTOpenAdapterFromLuid(ref openAdapter) != 0 || openAdapter.hAdapter == 0)
+                {
+                    return false;
+                }
+
+                hAdapter = openAdapter.hAdapter;
+                buffer = Marshal.AllocHGlobal(sizeof(uint));
+                Marshal.WriteInt32(buffer, 0);
+                var queryInfo = new D3dkmtQueryAdapterInfo
+                {
+                    hAdapter = hAdapter,
+                    Type = KmtQueryAdapterInfoTypeAdapterType,
+                    pPrivateDriverData = buffer,
+                    PrivateDriverDataSize = sizeof(uint)
+                };
+                if (D3DKMTQueryAdapterInfo(ref queryInfo) != 0)
+                {
+                    return false;
+                }
+
+                adapterTypeFlags = unchecked((uint)Marshal.ReadInt32(buffer));
+                return true;
+            }
+            catch
+            {
+                adapterTypeFlags = 0;
+                return false;
+            }
+            finally
+            {
+                if (buffer != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+                if (hAdapter != 0)
+                {
+                    try
+                    {
+                        var closeAdapter = new D3dkmtCloseAdapter { hAdapter = hAdapter };
+                        D3DKMTCloseAdapter(ref closeAdapter);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        internal static bool IsDiscreteGpu(string vendor, string name, string pnpDeviceId, ulong dedicatedBytes, uint? adapterTypeFlags = null)
+        {
+            if (IsVirtualAdapter(name, pnpDeviceId))
+            {
+                return false;
+            }
+
+            if (adapterTypeFlags.HasValue &&
+                (adapterTypeFlags.Value & (D3dkmtAdapterTypeSoftwareDevice | D3dkmtAdapterTypeIndirectDisplayDevice | D3dkmtAdapterTypeParavirtualized)) != 0)
+            {
+                return false;
+            }
+
+            string normalizedVendor = (vendor ?? string.Empty).Trim().ToLowerInvariant();
+            string trimmedName = (name ?? string.Empty).Trim();
+            string combined = (trimmedName + " " + (pnpDeviceId ?? string.Empty)).ToLowerInvariant();
+            bool isIntel = normalizedVendor == "intel" || combined.Contains("intel") || combined.Contains("ven_8086");
+            bool isAmd = normalizedVendor == "amd" || combined.Contains("amd") || combined.Contains("radeon") ||
+                         combined.Contains("ven_1002") || combined.Contains("ven_1022");
+            bool isNvidia = normalizedVendor == "nvidia" || combined.Contains("nvidia") || combined.Contains("ven_10de");
+
+            // Explicit integrated-GPU guards must run before WDDM hybrid bits and VRAM heuristics
+            // so modern shared-memory iGPUs (e.g. Arc B390, Radeon 780M) are never misclassified.
+            if (isIntel && IsIntegratedIntelGpuName(trimmedName))
+            {
+                return false;
+            }
+
+            if (isAmd && !IsExplicitDiscreteAmdGpuName(trimmedName) && IsIntegratedAmdGpuName(trimmedName))
+            {
+                return false;
+            }
+
+            if (adapterTypeFlags.HasValue)
+            {
+                uint flags = adapterTypeFlags.Value;
+                if ((flags & D3dkmtAdapterTypeHybridIntegrated) != 0)
+                {
+                    return false;
+                }
+                if ((flags & D3dkmtAdapterTypeHybridDiscrete) != 0)
+                {
+                    return true;
+                }
+            }
+
+            if (isNvidia)
             {
                 return true;
             }
-            if (string.Equals(vendor, "amd", StringComparison.OrdinalIgnoreCase))
+
+            if (isIntel)
             {
+                return IsExplicitDiscreteIntelGpuName(trimmedName);
+            }
+
+            if (isAmd)
+            {
+                if (IsExplicitDiscreteAmdGpuName(trimmedName))
+                {
+                    return true;
+                }
                 return dedicatedBytes >= DiscreteMemoryThreshold;
             }
+
+            return false;
+        }
+
+        private static bool IsExplicitDiscreteIntelGpuName(string name)
+        {
+            return !string.IsNullOrEmpty(name) && ExplicitDiscreteIntelPattern.IsMatch(name);
+        }
+
+        private static bool IsIntegratedIntelGpuName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name) || IsExplicitDiscreteIntelGpuName(name))
+            {
+                return false;
+            }
+
+            if (IntegratedIntelArcPattern.IsMatch(name))
+            {
+                return true;
+            }
+
+            string normalized = name.Trim().ToLowerInvariant();
+            if (normalized == "intel(r) arc(tm) graphics" ||
+                normalized == "intel arc graphics" ||
+                normalized == "arc(tm) graphics" ||
+                normalized == "arc graphics" ||
+                normalized == "intel(r) graphics" ||
+                normalized == "intel graphics")
+            {
+                return true;
+            }
+
+            return normalized.Contains("uhd graphics") ||
+                   normalized.Contains("hd graphics") ||
+                   normalized.Contains("iris") ||
+                   normalized.Contains("xe graphics");
+        }
+
+        private static bool IsExplicitDiscreteAmdGpuName(string name)
+        {
+            return !string.IsNullOrEmpty(name) && ExplicitDiscreteAmdPattern.IsMatch(name);
+        }
+
+        private static bool IsIntegratedAmdGpuName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return false;
+            }
+
+            string normalized = name.Trim().ToLowerInvariant();
+            if (normalized == "amd radeon(tm) graphics" ||
+                normalized == "amd radeon graphics" ||
+                normalized == "radeon(tm) graphics" ||
+                normalized == "radeon graphics")
+            {
+                return true;
+            }
+
+            if (IntegratedAmdModelPattern.IsMatch(name) ||
+                IntegratedAmdStrixHaloPattern.IsMatch(name) ||
+                IntegratedAmdVegaPattern.IsMatch(name) ||
+                IntegratedAmdLegacyApuPattern.IsMatch(name))
+            {
+                return true;
+            }
+
+            for (int i = 0; i < IntegratedAmdApuCodenames.Length; i++)
+            {
+                if (normalized.Contains(IntegratedAmdApuCodenames[i]))
+                {
+                    return true;
+                }
+            }
+
             return false;
         }
 

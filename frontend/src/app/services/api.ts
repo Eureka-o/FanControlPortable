@@ -660,6 +660,10 @@ class ApiService {
     return EventsOn('system-resume', callback);
   }
 
+  onPowerStatusUpdate(callback: (payload: { onBattery?: boolean }) => void): () => void {
+    return EventsOn('power-status-update', callback);
+  }
+
   onHotkeyTriggered(callback: (payload: { action: string; shortcut: string; success: boolean; message: string }) => void): () => void {
     return EventsOn('hotkey-triggered', callback);
   }

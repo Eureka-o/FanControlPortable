@@ -70,6 +70,7 @@ func main() {
 	debugMode := false
 	isAutoStart := false
 	monitorOnlySession := false
+	skipBatteryAutoMonitorOnly := false
 
 	for _, arg := range os.Args {
 		switch arg {
@@ -79,6 +80,8 @@ func main() {
 			isAutoStart = true
 		case "--monitor-only-session":
 			monitorOnlySession = true
+		case "--no-battery-monitor-only":
+			skipBatteryAutoMonitorOnly = true
 		}
 	}
 
@@ -86,6 +89,9 @@ func main() {
 	app = coreapp.NewCoreApp(debugMode, isAutoStart, iconData)
 	if monitorOnlySession {
 		app.SetSessionMonitorOnly(true)
+	}
+	if skipBatteryAutoMonitorOnly {
+		app.SetSkipBatteryAutoMonitorOnly(true)
 	}
 
 	// 启动应用

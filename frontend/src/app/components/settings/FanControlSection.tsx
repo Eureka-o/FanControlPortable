@@ -53,6 +53,7 @@ interface FanControlSectionProps {
   temperature: types.TemperatureData | null;
   runtimeDeviceProfile?: types.DeviceProfile | null;
   supportsCustomSpeed: boolean;
+  isActive?: boolean;
 }
 
 const SAMPLE_COUNT_OPTIONS = [
@@ -87,6 +88,7 @@ export default function FanControlSection({
   temperature,
   runtimeDeviceProfile,
   supportsCustomSpeed,
+  isActive = true,
 }: FanControlSectionProps) {
   const { t } = useTranslation();
   const { locale } = useLocale();
@@ -376,6 +378,7 @@ export default function FanControlSection({
           config={config}
           temperature={temperature}
           loadingStates={loadingStates}
+          isActive={isActive}
           onTempSourceChange={handleTempSourceChange}
           onGpuReadModeChange={handleGpuReadModeChange}
           onGpuDeviceChange={handleGpuDeviceChange}

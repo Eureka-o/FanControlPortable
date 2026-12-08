@@ -110,10 +110,11 @@ const (
 	ReqSetAutoStartWithMethod RequestType = "SetAutoStartWithMethod"
 
 	// 窗口相关
-	ReqShowWindow  RequestType = "ShowWindow"
-	ReqHideWindow  RequestType = "HideWindow"
-	ReqQuitApp     RequestType = "QuitApp"
-	ReqRestartCore RequestType = "RestartCore"
+	ReqShowWindow          RequestType = "ShowWindow"
+	ReqHideWindow          RequestType = "HideWindow"
+	ReqSetClientVisibility RequestType = "SetClientVisibility"
+	ReqQuitApp             RequestType = "QuitApp"
+	ReqRestartCore         RequestType = "RestartCore"
 
 	// 调试相关
 	ReqGetDebugInfo           RequestType = "GetDebugInfo"
@@ -277,6 +278,7 @@ const (
 	// 设备层每 16 帧回调一次，这里不再重复节流。
 	EventScreenImageTransferProgress = "screen-image-transfer-progress"
 	EventSystemResume                = "system-resume"
+	EventPowerStatusUpdate           = "power-status-update"
 	EventHotkeyTriggered             = "hotkey-triggered"
 	EventLegionPowerModeUpdate       = "legion-power-mode-update"
 	EventLegionFnQSupportUpdate      = "legion-fnq-support-update"
@@ -295,9 +297,10 @@ type Server struct {
 	logger        types.Logger
 	running       atomic.Bool
 	writeTimeout  time.Duration
-	throttleMutex sync.Mutex
-	lastEventEmit map[string]time.Time
-	pendingEvents map[string]*pendingEvent
+	throttleMutex   sync.Mutex
+	lastEventEmit   map[string]time.Time
+	pendingEvents   map[string]*pendingEvent
+	interactiveWake chan struct{}
 }
 
 type pendingEvent struct {
@@ -315,6 +318,8 @@ type clientState struct {
 	// interactive marks a client that has issued a non-probe request. Short
 	// named-pipe probes must not be mistaken for a live GUI client.
 	interactive atomic.Bool
+	// hidden marks a GUI client whose window is currently hidden/minimized to tray.
+	hidden atomic.Bool
 }
 
 const (
@@ -336,12 +341,32 @@ func newMessageID(prefix string) string {
 // NewServer 创建 IPC 服务器
 func NewServer(handler RequestHandler, logger types.Logger) *Server {
 	return &Server{
-		clients:       make(map[net.Conn]*clientState),
-		handler:       handler,
-		logger:        logger,
-		writeTimeout:  10 * time.Second,
-		lastEventEmit: make(map[string]time.Time),
-		pendingEvents: make(map[string]*pendingEvent),
+		clients:         make(map[net.Conn]*clientState),
+		handler:         handler,
+		logger:          logger,
+		writeTimeout:    10 * time.Second,
+		lastEventEmit:   make(map[string]time.Time),
+		pendingEvents:   make(map[string]*pendingEvent),
+		interactiveWake: make(chan struct{}, 1),
+	}
+}
+
+// InteractiveClientWake returns a notification channel signaled when a visible
+// interactive client becomes active.
+func (s *Server) InteractiveClientWake() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.interactiveWake
+}
+
+func (s *Server) notifyInteractiveWake() {
+	if s == nil || s.interactiveWake == nil {
+		return
+	}
+	select {
+	case s.interactiveWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -533,8 +558,20 @@ func (s *Server) handleClient(conn net.Conn, state *clientState) {
 		if req.Timestamp == 0 {
 			req.Timestamp = time.Now().UnixMilli()
 		}
-		if req.Type != ReqPing {
-			state.interactive.Store(true)
+		if req.Type == ReqSetClientVisibility {
+			var params ClientVisibilityParams
+			if err := json.Unmarshal(req.Data, &params); err == nil {
+				state.interactive.Store(true)
+				state.hidden.Store(!params.Visible)
+				if params.Visible {
+					s.notifyInteractiveWake()
+				}
+			}
+		} else if req.Type != ReqPing {
+			wasInteractive := state.interactive.Swap(true)
+			if !wasInteractive && !state.hidden.Load() {
+				s.notifyInteractiveWake()
+			}
 		}
 		s.logDebug("IPC 请求[%s]: %s", req.RequestID, req.Type)
 		select {
@@ -566,7 +603,7 @@ func isHighFrequencyEvent(eventType string) bool {
 func (s *Server) broadcastHighFrequencyEvent(eventType string, data []byte, threshold time.Duration) {
 	s.throttleMutex.Lock()
 	defer s.throttleMutex.Unlock()
-	if !s.HasClients() {
+	if !s.HasVisibleClients() {
 		return
 	}
 	if pending := s.pendingEvents[eventType]; pending != nil {
@@ -584,6 +621,9 @@ func (s *Server) broadcastHighFrequencyEvent(eventType string, data []byte, thre
 				return
 			}
 			delete(s.pendingEvents, eventType)
+			if !s.HasVisibleClients() {
+				return
+			}
 			s.lastEventEmit[eventType] = time.Now()
 			s.broadcastEventData(eventType, pending.data)
 		})
@@ -604,7 +644,12 @@ func (s *Server) clearPendingEventsLocked() {
 
 // BroadcastEvent 广播事件给所有客户端
 func (s *Server) BroadcastEvent(eventType string, data any) {
-	if !s.HasClients() {
+	threshold, highFreq := highFrequencyEventTypes[eventType]
+	if highFreq {
+		if !s.HasVisibleClients() {
+			return
+		}
+	} else if !s.HasClients() {
 		return
 	}
 
@@ -614,7 +659,7 @@ func (s *Server) BroadcastEvent(eventType string, data any) {
 		return
 	}
 
-	if threshold, ok := highFrequencyEventTypes[eventType]; ok {
+	if highFreq {
 		// Marshal once now to own a stable snapshot; defer the larger event envelope
 		// until the throttling window actually emits it.
 		s.broadcastHighFrequencyEvent(eventType, dataBytes, threshold)
@@ -653,6 +698,9 @@ func (s *Server) broadcastEventPayload(eventType string, payload []byte) {
 
 	for _, state := range clients {
 		if isHighFrequencyEvent(eventType) {
+			if state.hidden.Load() {
+				continue
+			}
 			select {
 			case state.writeCh <- payload:
 			case <-state.closed:
@@ -705,13 +753,25 @@ func (s *Server) HasClients() bool {
 	return len(s.clients) > 0
 }
 
-// HasInteractiveClients reports whether a client has issued a real GUI/API
-// request. Pipe probes and readiness Pings are deliberately excluded.
+// HasVisibleClients reports whether at least one connected client is not marked hidden.
+func (s *Server) HasVisibleClients() bool {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	for _, state := range s.clients {
+		if state != nil && !state.hidden.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// HasInteractiveClients reports whether a visible client has issued a real GUI/API
+// request. Pipe probes, readiness Pings, and tray-hidden GUI windows are excluded.
 func (s *Server) HasInteractiveClients() bool {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 	for _, state := range s.clients {
-		if state != nil && state.interactive.Load() {
+		if state != nil && state.interactive.Load() && !state.hidden.Load() {
 			return true
 		}
 	}
@@ -1129,9 +1189,19 @@ type StartCoreRequestParams struct {
 	ShowGUI bool `json:"showGUI"`
 }
 
+// ClientVisibilityParams informs Core whether a GUI client window is visible.
+type ClientVisibilityParams struct {
+	Visible bool `json:"visible"`
+}
+
 // RestartCoreParams controls the core-only restart used by monitor-only mode.
 type RestartCoreParams struct {
 	MonitorOnlySession bool `json:"monitorOnlySession"`
+}
+
+// PowerStatusPayload notifies GUI clients when the host switches between AC and battery power.
+type PowerStatusPayload struct {
+	OnBattery bool `json:"onBattery"`
 }
 
 // SetAutoControlParams 设置智能变频参数

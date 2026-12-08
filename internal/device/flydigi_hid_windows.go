@@ -12,6 +12,7 @@ import (
 
 	"github.com/Eureka-o/FanControlPortable/internal/deviceproto"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -152,6 +153,9 @@ func (m *Manager) stopFlyDigiHIDReaderLocked() {
 		return
 	}
 	close(stop)
+	if m.flyDigiHID != nil {
+		m.flyDigiHID.InterruptRead()
+	}
 	if done == nil {
 		return
 	}
@@ -193,6 +197,11 @@ func (m *Manager) readFlyDigiHIDLoop(dev *flyDigiHIDDevice, generation uint64, s
 			if errors.Is(err, errFlyDigiHIDTimeout) {
 				continue
 			}
+			if isFlyDigiHIDDisconnectError(err) {
+				m.logWarn("%s 连接已断开，立即触发重连: %v", label, err)
+				m.handleFlyDigiHIDReaderFailure(dev)
+				return
+			}
 			m.logWarn("%s read failed (%d/%d): %v", label, consecutiveErrors, flyDigiHIDMaxConsecutiveReadErrors, err)
 			if shouldStop {
 				m.logWarn("%s read failed too many times, triggering reconnect", label)
@@ -217,9 +226,26 @@ func (m *Manager) readFlyDigiHIDLoop(dev *flyDigiHIDDevice, generation uint64, s
 	}
 }
 
+func isFlyDigiHIDDisconnectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, windows.ERROR_DEVICE_NOT_CONNECTED) ||
+		errors.Is(err, windows.ERROR_INVALID_HANDLE) ||
+		errors.Is(err, windows.ERROR_NO_SUCH_DEVICE) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "device is not connected") ||
+		strings.Contains(lower, "handle is invalid")
+}
+
 func flyDigiHIDReadErrorState(err error, consecutiveErrors int) (int, bool) {
 	if err == nil || errors.Is(err, errFlyDigiHIDTimeout) {
 		return 0, false
+	}
+	if isFlyDigiHIDDisconnectError(err) {
+		return flyDigiHIDMaxConsecutiveReadErrors, true
 	}
 	next := consecutiveErrors + 1
 	return next, next >= flyDigiHIDMaxConsecutiveReadErrors
@@ -415,7 +441,11 @@ func (m *Manager) writeFlyDigiHIDFrameLocked(cmd byte, payload []byte, reportLen
 	report := deviceproto.BuildReport(frame, reportLen)
 	if err := retryDeviceSend(fmt.Sprintf("FlyDigi HID command 0x%02X", cmd), func() error {
 		m.recordDebugFrame("tx", types.DeviceTransportHID, report)
-		return m.flyDigiHID.WriteReport(report, 800*time.Millisecond)
+		err := m.flyDigiHID.WriteReport(report, 800*time.Millisecond)
+		if isFlyDigiHIDDisconnectError(err) {
+			return markDeviceSendUnretryable(err)
+		}
+		return err
 	}); err != nil {
 		return err
 	}
@@ -561,7 +591,11 @@ func (m *Manager) setFlyDigiHIDManualGearRPM(gear, level string, rpm int) bool {
 	report := deviceproto.BuildReport(cmd, hidControlReportLen)
 	if err := retryDeviceSend("FlyDigi HID manual gear", func() error {
 		m.recordDebugFrame("tx", types.DeviceTransportHID, report)
-		return m.flyDigiHID.WriteReport(report, 800*time.Millisecond)
+		err := m.flyDigiHID.WriteReport(report, 800*time.Millisecond)
+		if isFlyDigiHIDDisconnectError(err) {
+			return markDeviceSendUnretryable(err)
+		}
+		return err
 	}); err != nil {
 		m.logError("设置飞智 HID 挡位 %s %s (%d RPM) 失败: %v", gear, level, rpm, err)
 		return false

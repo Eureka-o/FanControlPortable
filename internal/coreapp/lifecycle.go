@@ -125,6 +125,10 @@ func (a *CoreApp) Start() error {
 		cfg.RTSS = normalizedRTSS
 		configChanged = true
 	}
+	if normalizedMode := types.NormalizeBatteryMonitorOnlyMode(cfg.BatteryMonitorOnlyMode); cfg.BatteryMonitorOnlyMode != normalizedMode {
+		cfg.BatteryMonitorOnlyMode = normalizedMode
+		configChanged = true
+	}
 	if a.initStartupTemperatureHistory(&cfg) {
 		configChanged = true
 	}
@@ -134,14 +138,19 @@ func (a *CoreApp) Start() error {
 			a.logError("保存启动归一化配置失败: %v", err)
 		}
 	}
+	a.applyStartupBatteryMonitorOnly(cfg.MonitorOnly, cfg.BatteryMonitorOnlyMode, powernotify.IsOnBatteryPower())
+	startupMonitorOnly := cfg.MonitorOnly || a.sessionMonitorOnly.Load()
+
 	if a.pluginManager != nil {
 		pluginsDir := filepath.Join(config.GetInstallDir(), "plugins")
 		configDir := a.pluginConfigDir(cfg)
 		a.pluginManager.SetPluginsDir(pluginsDir, version.Get())
 		a.pluginManager.SetConfigDir(configDir)
 		a.pluginManager.SetDevPluginDirs(cfg.PluginDevPaths)
-		if err := plugins.ApplyPendingStagedOps(pluginsDir, configDir, a.logger); err != nil {
-			a.logError("应用待处理插件操作失败: %v", err)
+		if !startupMonitorOnly {
+			if err := plugins.ApplyPendingStagedOps(pluginsDir, configDir, a.logger); err != nil {
+				a.logError("应用待处理插件操作失败: %v", err)
+			}
 		}
 		a.pluginManager.SetCallbacks(
 			func(pluginID, event string, payload json.RawMessage) {
@@ -159,8 +168,10 @@ func (a *CoreApp) Start() error {
 				}
 			},
 		)
-		a.pluginManager.RefreshExternal()
-		a.seedExternalRTSSSettingsIfMissing(cfg)
+		if !startupMonitorOnly {
+			a.pluginManager.RefreshExternal()
+			a.seedExternalRTSSSettingsIfMissing(cfg)
+		}
 	}
 	a.syncManualGearLevelMemory(cfg)
 	a.configureDeviceManager(cfg)
@@ -220,6 +231,12 @@ func (a *CoreApp) Start() error {
 	} else {
 		a.powerNotifyStop = stop
 		a.logInfo("已注册系统睡眠/唤醒通知")
+	}
+	if stop, err := powernotify.RegisterPowerSourceNotifications(a.syncPowerEconomyState); err != nil {
+		a.logDebug("注册交流/电池切换通知失败（将继续通过周期检测同步）: %v", err)
+	} else {
+		a.powerSourceNotifyStop = stop
+		a.logInfo("已注册交流/电池供电切换实时通知")
 	}
 	if stop, err := powernotify.RegisterSessionEndNotifications(a.onSystemEndSession); err != nil {
 		a.logError("注册系统关机通知失败: %v", err)
@@ -297,6 +314,15 @@ func (a *CoreApp) startAsyncAutoStartSync() {
 		return
 	}
 	a.safeGo("syncAutoStart@Start", func() {
+		if a.isAutoStartLaunch && a.onBatteryPower.Load() {
+			deadline := time.Now().Add(batteryAutostartTempDefer)
+			for time.Now().Before(deadline) {
+				if a.stopping.Load() {
+					return
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+		}
 		actualAutoStart, upgraded, err := a.autostartManager.InspectAndEnsureAutoStart()
 		if err != nil {
 			a.logError("升级自启动任务定义失败: %v", err)
@@ -349,6 +375,10 @@ func (a *CoreApp) Stop() {
 	if a.powerNotifyStop != nil {
 		a.safeRun("power-notify-unregister", a.powerNotifyStop)
 		a.powerNotifyStop = nil
+	}
+	if a.powerSourceNotifyStop != nil {
+		a.safeRun("power-source-notify-unregister", a.powerSourceNotifyStop)
+		a.powerSourceNotifyStop = nil
 	}
 	if a.hidNotifyStop != nil {
 		a.safeRun("hid-notify-unregister", a.hidNotifyStop)
@@ -519,9 +549,6 @@ func (a *CoreApp) initSystemTray() {
 
 // cleanup 清理资源
 func (a *CoreApp) cleanup() {
-	if a.healthCheckTicker != nil {
-		a.healthCheckTicker.Stop()
-	}
 	if a.sceneTicker != nil {
 		a.sceneTicker.Stop()
 	}

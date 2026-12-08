@@ -106,6 +106,8 @@ func scanHIDDevices(vendorID uint16, productIDs []uint16) []flyDigiHIDCandidate 
 	return candidates
 }
 
+func (d *flyDigiHIDDevice) InterruptRead() {}
+
 func (d *flyDigiHIDDevice) Close() error {
 	if d == nil {
 		return nil
@@ -154,6 +156,9 @@ func (d *flyDigiHIDDevice) WriteReport(report []byte, timeout time.Duration) err
 	if _, err := d.device.Write(report); err == nil {
 		return nil
 	} else {
+		if isFlyDigiHIDDisconnectError(err) {
+			return fmt.Errorf("flydigi hid write failed (Write: %w)", err)
+		}
 		failures = append(failures, fmt.Sprintf("Write: %v", err))
 	}
 	if _, err := d.device.SendOutputReport(report); err == nil {

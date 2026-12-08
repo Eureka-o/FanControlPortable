@@ -457,10 +457,15 @@ func (o *StableObserver) ObserveWithEffectivePowerAt(now time.Time, temp, effect
 	o.powerSamples[idx] = append(o.powerSamples[idx], power)
 	o.sampleTimes[idx] = append(o.sampleTimes[idx], now)
 	if len(o.samples[idx]) > window {
-		o.samples[idx] = o.samples[idx][len(o.samples[idx])-window:]
-		o.rpmSamples[idx] = o.rpmSamples[idx][len(o.rpmSamples[idx])-window:]
-		o.powerSamples[idx] = o.powerSamples[idx][len(o.powerSamples[idx])-window:]
-		o.sampleTimes[idx] = o.sampleTimes[idx][len(o.sampleTimes[idx])-window:]
+		shift := len(o.samples[idx]) - window
+		copy(o.samples[idx], o.samples[idx][shift:])
+		o.samples[idx] = o.samples[idx][:window]
+		copy(o.rpmSamples[idx], o.rpmSamples[idx][shift:])
+		o.rpmSamples[idx] = o.rpmSamples[idx][:window]
+		copy(o.powerSamples[idx], o.powerSamples[idx][shift:])
+		o.powerSamples[idx] = o.powerSamples[idx][:window]
+		copy(o.sampleTimes[idx], o.sampleTimes[idx][shift:])
+		o.sampleTimes[idx] = o.sampleTimes[idx][:window]
 	}
 
 	if len(o.samples[idx]) < window {

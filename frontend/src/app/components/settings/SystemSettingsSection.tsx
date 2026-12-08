@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, AlertTriangle, Clock3, History, Languages, Monitor, Palette, Power, Sparkles } from 'lucide-react';
+import { Activity, AlertTriangle, Battery, Clock3, History, Languages, Monitor, Palette, Power, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { toast } from 'sonner';
@@ -21,10 +21,16 @@ interface SystemSettingsSectionProps {
 }
 
 const WINDOW_MATERIAL_OPTIONS = [
-  { value: 'acrylic', labelKey: 'controlPanel.options.windowMaterial.acrylic' },
   { value: 'mica', labelKey: 'controlPanel.options.windowMaterial.mica' },
+  { value: 'acrylic', labelKey: 'controlPanel.options.windowMaterial.acrylic' },
   { value: 'tabbed', labelKey: 'controlPanel.options.windowMaterial.tabbed' },
   { value: 'off', labelKey: 'controlPanel.options.windowMaterial.off' },
+];
+
+const BATTERY_MONITOR_ONLY_OPTIONS = [
+  { value: 'autostart', labelKey: 'controlPanel.options.batteryMonitorOnly.autostart' },
+  { value: 'startup', labelKey: 'controlPanel.options.batteryMonitorOnly.startup' },
+  { value: 'off', labelKey: 'controlPanel.options.batteryMonitorOnly.off' },
 ];
 
 function getErrorMessage(error: unknown) {
@@ -64,6 +70,11 @@ export default function SystemSettingsSection({
     () => WINDOW_MATERIAL_OPTIONS.map((item) => ({ value: item.value, label: t(item.labelKey) })),
     [locale, t],
   );
+  const batteryMonitorOnlyOptions = useMemo(
+    () => BATTERY_MONITOR_ONLY_OPTIONS.map((item) => ({ value: item.value, label: t(item.labelKey) })),
+    [locale, t],
+  );
+  const batteryMonitorOnlyMode = String((config as any).batteryMonitorOnlyMode || 'autostart');
   const historyRetentionOptions = useMemo(
     () => HISTORY_RETENTION_HOUR_OPTIONS.map((hours) => ({
       value: hours,
@@ -98,6 +109,22 @@ export default function SystemSettingsSection({
     const optimisticCfg = types.AppConfig.createFrom({
       ...config,
       windowBlur: mode,
+    });
+    onConfigChange(optimisticCfg);
+    try {
+      await apiService.updateConfig(optimisticCfg);
+      onConfigChange(types.AppConfig.createFrom(await apiService.getConfig()));
+    } catch (error) {
+      onConfigChange(previousConfig);
+      reportSettingsError(error);
+    }
+  }, [config, onConfigChange, reportSettingsError]);
+
+  const handleBatteryMonitorOnlyModeChange = useCallback(async (mode: string) => {
+    const previousConfig = config;
+    const optimisticCfg = types.AppConfig.createFrom({
+      ...config,
+      batteryMonitorOnlyMode: mode,
     });
     onConfigChange(optimisticCfg);
     try {
@@ -167,7 +194,7 @@ export default function SystemSettingsSection({
         <ThemeManagementPanel config={config} onConfigChange={onConfigChange} />
 
         <SettingRow
-          icon={<Sparkles className={clsx('h-4 w-4', ((config as any).windowBlur || 'acrylic') !== 'off' ? 'text-primary' : '')} />}
+          icon={<Sparkles className={clsx('h-4 w-4', ((config as any).windowBlur || 'mica') !== 'off' ? 'text-primary' : '')} />}
           iconTone="blue"
           title={t('controlPanel.system.windowBlurTitle')}
           description={t('controlPanel.system.windowBlurDescription')}
@@ -175,7 +202,7 @@ export default function SystemSettingsSection({
         >
           <div className="w-40">
             <Select
-              value={String((config as any).windowBlur || 'acrylic')}
+              value={String((config as any).windowBlur || 'mica')}
               onChange={(value: string | number) => handleWindowBlurChange(String(value))}
               options={windowMaterialOptions}
               size="sm"
@@ -215,6 +242,25 @@ export default function SystemSettingsSection({
             size="sm"
             color="blue"
           />
+        </SettingRow>
+
+        <SettingRow
+          icon={<Battery className={clsx('h-4 w-4', !config.monitorOnly && batteryMonitorOnlyMode !== 'off' ? 'text-primary' : '')} />}
+          iconTone="emerald"
+          title={t('controlPanel.system.batteryMonitorOnlyTitle')}
+          description={t('controlPanel.system.batteryMonitorOnlyDescription')}
+          tip={t('controlPanel.system.batteryMonitorOnlyTip')}
+          disabled={config.monitorOnly === true}
+        >
+          <div className="w-44">
+            <Select
+              value={batteryMonitorOnlyMode}
+              onChange={(value: string | number) => handleBatteryMonitorOnlyModeChange(String(value))}
+              options={batteryMonitorOnlyOptions}
+              disabled={config.monitorOnly === true}
+              size="sm"
+            />
+          </div>
         </SettingRow>
 
         <SettingRow

@@ -4,20 +4,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
+	toast "git.sr.ht/~jackmordaunt/go-toast/v2"
 	"github.com/Eureka-o/FanControlPortable/internal/appmeta"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
-	"github.com/gen2brain/beeep"
 )
 
-// Manager 使用 beeep 发送系统通知。
+// Manager 发送系统桌面通知。
 type Manager struct {
-	logger   types.Logger
-	iconPath string
+	logger      types.Logger
+	iconPath    string
+	appDataOnce sync.Once
+	pushFunc    func(*toast.Notification) error
 }
 
 func NewManager(logger types.Logger, iconData []byte) *Manager {
-	beeep.AppName = appmeta.AppName
 	return &Manager{
 		logger:   logger,
 		iconPath: ensureNotificationIcon(iconData, logger),
@@ -25,10 +27,38 @@ func NewManager(logger types.Logger, iconData []byte) *Manager {
 }
 
 func (m *Manager) Notify(title, message string) {
+	notification, ok := m.buildNotification(title, message)
+	if !ok {
+		return
+	}
+
+	push := m.pushFunc
+	if push == nil {
+		m.appDataOnce.Do(func() {
+			if err := toast.SetAppData(toast.AppData{
+				AppID:    notification.AppID,
+				IconPath: notification.Icon,
+			}); err != nil && m.logger != nil {
+				m.logger.Debug("注册通知应用元数据失败: %v", err)
+			}
+		})
+		push = func(n *toast.Notification) error {
+			return n.Push()
+		}
+	}
+
+	if err := push(&notification); err != nil {
+		if m.logger != nil {
+			m.logger.Debug("系统通知发送失败: %v", err)
+		}
+	}
+}
+
+func (m *Manager) buildNotification(title, message string) (toast.Notification, bool) {
 	title = strings.TrimSpace(title)
 	message = strings.TrimSpace(message)
 	if message == "" {
-		return
+		return toast.Notification{}, false
 	}
 
 	toastTitle := "功能变动"
@@ -36,11 +66,21 @@ func (m *Manager) Notify(title, message string) {
 		toastTitle = title
 	}
 
-	if err := beeep.Notify(toastTitle, message, m.iconPath); err != nil {
-		if m.logger != nil {
-			m.logger.Debug("系统通知发送失败: %v", err)
+	iconPath := strings.TrimSpace(m.iconPath)
+	if iconPath != "" {
+		if absPath, err := filepath.Abs(iconPath); err == nil {
+			iconPath = absPath
 		}
 	}
+
+	return toast.Notification{
+		AppID:    appmeta.AppName,
+		Title:    toastTitle,
+		Body:     message,
+		Icon:     iconPath,
+		Duration: toast.Short,
+		Audio:    toast.Silent,
+	}, true
 }
 
 func ensureNotificationIcon(iconData []byte, logger types.Logger) string {

@@ -66,13 +66,21 @@ type CoreApp struct {
 	debugMode                        bool
 	monitorOnly                      atomic.Bool
 	sessionMonitorOnly               atomic.Bool
+	batteryAutoMonitorOnly           atomic.Bool
+	skipBatteryAutoMonitorOnly       atomic.Bool
+	onBatteryPower                   atomic.Bool
+	ecoQoSApplied                    atomic.Bool
 	legionFnQSupported               atomic.Bool
 	legionFnQSupportChecked          atomic.Bool
 	legionFnQRegistered              atomic.Bool
 	reconnectInProgress              atomic.Bool
 	connectionPhase                  atomic.Int32
+	phaseMutex                       sync.Mutex
+	discoveringPhaseCount            int32
+	connectingPhaseCount             int32
 	connectMutex                     sync.Mutex
 	reconnectMutex                   sync.Mutex
+	reconnectCommitMu                sync.Mutex
 	reconnectCancel                  context.CancelFunc
 	reconnectWake                    chan struct{}
 	reconnectGeneration              uint64
@@ -132,15 +140,15 @@ type CoreApp struct {
 	smartControlDecisionMu        sync.RWMutex
 	smartControlDecision          smartcontrol.Decision
 
-	powerNotifyStop func()
-	sessionEndStop  func()
-	hidNotifyStop   func()
-	bleNotifyStop   func()
-	usbNotifyStop   func()
+	powerNotifyStop       func()
+	powerSourceNotifyStop func()
+	sessionEndStop        func()
+	hidNotifyStop         func()
+	bleNotifyStop         func()
+	usbNotifyStop         func()
 
 	guiLastResponse   int64
 	guiMonitorEnabled bool
-	healthCheckTicker *time.Ticker
 	// 系统信息推送（0x07）：给散热器 LCD 送主机指标，1Hz 节流
 
 	// 黑鲨主机侧灯效驱动（槽位 6「响应」→ 键鼠钩子；槽位 7「音频同步」→ 音频采集）。

@@ -37,3 +37,15 @@ func TestStartIPCWatchdogExitsPromptlyOnShutdown(t *testing.T) {
 	cancel()
 	app.signalShutdown()
 }
+
+func TestNextIPCWatchdogInterval(t *testing.T) {
+	if got := nextIPCWatchdogInterval(true, true); got != ipcWatchdogHiddenInterval {
+		t.Fatalf("hidden+connected = %v, want %v", got, ipcWatchdogHiddenInterval)
+	}
+	if got := nextIPCWatchdogInterval(true, false); got != ipcWatchdogInterval {
+		t.Fatalf("hidden+disconnected = %v, want %v", got, ipcWatchdogInterval)
+	}
+	if got := nextIPCWatchdogInterval(false, true); got != ipcWatchdogInterval {
+		t.Fatalf("visible+connected = %v, want %v", got, ipcWatchdogInterval)
+	}
+}

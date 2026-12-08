@@ -12,6 +12,9 @@ export interface DeviceStatusPayload {
   deviceName?: string;
 	model?: string;
 	monitorOnly?: boolean;
+	monitorOnlySession?: boolean;
+	monitorOnlyBatteryAuto?: boolean;
+	onBattery?: boolean;
 	error?: string;
   runtime?: { state?: string };
 }

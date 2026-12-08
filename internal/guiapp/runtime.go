@@ -15,26 +15,25 @@ import (
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
-	"go.uber.org/zap"
 )
-
-var mainLogger *zap.SugaredLogger
-
-func init() {
-	logger, _ := zap.NewProduction()
-	mainLogger = logger.Sugar()
-}
 
 var wailsContext *context.Context
 var wailsAppInstance *App
 var ensureCoreServiceRunningMu sync.Mutex
 var monitorOnlySession atomic.Bool
+var skipBatteryMonitorOnlySession atomic.Bool
 
 const coreServiceReadyWait = 10 * time.Second
 
 // SetMonitorOnlySession keeps the temporary homepage choice across a core restart.
 func SetMonitorOnlySession(enabled bool) {
 	monitorOnlySession.Store(enabled)
+}
+
+// SetSkipBatteryAutoMonitorOnly suppresses startup battery auto monitor-only
+// across a core restart (used when explicitly exiting monitor-only mode).
+func SetSkipBatteryAutoMonitorOnly(enabled bool) {
+	skipBatteryMonitorOnlySession.Store(enabled)
 }
 
 // SetWailsContext 保存当前 Wails 上下文，供单实例回调恢复窗口使用。
@@ -49,8 +48,8 @@ func SetWailsApp(app *App) {
 
 // OnSecondInstanceLaunch 处理第二个 GUI 实例启动时的窗口恢复逻辑。
 func OnSecondInstanceLaunch(secondInstanceData options.SecondInstanceData) {
-	println("检测到第二个实例启动，参数:", strings.Join(secondInstanceData.Args, ","))
-	println("工作目录:", secondInstanceData.WorkingDirectory)
+	log := ensureGUILogger()
+	log.Infof("检测到第二个实例启动，参数: %s, 工作目录: %s", strings.Join(secondInstanceData.Args, ","), secondInstanceData.WorkingDirectory)
 
 	if wailsContext != nil {
 		wailsruntime.WindowUnminimise(*wailsContext)
@@ -75,34 +74,35 @@ func EnsureCoreServiceRunning() bool {
 	ensureCoreServiceRunningMu.Lock()
 	defer ensureCoreServiceRunningMu.Unlock()
 
+	log := ensureGUILogger()
 	exePath, err := os.Executable()
 	if err == nil {
 		tempDir := os.TempDir()
 		if strings.HasPrefix(exePath, tempDir) {
-			mainLogger.Info("检测到绑定生成模式，跳过核心服务启动")
+			log.Info("检测到绑定生成模式，跳过核心服务启动")
 			return true
 		}
 	}
 
 	if ipc.CheckCoreServiceReady() {
-		mainLogger.Info("核心服务已经在运行")
+		log.Info("核心服务已经在运行")
 		return true
 	}
 	if ipc.CheckCoreServiceRunning() {
-		mainLogger.Info("核心服务命名管道已存在，等待服务完成初始化...")
+		log.Info("核心服务命名管道已存在，等待服务完成初始化...")
 		return waitForCoreServiceReady(coreServiceReadyWait)
 	}
 
-	mainLogger.Info("核心服务未运行，正在启动...")
+	log.Info("核心服务未运行，正在启动...")
 	if err != nil {
-		mainLogger.Errorf("获取可执行文件路径失败: %v", err)
+		log.Errorf("获取可执行文件路径失败: %v", err)
 		return false
 	}
 
 	exeDir := filepath.Dir(exePath)
 	corePath := appmeta.FirstExistingPath(appmeta.CoreExecutableCandidates(exeDir))
 	if corePath == "" {
-		mainLogger.Errorf("核心服务程序不存在: %v", appmeta.CoreExecutableCandidates(exeDir))
+		log.Errorf("核心服务程序不存在: %v", appmeta.CoreExecutableCandidates(exeDir))
 		return false
 	}
 
@@ -111,21 +111,25 @@ func EnsureCoreServiceRunning() bool {
 	if monitorOnlySession.Load() {
 		cmd.Args = append(cmd.Args, "--monitor-only-session")
 	}
+	if skipBatteryMonitorOnlySession.Load() {
+		cmd.Args = append(cmd.Args, "--no-battery-monitor-only")
+	}
 	if err := cmd.Start(); err != nil {
-		mainLogger.Errorf("启动核心服务失败: %v", err)
+		log.Errorf("启动核心服务失败: %v", err)
 		return false
 	}
 
-	mainLogger.Infof("核心服务已启动，PID: %d", cmd.Process.Pid)
+	log.Infof("核心服务已启动，PID: %d", cmd.Process.Pid)
 	if cmd.Process != nil {
 		cmd.Process.Release()
 	}
 
 	if waitForCoreServiceReady(coreServiceReadyWait) {
 		monitorOnlySession.Store(false)
+		skipBatteryMonitorOnlySession.Store(false)
 		return true
 	}
-	mainLogger.Warn("等待核心服务就绪超时（10秒）")
+	log.Warn("等待核心服务就绪超时（10秒）")
 	return false
 }
 

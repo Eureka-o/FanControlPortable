@@ -2890,3 +2890,26 @@ html[data-theme][data-theme] [data-slot="select-content"] {
   background-clip: padding-box;
 }
 
+/* 电池供电前台节能：关闭 WebView2 实时背景模糊与持续 60fps 装饰动画，降低 GPU/CPU 功耗 */
+html[data-power-mode="battery"] .backdrop-blur-xl,
+html[data-power-mode="battery"] .backdrop-blur-lg,
+html[data-power-mode="battery"] .backdrop-blur-md,
+html[data-power-mode="battery"] .backdrop-blur-sm,
+html[data-power-mode="battery"] .cn-toast {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html[data-power-mode="battery"] [data-decorative-spin="true"],
+html[data-power-mode="battery"] .animate-pulse,
+html[data-power-mode="battery"] .animate-pulse-ring {
+  animation: none !important;
+}
+
+html[data-power-mode="battery"] .glacier-shell *,
+html[data-power-mode="battery"] .glacier-shell *::before,
+html[data-power-mode="battery"] .glacier-shell *::after {
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+

@@ -341,6 +341,7 @@ func (a *CoreApp) finishNoiseDiagnostic(sessionID, reason string) error {
 	a.noiseDiagnosticLease = nil
 	close(lease.done)
 	a.noiseDiagnosticMu.Unlock()
+	defer a.wakeSceneLoop()
 
 	if err := a.restoreNoiseDiagnosticState(lease); err != nil {
 		a.logError("噪声诊断结束后恢复控制状态失败 (%s): %v", reason, err)

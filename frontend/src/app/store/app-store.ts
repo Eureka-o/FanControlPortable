@@ -180,6 +180,9 @@ interface AppStore {
   config: types.AppConfig | null;
 	fanData: types.FanData | null;
 	monitorOnlyActive: boolean;
+	monitorOnlySession: boolean;
+	monitorOnlyBatteryAuto: boolean;
+	onBattery: boolean;
   temperature: types.TemperatureData | null;
   legionFnQSupported: boolean;
   bridgeWarning: string | null;
@@ -258,6 +261,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   config: null,
 	fanData: null,
 	monitorOnlyActive: false,
+	monitorOnlySession: false,
+	monitorOnlyBatteryAuto: false,
+	onBattery: false,
   temperature: null,
   legionFnQSupported: false,
   bridgeWarning: null,
@@ -421,6 +427,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         temperatureHistoryRetentionHours: clampHistoryRetentionHours(appConfig.temperatureHistoryRetentionHours),
         ...applyDeviceSnapshotEvent(state, { type: 'status', status: deviceStatus }),
         monitorOnlyActive: deviceStatus.monitorOnly === true,
+        monitorOnlySession: deviceStatus.monitorOnlySession === true,
+        monitorOnlyBatteryAuto: deviceStatus.monitorOnlyBatteryAuto === true,
+        onBattery: deviceStatus.onBattery === true,
         legionFnQSupported: debugInfo?.legionFnQSupported === true,
         coreServiceError,
         error: coreServiceError,
@@ -517,6 +526,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
           : state.config,
         ...applyDeviceSnapshotEvent(state, { type: 'status', status }),
         monitorOnlyActive: status?.monitorOnly === true,
+        monitorOnlySession: status?.monitorOnlySession === true,
+        monitorOnlyBatteryAuto: status?.monitorOnlyBatteryAuto === true,
+        onBattery: status?.onBattery === true,
         coreServiceError,
         error: coreServiceError,
       }));
@@ -566,6 +578,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     unsubscribers.push(
       apiService.onCoreResynced(() => {
         void get().resyncCore();
+      })
+    );
+
+    unsubscribers.push(
+      apiService.onPowerStatusUpdate((payload) => {
+        const nextOnBattery = payload?.onBattery === true;
+        set((state) => (state.onBattery === nextOnBattery ? state : { onBattery: nextOnBattery }));
       })
     );
 
@@ -732,6 +751,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
     unsubscribers.push(
       apiService.onTemperatureHistoryUpdate((point) => {
+				if (typeof document !== 'undefined' && document.hidden) return;
 				if (!get().temperatureHistoryEnabled) return;
 				set((state) => {
 					const points = appendSampledHistoryPoint(

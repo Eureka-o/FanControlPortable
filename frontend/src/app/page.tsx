@@ -64,6 +64,7 @@ function LiveHome() {
   const { t } = useTranslation();
   const [diagnosticsExporting, setDiagnosticsExporting] = useState(false);
   const [monitorOnlyDialogOpen, setMonitorOnlyDialogOpen] = useState(false);
+  const [exitMonitorOnlyDialogOpen, setExitMonitorOnlyDialogOpen] = useState(false);
   const [monitorOnlyRestarting, setMonitorOnlyRestarting] = useState(false);
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
 
@@ -84,6 +85,8 @@ function LiveHome() {
       activeTab: state.activeTab,
       curveFocusTarget: state.curveFocusTarget,
       monitorOnlyActive: state.monitorOnlyActive,
+      monitorOnlySession: state.monitorOnlySession,
+      monitorOnlyBatteryAuto: state.monitorOnlyBatteryAuto,
     })),
   );
 
@@ -164,6 +167,17 @@ function LiveHome() {
     }
   }, [monitorOnlyRestarting, t]);
 
+  const disableMonitorOnlyForSession = useCallback(async () => {
+    if (monitorOnlyRestarting) return;
+    setMonitorOnlyRestarting(true);
+    try {
+      await apiService.restartCore(false);
+    } catch (error) {
+      toast.error(t('deviceStatus.monitorOnly.exitRestartFailed', { error: getErrorMessage(error) }));
+      setMonitorOnlyRestarting(false);
+    }
+  }, [monitorOnlyRestarting, t]);
+
   const safeConfig = useMemo(
     () => view.config || new types.AppConfig(),
     [view.config],
@@ -208,6 +222,8 @@ function LiveHome() {
       config={safeConfig}
       coreServiceError={view.coreServiceError}
       monitorOnlyActive={view.monitorOnlyActive}
+      monitorOnlySession={view.monitorOnlySession}
+      monitorOnlyBatteryAuto={view.monitorOnlyBatteryAuto}
       onConnect={connectDevice}
       onDisconnect={disconnectDevice}
       onConfigChange={setConfig}
@@ -216,6 +232,7 @@ function LiveHome() {
       diagnosticsExporting={diagnosticsExporting}
       onExportDiagnostics={exportDiagnostics}
       onEnableMonitorOnly={() => setMonitorOnlyDialogOpen(true)}
+      onDisableMonitorOnlySession={() => setExitMonitorOnlyDialogOpen(true)}
     />
   );
 
@@ -290,6 +307,28 @@ function LiveHome() {
             </Button>
             <Button onClick={() => void enableMonitorOnlyForSession()} loading={monitorOnlyRestarting}>
               {t('deviceStatus.monitorOnly.confirm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={exitMonitorOnlyDialogOpen} onOpenChange={(open) => !monitorOnlyRestarting && setExitMonitorOnlyDialogOpen(open)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="h-5 w-5 text-amber-600" />
+              {t('deviceStatus.monitorOnly.exitDialogTitle')}
+            </DialogTitle>
+            <DialogDescription>{t('deviceStatus.monitorOnly.exitDialogDescription')}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-sm leading-relaxed text-amber-800 dark:text-amber-200">
+            <p>{t('deviceStatus.monitorOnly.exitDialogHint')}</p>
+          </div>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setExitMonitorOnlyDialogOpen(false)} disabled={monitorOnlyRestarting}>
+              {t('deviceStatus.monitorOnly.cancel')}
+            </Button>
+            <Button onClick={() => void disableMonitorOnlyForSession()} loading={monitorOnlyRestarting}>
+              {t('deviceStatus.monitorOnly.exitConfirm')}
             </Button>
           </DialogFooter>
         </DialogContent>

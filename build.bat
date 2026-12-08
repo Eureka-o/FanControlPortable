@@ -85,11 +85,8 @@ if exist "!BUILD_BIN!\config\hardware-profile.json" del /q "!BUILD_BIN!\config\h
 if exist "!BUILD_BIN!\config" rmdir "!BUILD_BIN!\config" 2>nul
 
 echo Building temperature bridge...
-if /I "!USE_LHM_SOURCE!"=="true" (
-    call build_bridge.bat
-) else (
-    dotnet publish bridge\TempBridge\TempBridge.csproj -c Release --self-contained false -o build\bin\bridge /p:Platform=x64 /p:DebugType=none /p:DebugSymbols=false /p:UseLibreHardwareMonitorProjectReference=false
-)
+if "!USE_LHM_SOURCE!"=="" set "USE_LHM_SOURCE=false"
+call build_bridge.bat
 if errorlevel 1 exit /b 1
 
 REM Build core service first

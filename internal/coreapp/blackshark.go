@@ -1753,6 +1753,7 @@ func (a *CoreApp) beginBlackSharkImageTransfer(parent context.Context) (context.
 		a.forceNextAutoTarget.Store(true)
 		// 同一次停摆还会污染温度 EMA：窗口后第一拍必须重播种，不能把十几秒空洞当一个采样步长。
 		a.reseedTempEMA.Store(true)
+		a.wakeSceneLoop()
 	}
 	return ctx, done, nil
 }
@@ -1944,9 +1945,8 @@ const (
 
 	// blackSharkHostFxRetryInterval 是启动失败后多久再试一次：一次瞬时失败
 	// （比如默认音频设备正在切换）就会让功能永久不可用，重试间隔给恢复留窗口。
-	blackSharkHostFxRetryInterval            = 20 * time.Second
-	blackSharkHostFxIdlePollInterval         = 2 * time.Second
-	blackSharkHostFxDisconnectedPollInterval = 15 * time.Second
+	blackSharkHostFxRetryInterval = 20 * time.Second
+	blackSharkHostFxIdlePollInterval = 2 * time.Second
 
 	// blackSharkPressQueueSize 是键鼠事件队列长度：满了就丢，钩子线程绝不能阻塞；
 	// 丢的是极短时间内的重复按下，对灯效观感无影响。
@@ -2021,23 +2021,18 @@ func (a *CoreApp) startBlackSharkHostFx() {
 		defer close(fx.done)
 		timer := time.NewTimer(blackSharkHostFxPollInterval)
 		defer timer.Stop()
+		timerArmed := false
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
 		var lastEffects types.BlackSharkHostEffects
 		hasLastEffects := false
 		var lastEffectsBroadcast time.Time
-		for {
-			select {
-			case <-fx.stop:
-				fx.shutdown(a)
-				return
-			case <-fx.wake:
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-			case <-timer.C:
-			}
+
+		runTick := func() {
 			tickStarted := time.Now()
 			nextInterval := fx.tick(a)
 			if a.ipcServer != nil && a.ipcServer.HasClients() {
@@ -2050,10 +2045,38 @@ func (a *CoreApp) startBlackSharkHostFx() {
 					lastEffectsBroadcast = now
 				}
 			}
-			timer.Reset(remainingHostFxTickDelay(nextInterval, time.Since(tickStarted)))
+			if nextInterval > 0 {
+				timer.Reset(remainingHostFxTickDelay(nextInterval, time.Since(tickStarted)))
+				timerArmed = true
+			} else {
+				timerArmed = false
+			}
+		}
+
+		runTick()
+		for {
+			select {
+			case <-fx.stop:
+				fx.shutdown(a)
+				return
+			case <-fx.wake:
+				if timerArmed {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timerArmed = false
+				}
+				runTick()
+			case <-timer.C:
+				timerArmed = false
+				runTick()
+			}
 		}
 	})
-	a.logInfo("黑鲨主机侧灯效驱动已启动（轮询 %s；槽位 6=响应 / 7=音频同步）", blackSharkHostFxPollInterval)
+	a.logInfo("黑鲨主机侧灯效监控已就绪（未连接时停表待命，仅在黑鲨设备切到槽位 6=响应 / 7=音频同步 时以 204ms 推送）")
 }
 
 func remainingHostFxTickDelay(interval, elapsed time.Duration) time.Duration {
@@ -2116,7 +2139,7 @@ func (fx *blackSharkHostFx) tick(a *CoreApp) time.Duration {
 		return blackSharkHostFxPollInterval
 	}
 	if !blackSharkActive {
-		return blackSharkHostFxDisconnectedPollInterval
+		return 0
 	}
 	return blackSharkHostFxIdlePollInterval
 }

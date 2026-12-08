@@ -61,9 +61,12 @@ interface DeviceStatusProps {
 	config: types.AppConfig;
 	coreServiceError?: string | null;
 	monitorOnlyActive?: boolean;
+	monitorOnlySession?: boolean;
+	monitorOnlyBatteryAuto?: boolean;
 	onConnect: () => void;
 	onDisconnect: () => void;
 	onEnableMonitorOnly?: () => void;
+	onDisableMonitorOnlySession?: () => void;
   onConfigChange: (config: types.AppConfig) => void;
   onOpenCurveEditor: () => void;
   onOpenHistoryDetails: () => void;
@@ -278,7 +281,7 @@ export function DeviceHeroArtwork() {
 
 const SpinningFanIcon = memo(function SpinningFanIcon({ duration, className }: { duration: number; className: string }) {
   return (
-    <span className={clsx('inline-flex', duration > 0 && 'animate-spin')} style={duration > 0 ? { animationDuration: `${duration}s` } : undefined}>
+    <span data-decorative-spin="true" className={clsx('inline-flex', duration > 0 && 'animate-spin')} style={duration > 0 ? { animationDuration: `${duration}s` } : undefined}>
       <Fan className={className} />
     </span>
   );
@@ -1764,7 +1767,10 @@ export default function DeviceStatus({
 	onExportDiagnostics,
 	diagnosticsExporting = false,
 	monitorOnlyActive = false,
+	monitorOnlySession = false,
+	monitorOnlyBatteryAuto = false,
 	onEnableMonitorOnly,
+	onDisableMonitorOnlySession,
 }: DeviceStatusProps) {
   const { t } = useTranslation();
   const onOpenCurveEditorRef = useRef(onOpenCurveEditorProp);
@@ -1898,6 +1904,11 @@ export default function DeviceStatus({
                       ? t('deviceStatus.monitorOnly.heroBadge')
                       : t('deviceStatus.connectStatus.offline')}
                 </span>
+                {isMonitorOnlyHero && monitorOnlyBatteryAuto && (
+                  <span className="rounded-md bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    {t('deviceStatus.monitorOnly.batteryAutoBadge')}
+                  </span>
+                )}
                 {showRuntimeState && (
                   <span className={clsx('rounded-md px-2 py-0.5 text-[11px] font-semibold', runtimeStateClass)}>
                     {t(`deviceStatus.runtimeState.${runtimeState}`)}
@@ -1918,12 +1929,35 @@ export default function DeviceStatus({
                   {coreServiceError
                     ? t('deviceStatus.hero.coreUnavailable')
                     : monitorOnlyActive
-                      ? t('deviceStatus.monitorOnly.sensorOnly')
+                      ? monitorOnlyBatteryAuto
+                        ? t('deviceStatus.monitorOnly.batteryAutoActive')
+                        : monitorOnlySession
+                          ? t('deviceStatus.monitorOnly.sessionActive')
+                          : t('deviceStatus.monitorOnly.sensorOnly')
                       : t('deviceStatus.disconnected.description')}
                 </p>
               )}
             </div>
           </div>
+
+          {isMonitorOnlyHero && monitorOnlySession && onDisableMonitorOnlySession && (
+            <div
+              data-theme-ui="hero-actions"
+              data-hero-connected="false"
+              data-monitor-only-session-exit="true"
+              className="glacier-hero-actions flex items-center gap-3"
+            >
+              <ToggleSwitch
+                enabled={true}
+                onChange={(enabled) => {
+                  if (!enabled) onDisableMonitorOnlySession();
+                }}
+                label={t('deviceStatus.monitorOnly.exitSwitchLabel')}
+                size="md"
+                color="blue"
+              />
+            </div>
+          )}
 
           {(!monitorOnlyActive || isConnected) && (
             <div

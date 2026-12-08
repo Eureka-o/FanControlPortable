@@ -4,10 +4,40 @@ import (
 	"time"
 )
 
-const ipcWatchdogInterval = 5 * time.Second
+const (
+	ipcWatchdogInterval       = 5 * time.Second
+	ipcWatchdogHiddenInterval = 30 * time.Second
+)
+
+func nextIPCWatchdogInterval(hidden, connected bool) time.Duration {
+	if hidden && connected {
+		return ipcWatchdogHiddenInterval
+	}
+	return ipcWatchdogInterval
+}
+
+func (a *App) watchdogWakeCh() chan struct{} {
+	a.watchdogWakeMu.Lock()
+	defer a.watchdogWakeMu.Unlock()
+	if a.watchdogWake == nil {
+		a.watchdogWake = make(chan struct{}, 1)
+	}
+	return a.watchdogWake
+}
+
+func (a *App) wakeIPCWatchdog() {
+	if a == nil {
+		return
+	}
+	select {
+	case a.watchdogWakeCh() <- struct{}{}:
+	default:
+	}
+}
 
 func (a *App) startIPCWatchdog() {
 	stopCh := a.shutdownChan()
+	wakeCh := a.watchdogWakeCh()
 	var ctxDone <-chan struct{}
 	if a.ctx != nil {
 		ctxDone = a.ctx.Done()
@@ -19,22 +49,34 @@ func (a *App) startIPCWatchdog() {
 				guiLogger.Errorf("IPC 看护协程发生 panic: %v", recovered)
 			}
 		}()
-		ticker := time.NewTicker(ipcWatchdogInterval)
-		defer ticker.Stop()
+		connected := a.ipcClient != nil && a.ipcClient.IsConnected()
+		timer := time.NewTimer(nextIPCWatchdogInterval(a.windowHidden.Load(), connected))
+		defer timer.Stop()
 		for {
 			select {
 			case <-stopCh:
 				return
 			case <-ctxDone:
 				return
-			case <-ticker.C:
+			case <-wakeCh:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				connected = a.ipcClient != nil && a.ipcClient.IsConnected()
+				timer.Reset(nextIPCWatchdogInterval(a.windowHidden.Load(), connected))
+			case <-timer.C:
 				if a.shuttingDown.Load() {
 					return
 				}
-				if a.ctx != nil && !a.ipcClient.IsConnected() {
+				if a.ctx != nil && a.ipcClient != nil && !a.ipcClient.IsConnected() {
 					a.reconnectCore()
 				}
 				a.maybeRunPeriodicMemoryReclaim(time.Now())
+				connected = a.ipcClient != nil && a.ipcClient.IsConnected()
+				timer.Reset(nextIPCWatchdogInterval(a.windowHidden.Load(), connected))
 			}
 		}
 	}()

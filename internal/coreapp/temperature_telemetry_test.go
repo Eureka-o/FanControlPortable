@@ -148,3 +148,29 @@ func TestStripSensorListsAndClearSensorCatalogLeases(t *testing.T) {
 		t.Fatalf("sensor slices should be nil after clearSensorCatalogLeases: %+v", app.currentTemp)
 	}
 }
+
+func TestBuildMonitoringTemperatureSelectionOmitsSensorListsWithoutCatalogLease(t *testing.T) {
+	app := &CoreApp{}
+	base := types.TemperatureSelection{
+		TempSource:            types.TempSourceMax,
+		GpuReadMode:           types.GPUReadModeAuto,
+		GpuLowPowerProtection: true,
+	}
+
+	sel, wantLists := app.buildMonitoringTemperatureSelection(base, false)
+	if wantLists || !sel.OmitSensorLists || sel.ForcePollGpu {
+		t.Fatalf("no client selection = (%+v, %v), want OmitSensorLists=true, ForcePollGpu=false, wantLists=false", sel, wantLists)
+	}
+
+	app.sensorCatalogActive.Store(true)
+	app.gpuSensorProbeActive.Store(true)
+	sel, wantLists = app.buildMonitoringTemperatureSelection(base, false)
+	if wantLists || !sel.OmitSensorLists || sel.ForcePollGpu {
+		t.Fatalf("leased without interactive client = (%+v, %v), want OmitSensorLists=true", sel, wantLists)
+	}
+
+	sel, wantLists = app.buildMonitoringTemperatureSelection(base, true)
+	if !wantLists || sel.OmitSensorLists || !sel.ForcePollGpu {
+		t.Fatalf("leased with interactive client = (%+v, %v), want OmitSensorLists=false, ForcePollGpu=true, wantLists=true", sel, wantLists)
+	}
+}

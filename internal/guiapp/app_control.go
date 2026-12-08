@@ -7,15 +7,17 @@ import (
 	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
+	"github.com/Eureka-o/FanControlPortable/internal/powernotify"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 const (
-	guiHiddenMemReleaseCooldown   = 30 * time.Second
-	guiPeriodicMemReleaseInterval = 170 * time.Second
-	guiMemReleaseBusyDefer        = 20 * time.Second
-	guiUserActivityQuietWindow    = 15 * time.Second
+	guiHiddenMemReleaseCooldown                = 30 * time.Second
+	guiPeriodicMemReleaseInterval              = 170 * time.Second
+	guiPeriodicMemReleaseBatteryHiddenInterval = 6 * time.Minute
+	guiMemReleaseBusyDefer                     = 20 * time.Second
+	guiUserActivityQuietWindow                 = 15 * time.Second
 )
 
 func (a *App) emit(eventName string, data ...any) {
@@ -31,10 +33,21 @@ func (a *App) emit(eventName string, data ...any) {
 	}
 }
 
+func (a *App) syncProcessEcoQoS() {
+	if a == nil {
+		return
+	}
+	want := a.windowHidden.Load() || a.onBattery.Load()
+	if a.ecoQoSApplied.Swap(want) != want {
+		_ = powernotify.SetProcessEcoQoS(want)
+	}
+}
+
 // SetInitialWindowHidden sets the initial window hidden state (e.g. minimized autostart).
 func (a *App) SetInitialWindowHidden(hidden bool) {
 	if a != nil {
 		a.windowHidden.Store(hidden)
+		a.syncProcessEcoQoS()
 	}
 }
 
@@ -44,8 +57,11 @@ func (a *App) SetWindowHidden(hidden bool) {
 		return
 	}
 	wasHidden := a.windowHidden.Swap(hidden)
+	a.syncProcessEcoQoS()
 	if wasHidden && !hidden {
+		a.wakeIPCWatchdog()
 		a.flushPendingHiddenTelemetry()
+		a.syncCoreVisibilityAsync(true)
 		if a.sensorCatalogWanted.Load() && a.ipcClient != nil {
 			go func() {
 				if temp := a.syncSensorCatalogLease(true); temp.UpdateTime > 0 {
@@ -56,11 +72,37 @@ func (a *App) SetWindowHidden(hidden bool) {
 		return
 	}
 	if !wasHidden && hidden {
+		a.historyDirty.Store(true)
+		a.syncCoreVisibilityAsync(false)
 		a.releaseHiddenMemory()
 		if a.sensorCatalogWanted.Load() && a.ipcClient != nil {
 			go a.syncSensorCatalogLease(false)
 		}
 	}
+}
+
+func (a *App) syncCoreVisibilityAsync(visible bool) {
+	if a == nil || a.ipcClient == nil || !a.ipcClient.IsConnected() {
+		return
+	}
+	go func() {
+		_, _ = a.sendRequestWithTimeout(
+			ipc.ReqSetClientVisibility,
+			ipc.ClientVisibilityParams{Visible: visible},
+			3*time.Second,
+		)
+		if !visible || a.windowHidden.Load() {
+			return
+		}
+		// Core pauses high-frequency pushes while the GUI is hidden; fetch a fresh
+		// snapshot on restore so temperatures and fan RPM update immediately.
+		if temp := a.GetTemperature(); temp.UpdateTime > 0 && !a.windowHidden.Load() {
+			a.emit("temperature-update", temp)
+		}
+		if fanData := a.GetCurrentFanData(); fanData != nil && !a.windowHidden.Load() {
+			a.emit("fan-data-update", *fanData)
+		}
+	}()
 }
 
 func (a *App) isUpdateDownloadActive() bool {
@@ -93,15 +135,38 @@ func (a *App) isMemoryReleaseBusy(now time.Time, checkUserActivity bool) bool {
 	return false
 }
 
+func guiPeriodicMemoryReclaimInterval(hidden, onBattery bool) time.Duration {
+	if hidden && onBattery {
+		return guiPeriodicMemReleaseBatteryHiddenInterval
+	}
+	return guiPeriodicMemReleaseInterval
+}
+
 func evaluateGuiMemoryReclaim(
 	now, startedAt, lastTrim, deferUntil time.Time,
 	hidden, busy bool,
+) (run bool, trimWorkingSet bool, nextDeferUntil time.Time) {
+	return evaluateGuiMemoryReclaimWithInterval(
+		now,
+		startedAt,
+		lastTrim,
+		deferUntil,
+		hidden,
+		busy,
+		guiPeriodicMemReleaseInterval,
+	)
+}
+
+func evaluateGuiMemoryReclaimWithInterval(
+	now, startedAt, lastTrim, deferUntil time.Time,
+	hidden, busy bool,
+	periodicInterval time.Duration,
 ) (run bool, trimWorkingSet bool, nextDeferUntil time.Time) {
 	ref := lastTrim
 	if ref.IsZero() {
 		ref = startedAt
 	}
-	if ref.IsZero() || now.Sub(ref) < guiPeriodicMemReleaseInterval {
+	if ref.IsZero() || now.Sub(ref) < periodicInterval {
 		return false, false, time.Time{}
 	}
 	if !deferUntil.IsZero() && now.Before(deferUntil) {
@@ -145,13 +210,15 @@ func (a *App) maybeRunPeriodicMemoryReclaim(now time.Time) {
 		deferUntil = time.Unix(0, deferNs)
 	}
 	busy := a.isMemoryReleaseBusy(now, true)
-	run, trimWS, nextDefer := evaluateGuiMemoryReclaim(
+	hidden := a.windowHidden.Load()
+	run, trimWS, nextDefer := evaluateGuiMemoryReclaimWithInterval(
 		now,
 		a.startedAt,
 		lastTrim,
 		deferUntil,
-		a.windowHidden.Load(),
+		hidden,
 		busy,
+		guiPeriodicMemoryReclaimInterval(hidden, a.onBattery.Load()),
 	)
 	if !run {
 		if nextDefer.IsZero() {
@@ -229,12 +296,11 @@ func (a *App) ShowWindow() {
 	if a == nil {
 		return
 	}
-	a.windowHidden.Store(false)
+	a.SetWindowHidden(false)
 	a.emit("window-visibility-change", map[string]any{
 		"visible":      true,
 		"historyDirty": a.historyDirty.Swap(false),
 	})
-	a.flushPendingHiddenTelemetry()
 }
 
 // HideWindow 隐藏主窗口到托盘
@@ -242,11 +308,10 @@ func (a *App) HideWindow() {
 	if a == nil {
 		return
 	}
-	a.windowHidden.Store(true)
+	a.SetWindowHidden(true)
 	a.emit("window-visibility-change", map[string]any{
 		"visible": false,
 	})
-	a.releaseHiddenMemory()
 	if a.ctx != nil {
 		runtime.WindowHide(a.ctx)
 	}
@@ -296,17 +361,21 @@ func (a *App) UpdateGuiResponseTime() error {
 // RestartCore restarts the core and GUI together, optionally carrying a temporary monitor-only mode.
 func (a *App) RestartCore(monitorOnlySession bool) error {
 	SetMonitorOnlySession(monitorOnlySession)
+	SetSkipBatteryAutoMonitorOnly(!monitorOnlySession)
 	resp, err := a.sendRequest(ipc.ReqRestartCore, ipc.RestartCoreParams{MonitorOnlySession: monitorOnlySession})
 	if err != nil {
 		SetMonitorOnlySession(false)
+		SetSkipBatteryAutoMonitorOnly(false)
 		return err
 	}
 	if !resp.Success {
 		SetMonitorOnlySession(false)
+		SetSkipBatteryAutoMonitorOnly(false)
 		return fmt.Errorf("%s", resp.Error)
 	}
 	if err := ScheduleGUIRestart(monitorOnlySession); err != nil {
 		SetMonitorOnlySession(false)
+		SetSkipBatteryAutoMonitorOnly(false)
 		return err
 	}
 	return nil

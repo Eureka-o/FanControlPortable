@@ -492,6 +492,7 @@ function StatusBadges({
             )}
           >
             <span
+              data-decorative-spin="true"
               className={clsx("inline-flex text-primary", fanSpinDuration && "animate-spin")}
               style={fanSpinStyle}
             >
@@ -1002,7 +1003,7 @@ export default function AppShell({
     previousActiveTabRef.current,
     activeTab,
   );
-  const windowBlurMode = String((config as any)?.windowBlur || "acrylic");
+  const windowBlurMode = String((config as any)?.windowBlur || "mica");
   const dockToggleLabel = t(
     dockExpanded ? "appShell.sidebar.collapse" : "appShell.sidebar.expand",
   );

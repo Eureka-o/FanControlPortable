@@ -39,6 +39,20 @@ func TestEvaluateGuiMemoryReclaimScheduleAndBusyDeferral(t *testing.T) {
 	if !run || !trimWS || !nextDefer.IsZero() {
 		t.Fatalf("after defer window = (%v, %v, %v), want (true, true, zero)", run, trimWS, nextDefer)
 	}
+
+	// Hidden on battery extends periodic interval to 6 minutes.
+	if got := guiPeriodicMemoryReclaimInterval(true, true); got != guiPeriodicMemReleaseBatteryHiddenInterval {
+		t.Fatalf("guiPeriodicMemoryReclaimInterval(hidden, battery) = %v, want %v", got, guiPeriodicMemReleaseBatteryHiddenInterval)
+	}
+	if got := guiPeriodicMemoryReclaimInterval(false, true); got != guiPeriodicMemReleaseInterval {
+		t.Fatalf("guiPeriodicMemoryReclaimInterval(visible, battery) = %v, want %v", got, guiPeriodicMemReleaseInterval)
+	}
+	if run, _, _ := evaluateGuiMemoryReclaimWithInterval(dueAt, startedAt, time.Time{}, time.Time{}, true, false, guiPeriodicMemReleaseBatteryHiddenInterval); run {
+		t.Fatal("hidden battery reclaim must wait for extended interval")
+	}
+	if run, trimWS, _ := evaluateGuiMemoryReclaimWithInterval(startedAt.Add(guiPeriodicMemReleaseBatteryHiddenInterval), startedAt, time.Time{}, time.Time{}, true, false, guiPeriodicMemReleaseBatteryHiddenInterval); !run || !trimWS {
+		t.Fatalf("hidden battery reclaim at 6m = (%v, %v), want (true, true)", run, trimWS)
+	}
 }
 
 func TestGuiHideWindowTriggersMemoryReclaimWithCooldown(t *testing.T) {

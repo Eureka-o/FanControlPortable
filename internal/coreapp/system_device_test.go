@@ -779,3 +779,100 @@ func TestGetDeviceStatusDoesNotWaitForDisconnectedManagerOperation(t *testing.T)
 		t.Fatalf("connected = true during disconnected device operation: %#v", status)
 	}
 }
+
+func TestDeviceDisconnectReconnectDelaysStartsFast(t *testing.T) {
+	delays := deviceDisconnectReconnectDelays()
+	if len(delays) < 2 {
+		t.Fatalf("deviceDisconnectReconnectDelays() len = %d, want >= 2", len(delays))
+	}
+	if delays[0] <= 0 || delays[0] >= time.Second {
+		t.Fatalf("first disconnect reconnect delay = %v, want sub-second fast probe", delays[0])
+	}
+	if delays[1] != 2*time.Second {
+		t.Fatalf("second disconnect reconnect delay = %v, want 2s backoff", delays[1])
+	}
+}
+
+func TestCompleteReconnectAttemptDoesNotBlockControlLockOrClobberLiveConnection(t *testing.T) {
+	app := &CoreApp{
+		deviceManager:     device.NewManager(nil),
+		connectionFlights: newConnectionFlightRecorder(8, nil),
+	}
+	app.reconnectMutex.Lock()
+	app.reconnectGeneration = 2
+	app.reconnectMutex.Unlock()
+
+	app.mutex.Lock()
+	app.isConnected = true
+	app.mutex.Unlock()
+
+	disconnectEntered := make(chan struct{})
+	releaseDisconnect := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		app.completeReconnectAttempt(context.Background(), 1, reconnectAttemptResult{
+			connected: true,
+			// Simulates a newer generation remaining physically connected while stale disconnect is a no-op.
+			isConnected: func() bool { return true },
+			disconnect: func() {
+				close(disconnectEntered)
+				<-releaseDisconnect
+			},
+		}, "stale")
+	}()
+	<-disconnectEntered
+
+	// Control-plane cancelReconnect must not deadlock/block behind slow disconnect I/O.
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		app.cancelReconnect()
+	}()
+	select {
+	case <-cancelDone:
+	case <-time.After(200 * time.Millisecond):
+		close(releaseDisconnect)
+		<-done
+		t.Fatal("cancelReconnect blocked while completeReconnectAttempt ran slow cleanup")
+	}
+
+	close(releaseDisconnect)
+	<-done
+
+	app.mutex.RLock()
+	stillConnected := app.isConnected
+	app.mutex.RUnlock()
+	if !stillConnected {
+		t.Fatal("stale reconnect cleanup clobbered live connection state")
+	}
+}
+
+func TestCompleteReconnectAttemptRejectsWhenMonitorOnlyActive(t *testing.T) {
+	app := &CoreApp{
+		deviceManager:     device.NewManager(nil),
+		connectionFlights: newConnectionFlightRecorder(8, nil),
+	}
+	app.monitorOnly.Store(true)
+	app.reconnectMutex.Lock()
+	app.reconnectGeneration = 1
+	app.reconnectMutex.Unlock()
+
+	disconnected := false
+	current, connected := app.completeReconnectAttempt(context.Background(), 1, reconnectAttemptResult{
+		connected:  true,
+		disconnect: func() { disconnected = true },
+	}, "monitor-only-check")
+	if current || connected {
+		t.Fatalf("completeReconnectAttempt() = (%v, %v), want (false, false) under monitor-only", current, connected)
+	}
+	if !disconnected {
+		t.Fatal("expected connection created while entering monitor-only to be disconnected")
+	}
+}
+
+func TestReconnectReasonPriorityIncludesBlackSharkUSBTakeover(t *testing.T) {
+	if got := reconnectReasonPriority("blackshark-usb-takeover"); got != reconnectReasonPriority("blackshark-usb-arrival") {
+		t.Fatalf("blackshark-usb-takeover priority = %d, want %d", got, reconnectReasonPriority("blackshark-usb-arrival"))
+	}
+}

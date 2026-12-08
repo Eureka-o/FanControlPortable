@@ -26,15 +26,12 @@
   </ItemGroup>
   
   <ItemGroup Condition="'$(UseLibreHardwareMonitorProjectReference)' == 'true'">
-    <ProjectReference Include="$(LibreHardwareMonitorLibProject)" />
+    <!-- Force x64 so CsWin32 generates architecture-specific SetupDi* P/Invoke APIs. -->
+    <ProjectReference Include="$(LibreHardwareMonitorLibProject)" SetPlatform="Platform=x64" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(UseLibreHardwareMonitorProjectReference)' != 'true'">
-    <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.7-pre785" />
   </ItemGroup>
 
   <ItemGroup>

@@ -150,3 +150,24 @@ func TestSingleSamplePowerSpikeDoesNotDiscardLongTermSteadyProgress(t *testing.T
 		t.Fatalf("expected accumulated long-term steady aggregate to survive transient power spike: %#v", third)
 	}
 }
+
+func TestStableObserverSlidingWindowReusesBackingCapacity(t *testing.T) {
+	curve := []types.FanCurvePoint{{Temperature: 60, RPM: 2000}}
+	cfg := types.SmartControlConfig{LearnWindow: 4, LearnDelay: 0, MinRPMChange: 50}
+	observer := NewLegacyRPMStableObserver(len(curve))
+	start := time.Unix(0, 0)
+
+	// Feed oscillating temps within stableTempBand+1 (no jump reset) but wider than
+	// stableTempBand (never clears window), forcing continuous sliding.
+	var baseCap int
+	for i := 0; i < 64; i++ {
+		temp := 60 + (i%2)*3
+		observer.ObserveWithEffectivePowerAt(start.Add(time.Duration(i)*2*time.Second), temp, 2000, EffectivePower{}, curve, cfg)
+		if i == 10 {
+			baseCap = cap(observer.samples[0])
+		}
+		if i > 10 && cap(observer.samples[0]) != baseCap {
+			t.Fatalf("sliding window reallocated backing array at step %d: cap=%d, initial cap=%d", i, cap(observer.samples[0]), baseCap)
+		}
+	}
+}

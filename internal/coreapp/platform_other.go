@@ -5,9 +5,9 @@ package coreapp
 import "fmt"
 
 func (a *CoreApp) ReinstallPawnIO() (map[string]any, error) {
-	return nil, fmt.Errorf("褰撳墠骞冲彴涓嶆敮鎸?PawnIO 閲嶈")
+	return nil, fmt.Errorf("当前平台不支持 PawnIO 重装")
 }
 
 func launchGUI() error {
-	return fmt.Errorf("褰撳墠骞冲彴涓嶆敮鎸佸惎鍔?GUI")
+	return fmt.Errorf("当前平台不支持启动 GUI")
 }
