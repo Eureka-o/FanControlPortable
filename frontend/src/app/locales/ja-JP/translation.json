@@ -72,8 +72,32 @@
     }
   },
   "advancedDevices": {
-    "title": "対応デバイス",
-    "subtitle": "WiFi/仮想シリアル互換デバイスとユーザー BLE/HID ネイティブプロファイルを管理します。BLE/HID はネイティブ接続時に自動で順番に試され、ここで手動有効化しません。",
+    "title": "デバイス管理",
+    "subtitle": "内蔵・外部デバイスドライバー、互換デバイス接続、DIY プロトコルを確認・管理します。",
+    "tabs": {
+      "myDevices": "マイデバイス",
+      "discover": "追加デバイスを入手",
+      "diy": "DIY・プロトコル検証"
+    },
+    "filters": {
+      "all": "すべて ({{count}})",
+      "native": "ネイティブ ({{count}})",
+      "compat": "互換・DIY ({{count}})"
+    },
+    "searchPlaceholder": "デバイス名・接続方式・メーカーで検索...",
+    "hardwareRecommendation": {
+      "installNow": "今すぐ導入",
+      "title": "ドライバー未導入のデバイスを検出: {{device}}",
+      "description": "対応ドライバーをオンラインで入手するか、ローカルの .zip ドライバーパッケージを導入できます。",
+      "action": "ドライバーを入手"
+    },
+    "driversStore": {
+      "title": "デバイスドライバーカタログ",
+      "description": "FlyDigi・BlackShark などの主要デバイスは内蔵済みです。ここでは HKC などの拡張・外部デバイスドライバーをオンデマンドで取得できます。",
+      "searchPlaceholder": "ドライバー名・接続方式・説明で検索...",
+      "empty": "現在ダウンロード可能な外部デバイスドライバーはありません。内蔵ネイティブ機器はそのまま利用でき、ローカル .zip パッケージも導入できます。",
+      "localDirHint": "外部デバイスドライバーは機能プラグインとは独立した drivers/ フォルダーに保存されます。"
+    },
     "gate": {
       "title": "高度なデバイス設定",
       "description": "このページは、対応デバイスの記録、DIY コントローラーの設定、Raw プロトコルテストに使用します。誤ったコマンドや不一致のインターフェースは、デバイスの異常を引き起こす可能性があります。",
@@ -98,9 +122,20 @@
       "scanBle": "BLE スキャン",
       "probeGatt": "GATT 探索",
       "applyGatt": "GATT 候補を適用",
-      "addCustomCommand": "コマンド追加"
+      "addCustomCommand": "コマンド追加",
+      "importDriverZip": "ドライバー導入 (.zip)",
+      "manageDriver": "管理へ",
+      "uninstallDriver": "削除",
+      "connectDriver": "切替接続",
+      "switchNow": "今すぐ切替",
+      "openDriversFolder": "ドライバーフォルダーを開く"
     },
     "sections": {
+      "nativeDevices": "ネイティブデバイスとドライバー",
+      "nativeDevicesHint": "内蔵公式デバイスと導入済み外部ドライバーです。接続すると自動で認識されます。",
+      "emptyNative": "条件に一致するネイティブデバイス・ドライバーがありません。",
+      "compatDevices": "互換・カスタムデバイス",
+      "compatDevicesHint": "WiFi・仮想シリアル互換デバイスはここで有効化します。カスタムデバイスは編集・出力・削除できます。",
       "supported": "デバイステンプレート",
       "supportedHint": "内蔵テンプレートは、パケット形状、速度マップ、解析ルール、接続既定値の読み取り専用ベースラインです。",
       "user": "ユーザー登録デバイス",
@@ -121,7 +156,14 @@
     },
     "status": {
       "active": "現在",
+      "connected": "接続済み",
+      "connectedBadge": "接続中 · {{device}}",
+      "disconnected": "未接続",
+      "autoReady": "自動認識",
+      "disabled": "無効",
       "builtin": "内蔵デバイス",
+      "builtinDriver": "内蔵ドライバー",
+      "externalDriver": "外部ドライバー",
       "template": "テンプレート",
       "user": "ユーザー",
       "working": "デバイス変更を適用中...",
@@ -138,6 +180,7 @@
       "brightness": "明るさ",
       "powerOnStart": "通電時起動",
       "smartStartStop": "スマート起停",
+      "shutdownDelay": "シャットダウン遅延",
       "screen": "画面",
       "none": "機能フラグなし"
     },
@@ -257,7 +300,10 @@
       "deleteTitle": "デバイスを削除",
       "deleteDescription": "FanControl に保存されたユーザーデバイスだけを削除します。内蔵テンプレートは変更されません。",
       "deleteWarning": "このデバイスが有効な場合、同じ接続方式の別デバイスへ可能な範囲で切り替えます。",
-      "deleteAction": "削除"
+      "deleteAction": "削除",
+      "uninstallDriverTitle": "ドライバー「{{name}}」を削除",
+      "uninstallDriverDescription": "アンインストールするとこのドライバーで制御中のデバイスを即座に切断し、再起動なしでファイルを削除します。",
+      "removeDriverDataOption": "このドライバーの保存済み設定も削除する"
     },
     "validation": {
       "nameRequired": "先にデバイス名を入力してください。",
@@ -347,7 +393,17 @@
       "importFileFailed": "デバイスファイルを読み取れません: {{error}}",
       "debugSent": "デバッグコマンドを送信しました",
       "debugFailed": "デバッグコマンドに失敗しました: {{error}}",
-      "nativeAutoManaged": "BLE/HID ネイティブデバイスは接続時に自動で順番に試されるため、高度なデバイスで有効化する必要はありません。"
+      "nativeAutoManaged": "BLE/HID ネイティブデバイスは接続時に自動で順番に試されるため、高度なデバイスで有効化する必要はありません。",
+      "driverEnabled": "デバイスドライバーを有効にしました",
+      "driverDisabled": "デバイスドライバーを無効にしました",
+      "driverToggleFailed": "ドライバー切替に失敗しました: {{error}}",
+      "driverInstalled": "ドライバー {{name}} を導入して有効化しました",
+      "driverInstalledBusy": "{{name}} ドライバーを導入しました（接続中デバイスは維持されます）",
+      "driverConnected": "選択したデバイスドライバーに切り替えました",
+      "driverConnectFailed": "デバイスドライバーの切替に失敗しました: {{error}}",
+      "driverInstallFailed": "ドライバーの導入に失敗しました: {{error}}",
+      "driverUninstalled": "ドライバー {{name}} を削除しました",
+      "driverUninstallFailed": "ドライバーの削除に失敗しました: {{error}}"
     }
   },
   "store": {
@@ -491,6 +547,18 @@
       "description": "デバイス接続で利用可能なハードウェアを検索します",
       "titleWithDevice": "{{name}} は未接続です",
       "descriptionWithDevice": "現在有効なデバイスは {{name}} です。接続方式とアドレスを確認してから接続してください。"
+    },
+    "hardwareDiscovery": {
+      "title": "デバイスを検出：{{name}}",
+      "description": "初回利用には軽量な外部デバイスドライバー（スクリプト形式・再起動不要）の導入が必要です。導入後は自動接続されます。",
+      "installAndConnect": "導入して接続",
+      "installing": "導入中...",
+      "importOffline": "オフライン導入",
+      "openDeviceManagement": "デバイス管理",
+      "dismiss": "閉じる",
+      "browseMoreDevices": "他のデバイスドライバーを取得",
+      "installSuccess": "{{name}} ドライバーを導入して接続準備中です",
+      "installFailed": "ドライバーの導入に失敗しました：{{error}}"
     },
     "monitorOnly": {
       "entryTitle": "デバイスを接続する必要がありませんか？",
@@ -834,6 +902,7 @@
     },
     "hints": {
       "dragPoint": "ポイントをクリックまたはドラッグして速度を調整",
+      "driverStartupFloor": "0% 停止 · 最低稼働 {{minActive}}%",
       "curveLegend": "実線: 基準 · 破線: 学習"
     },
     "editor": {
@@ -1138,6 +1207,7 @@
       "customSpeedDescription": "特殊な場面向けに、現在のデバイス速度を固定します",
       "customSpeedWarning": "カスタム速度はスマート温度制御を無効にします",
       "customSpeedRangeHint": "手動速度の範囲は {{min}} から {{max}} です。冷却状態を見ながら慎重に設定してください。",
+      "driverStartupFloorHint": "0% で停止、稼働範囲は {{minActive}}%–100% です（{{minActive}}% 未満の非ゼロ目標は {{minActive}}% に引き上げられます）。",
       "customSpeedInvalid": "{{min}} から {{max}} の範囲で速度を入力してください。",
       "toasts": {
         "profileSwitched": "温度カーブを切り替えました",
@@ -1205,7 +1275,10 @@
       "wifiSmartStartStopStandbySpeed": "待機時の速度",
       "wifiSmartStartStopStandbySpeedDescription": "PC のハートビートがタイムアウトした後、ファームウェアはこの待機速度を使用します。1% を推奨します。",
       "betaBadge": "Beta",
-      "contextRefreshing": "{{device}} のデバイス設定を照合しています..."
+      "contextRefreshing": "{{device}} のデバイス設定を照合しています...",
+      "pluginDriverSettingsTitle": "{{device}} ドライバー固有設定",
+      "stallAlertTitle": "冷却台が深停止ロック状態の可能性",
+      "stallAlertDescription": "目標速度を送信しても実測が 0 RPM のままです。スマート学習を一時停止しました。本体の電源ボタンを押して復帰してください。"
     },
     "legionFnQ": {
       "sectionTitle": "Legion Fn+Q 連携",
@@ -1302,12 +1375,17 @@
       "pendingRestartToast": "変更をステージングしました。Core 再起動後に反映されます。",
       "restartCoreNow": "Core を今すぐ再起動",
       "settingsSaved": "プラグイン設定を保存しました",
+      "settingsSavedAsDefault": "既定設定として保存しました（接続時に反映されます）",
+      "settingsAppliedToDevice": "設定を保存し、接続中のデバイスへ反映しました",
       "saveSettingsButton": "保存",
       "logsTitle": "{{name}} ログ",
       "logsEmpty": "ログはまだありません",
       "uninstallDialogTitle": "{{name}} をアンインストール",
       "uninstallInprocHint": "インプロセスプラグインは Core 内で読み込まれているため、次回 Core 再起動時にファイルが削除されます。",
       "uninstallSidecarHint": "プラグインを直ちに停止し、ディレクトリを削除します。",
+      "uninstallScriptDriverHint": "対象デバイスを安全に切断し、再起動なしでドライバーを削除します。",
+      "hardwareRecommendationTitle": "未対応の接続機器を検出：{{device}}",
+      "hardwareRecommendationDescription": "プラグインストアからドライバーをワンクリック導入するか、オフライン .zip パッケージをインポートできます。",
       "removeDataOption": "保存済みの設定とデータも同時に削除する",
       "uninstallSuccess": "{{name}} をアンインストールしました",
       "host": {

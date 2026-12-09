@@ -13,6 +13,8 @@ import (
 	"github.com/Eureka-o/FanControlPortable/internal/bridge"
 	"github.com/Eureka-o/FanControlPortable/internal/config"
 	"github.com/Eureka-o/FanControlPortable/internal/device"
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
+	"github.com/Eureka-o/FanControlPortable/internal/hidwin"
 	hotkeysvc "github.com/Eureka-o/FanControlPortable/internal/hotkey"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
 	"github.com/Eureka-o/FanControlPortable/internal/logger"
@@ -41,10 +43,23 @@ type CoreApp struct {
 	notifier         *notifier.Manager
 	autostartManager *autostart.Manager
 	pluginManager    *plugins.Manager
+	driverManager    *plugins.Manager
 	logger           *logger.CustomLogger
 	ipcServer        *ipc.Server
 	wifiScanControl  *types.WiFiDiscoveryControl
 	wifiScanRunning  atomic.Bool
+
+	arbiterInitOnce      sync.Once
+	ownershipArbiter     *driver.DeviceOwnershipArbiter
+	writeArbiter         *driver.ControlWriteArbiter
+	hardwareIndex        *driver.HardwareFingerprintIndex
+	stallDetector        driver.StallDetector
+	stallAlertActive     atomic.Bool
+	activePluginDriverMu sync.RWMutex
+	activePluginState    *activePluginSessionState
+	hardwareRecsMu       sync.RWMutex
+	hardwareRecs         []driver.HardwareRecommendation
+	customHIDProvider    hidwin.Provider
 
 	isConnected                      bool
 	monitoringTemp                   atomic.Bool
@@ -273,8 +288,14 @@ func NewCoreApp(debugMode, isAutoStart bool, iconData []byte) *CoreApp {
 	trayMgr := tray.NewManager(customLogger, iconData)
 	autostartMgr := autostart.NewManager(customLogger)
 	pluginMgr := plugins.NewManager(customLogger)
+	pluginMgr.SetExcludeDeviceDrivers(true)
 	pluginMgr.SetPluginsDir(filepath.Join(installDir, "plugins"), version.Get())
 	pluginMgr.SetConfigDir(installDir)
+
+	driverMgr := plugins.NewManager(customLogger)
+	driverMgr.SetOnlyDeviceDrivers(true)
+	driverMgr.SetPluginsDir(filepath.Join(installDir, "drivers"), version.Get())
+	driverMgr.SetConfigDir(installDir)
 
 	app := &CoreApp{
 		ctx:                context.Background(),
@@ -287,6 +308,7 @@ func NewCoreApp(debugMode, isAutoStart bool, iconData []byte) *CoreApp {
 		trayManager:        trayMgr,
 		autostartManager:   autostartMgr,
 		pluginManager:      pluginMgr,
+		driverManager:      driverMgr,
 		logger:             customLogger,
 		wifiScanControl:    types.NewWiFiDiscoveryControl(),
 		isConnected:        false,
@@ -308,6 +330,7 @@ func NewCoreApp(debugMode, isAutoStart bool, iconData []byte) *CoreApp {
 	}
 	app.notifier = notifier.NewManager(customLogger, iconData)
 	app.hotkeyManager = hotkeysvc.NewManager(customLogger, app.handleHotkeyAction)
+	app.ensureArbiters()
 
 	return app
 }

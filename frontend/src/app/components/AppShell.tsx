@@ -56,7 +56,7 @@ import {
   fanSpeedUnitLabel,
   getFanSpeedRange,
   getFanSpeedUnit,
-  readCurrentFanSpeed,
+  readTelemetryFanSpeed,
 } from "../lib/fan-speed";
 import {
   Tooltip,
@@ -385,21 +385,19 @@ function StatusBadges({
     fanSpeedUnit,
     runtimeDeviceProfile as any,
   );
-  const fanSpeed = clampFanSpeedToRange(
-    readCurrentFanSpeed(
-      fanData,
-      fanSpeedUnit,
-      config as any,
-      runtimeDeviceProfile as any,
-    ),
-    fanSpeedRange,
+  const telemetrySpeed = readTelemetryFanSpeed(
+    fanData,
+    fanSpeedUnit,
+    config as any,
+    runtimeDeviceProfile as any,
   );
-  const fanSpeedLabel = fanSpeedUnitLabel(fanSpeedUnit);
-  const fanSpinDuration = getFanSpinDuration(
-    fanSpeed,
-    fanSpeedRange.min,
-    fanSpeedRange.max,
-  );
+  const fanSpeed = telemetrySpeed.isSplitDomain
+    ? telemetrySpeed.value
+    : clampFanSpeedToRange(telemetrySpeed.value, fanSpeedRange);
+  const fanSpeedLabel = fanSpeedUnitLabel(telemetrySpeed.unit);
+  const fanSpinDuration = telemetrySpeed.isSplitDomain
+    ? getFanSpinDuration(fanSpeed, 0, 4000)
+    : getFanSpinDuration(fanSpeed, fanSpeedRange.min, fanSpeedRange.max);
   const baseClass = compact
     ? "inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium"
     : "inline-flex h-8 items-center gap-1.5 rounded-xl border px-3 text-[13px] font-medium";

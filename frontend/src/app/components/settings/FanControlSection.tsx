@@ -23,6 +23,7 @@ import {
   clampFanSpeedToRange,
   fanSpeedUnitLabel,
   formatFanSpeedValue,
+  getDriverMinActivePercent,
   getFanSpeedRange,
   getFanSpeedUnit,
 } from '../../lib/fan-speed';
@@ -118,6 +119,7 @@ export default function FanControlSection({
   );
   const customSpeedMinLabel = `${formatFanSpeedValue(overviewSpeedRange.min)}${overviewSpeedLabel}`;
   const customSpeedMaxLabel = `${formatFanSpeedValue(overviewSpeedRange.max)}${overviewSpeedLabel}`;
+  const driverMinActivePercent = getDriverMinActivePercent(fanData);
 
   const sampleCountOptions = useMemo(
     () => SAMPLE_COUNT_OPTIONS.map((item) => ({ value: item.value, label: t(item.labelKey) })),
@@ -485,6 +487,11 @@ export default function FanControlSection({
                   <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">
                     {t('controlPanel.fan.customSpeedRangeHint', { min: customSpeedMinLabel, max: customSpeedMaxLabel })}
                   </p>
+                  {overviewSpeedUnit === 'percent' && driverMinActivePercent > 0 && (
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      {t('controlPanel.fan.driverStartupFloorHint', { minActive: driverMinActivePercent })}
+                    </p>
+                  )}
                 </m.div>
               )}
             </AnimatePresence>

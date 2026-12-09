@@ -76,6 +76,12 @@ func RegisterHIDInterfaceArrivalNotifications(vendorID uint16, productIDs []uint
 	)
 }
 
+// RegisterAllHIDInterfaceArrivalNotifications listens for any HID interface arrival
+// so built-in drivers, external script drivers, and hardware recommendations all react live.
+func RegisterAllHIDInterfaceArrivalNotifications(onArrival func(string)) (func(), error) {
+	return registerInterfaceArrivalNotifications(hidInterfaceGUID, nil, onArrival)
+}
+
 func RegisterBluetoothLEInterfaceArrivalNotifications(onArrival func(string)) (func(), error) {
 	return registerInterfaceArrivalNotifications(
 		bluetoothLEInterfaceGUID,

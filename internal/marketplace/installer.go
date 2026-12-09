@@ -75,48 +75,48 @@ func downloadRemoteZip(
 	onProgress func(received, total int64),
 ) (string, error) {
 	candidates := mirrorCandidateBuilder(rawURL)
-	var lastErr error
-	for _, bypassProxy := range []bool{false, true} {
-		probeClient := resolveClient(clientFactory, bypassProxy)
-		ranked := ghmirror.RankByLatency(ctx, candidates, probeClient, "FanControl-Marketplace")
-		client := resolveClient(clientFactory, bypassProxy)
-
-		for _, item := range ranked {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, item.URL, nil)
-			if err != nil {
-				lastErr = fmt.Errorf("构建下载请求失败 (%s): %w", item.Name, err)
-				continue
+	routes := ghmirror.BuildDownloadRoutes(
+		candidates,
+		resolveClient(clientFactory, false),
+		resolveClient(clientFactory, true),
+	)
+	_, shaHex, _, err := ghmirror.RaceDownload(ctx, routes, destPath, ghmirror.RaceDownloadOptions{
+		Headers: map[string]string{
+			"User-Agent": "FanControl-Marketplace",
+		},
+		MaxBytes: MaxPackageDownloadBytes,
+		ValidateHeader: func(prefix []byte, resp *http.Response) error {
+			if !hasZipMagic(prefix) {
+				ct := ""
+				if resp != nil {
+					ct = strings.TrimSpace(resp.Header.Get("Content-Type"))
+				}
+				return fmt.Errorf("响应不是有效的 ZIP 安装包 (Content-Type: %s)", ct)
 			}
-			req.Header.Set("User-Agent", "FanControl-Marketplace")
-			resp, err := client.Do(req)
-			if err != nil {
-				lastErr = fmt.Errorf("%s: %w", item.Name, err)
-				continue
+			return nil
+		},
+		ValidateFile: func(_ string, actualSHA string, _ int64) error {
+			if expectedSHA256 != "" && !strings.EqualFold(actualSHA, expectedSHA256) {
+				return fmt.Errorf("安装包 SHA256 校验失败: 期望 %s，实际 %s", expectedSHA256, actualSHA)
 			}
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				_ = resp.Body.Close()
-				lastErr = fmt.Errorf("%s 下载失败 (HTTP %d)", item.Name, resp.StatusCode)
-				continue
-			}
-			sha, writeErr := streamToFileWithHash(resp.Body, resp.ContentLength, destPath, onProgress)
-			_ = resp.Body.Close()
-			if writeErr != nil {
-				_ = os.Remove(destPath)
-				lastErr = fmt.Errorf("%s: %w", item.Name, writeErr)
-				continue
-			}
-			if expectedSHA256 != "" && !strings.EqualFold(sha, expectedSHA256) {
-				_ = os.Remove(destPath)
-				lastErr = fmt.Errorf("%s 安装包 SHA256 校验失败: 期望 %s，实际 %s", item.Name, expectedSHA256, sha)
-				continue
-			}
-			return sha, nil
-		}
-		if ctx.Err() != nil {
-			break
-		}
+			return nil
+		},
+		OnProgress: onProgress,
+	})
+	if err != nil {
+		return "", fmt.Errorf("下载包失败: %w", err)
 	}
-	return "", fmt.Errorf("下载包失败: %w", lastErr)
+	return shaHex, nil
+}
+
+func hasZipMagic(prefix []byte) bool {
+	if len(prefix) < 4 {
+		return false
+	}
+	return prefix[0] == 'P' && prefix[1] == 'K' &&
+		((prefix[2] == 0x03 && prefix[3] == 0x04) ||
+			(prefix[2] == 0x05 && prefix[3] == 0x06) ||
+			(prefix[2] == 0x07 && prefix[3] == 0x08))
 }
 
 func copyLocalZip(srcPath, destPath string, onProgress func(received, total int64)) (string, error) {
@@ -296,7 +296,7 @@ func detectSingleRootStripPrefix(files []*zip.File) string {
 	return singleTopDir + "/"
 }
 
-// DetectZipKind inspects a local package zip and reports whether it is a "plugin" or "theme".
+// DetectZipKind inspects a local package zip and reports whether it is a "device-driver", "plugin", or "theme".
 func DetectZipKind(zipPath string) (string, error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -305,7 +305,7 @@ func DetectZipKind(zipPath string) (string, error) {
 	defer zr.Close()
 
 	stripPrefix := detectSingleRootStripPrefix(zr.File)
-	hasPlugin := false
+	var pluginManifestFile *zip.File
 	hasTheme := false
 	for _, f := range zr.File {
 		if isZipDirEntry(f) {
@@ -317,12 +317,28 @@ func DetectZipKind(zipPath string) (string, error) {
 		}
 		switch norm {
 		case "plugin.json":
-			hasPlugin = true
+			pluginManifestFile = f
 		case "theme.json":
 			hasTheme = true
 		}
 	}
-	if hasPlugin {
+	if pluginManifestFile != nil {
+		if rc, openErr := pluginManifestFile.Open(); openErr == nil {
+			raw, readErr := io.ReadAll(io.LimitReader(rc, 256<<10))
+			_ = rc.Close()
+			if readErr == nil {
+				var probe struct {
+					Category string          `json:"category"`
+					Driver   json.RawMessage `json:"driver"`
+				}
+				if json.Unmarshal(raw, &probe) == nil {
+					if strings.EqualFold(strings.TrimSpace(probe.Category), plugins.CategoryDeviceDriver) ||
+						(len(probe.Driver) > 0 && string(probe.Driver) != "null") {
+						return "device-driver", nil
+					}
+				}
+			}
+		}
 		return "plugin", nil
 	}
 	if hasTheme {

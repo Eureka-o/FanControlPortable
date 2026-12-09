@@ -14,6 +14,12 @@ const (
 	RuntimeSidecar      = "sidecar"
 	RuntimeInprocDLL    = "inproc-dll"
 	RuntimeFrontendOnly = "frontend-only"
+	RuntimeLuaDriver    = "lua-driver"
+
+	PlatformAny = "any"
+
+	CategoryExtension    = "extension"
+	CategoryDeviceDriver = "device-driver"
 
 	UISlotNone          = "none"
 	UISlotSidebarPage   = "sidebar-page"
@@ -70,21 +76,24 @@ type FanDataObserver interface {
 
 // SettingOption describes one selectable choice for a "select" plugin setting field.
 type SettingOption struct {
-	Label string `json:"label"`
-	Value string `json:"value"`
+	Label     string            `json:"label"`
+	LabelI18n map[string]string `json:"labelI18n,omitempty"`
+	Value     string            `json:"value"`
 }
 
 // SettingField declares a Gopeed-style plugin configuration item rendered natively in UI.
 type SettingField struct {
-	Key         string          `json:"key"`
-	Title       string          `json:"title"`
-	Description string          `json:"description,omitempty"`
-	Type        string          `json:"type"` // boolean | string | number | select
-	Default     any             `json:"default,omitempty"`
-	Options     []SettingOption `json:"options,omitempty"`
-	Min         *float64        `json:"min,omitempty"`
-	Max         *float64        `json:"max,omitempty"`
-	Step        *float64        `json:"step,omitempty"`
+	Key             string            `json:"key"`
+	Title           string            `json:"title"`
+	TitleI18n       map[string]string `json:"titleI18n,omitempty"`
+	Description     string            `json:"description,omitempty"`
+	DescriptionI18n map[string]string `json:"descriptionI18n,omitempty"`
+	Type            string            `json:"type"` // boolean | string | number | select | slider
+	Default         any               `json:"default,omitempty"`
+	Options         []SettingOption   `json:"options,omitempty"`
+	Min             *float64          `json:"min,omitempty"`
+	Max             *float64          `json:"max,omitempty"`
+	Step            *float64          `json:"step,omitempty"`
 }
 
 // Status describes the runtime state of a plugin.
@@ -99,13 +108,17 @@ type Status struct {
 type PluginInfo struct {
 	ID              string         `json:"id"`
 	Name            string         `json:"name"`
-	Kind            string         `json:"kind"`
-	Runtime         string         `json:"runtime,omitempty"`
-	UISlot          string         `json:"uiSlot,omitempty"`
-	Category        string         `json:"category,omitempty"`
-	Version         string         `json:"version,omitempty"`
-	Description     string         `json:"description,omitempty"`
-	Capabilities    []string       `json:"capabilities,omitempty"`
+	Kind            string              `json:"kind"`
+	Runtime         string              `json:"runtime,omitempty"`
+	Role            string              `json:"role,omitempty"`
+	Entry           string              `json:"entry,omitempty"`
+	UISlot          string              `json:"uiSlot,omitempty"`
+	Category        string              `json:"category,omitempty"`
+	Version         string              `json:"version,omitempty"`
+	InstanceVersion uint64              `json:"instanceVersion,omitempty"`
+	Description     string              `json:"description,omitempty"`
+	Capabilities    []string            `json:"capabilities,omitempty"`
+	Driver          *DriverManifestSpec `json:"driver,omitempty"`
 	Frontend        string         `json:"frontend,omitempty"`
 	Style           string         `json:"style,omitempty"`
 	Icon            string         `json:"icon,omitempty"`

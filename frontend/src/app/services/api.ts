@@ -772,6 +772,101 @@ class ApiService {
     return await (window as any).go?.main?.App?.SavePluginSettings?.(pluginId, settings);
   }
 
+  async getDeviceDrivers(): Promise<import('../types/app').ManagedDeviceDriverInfo[]> {
+    const fn = (window as any).go?.main?.App?.GetDeviceDrivers;
+    if (typeof fn !== 'function') return [];
+    const list = await fn();
+    return Array.isArray(list) ? list : [];
+  }
+
+  async setDeviceDriverEnabled(
+    driverId: string,
+    enabled: boolean,
+  ): Promise<import('../types/app').ManagedDeviceDriverInfo[]> {
+    const fn = (window as any).go?.main?.App?.SetDeviceDriverEnabled;
+    if (typeof fn !== 'function') return [];
+    const list = await fn(driverId, enabled);
+    return Array.isArray(list) ? list : [];
+  }
+
+  async getActiveDeviceDriver(): Promise<import('../types/app').ActiveDeviceDriverState | null> {
+    const fn = (window as any).go?.main?.App?.GetActiveDeviceDriver;
+    if (typeof fn !== 'function') return null;
+    const res = await fn();
+    return res && typeof res === 'object' ? (res as import('../types/app').ActiveDeviceDriverState) : null;
+  }
+
+  async saveDeviceDriverSettings(
+    driverId: string,
+    endpoint: string,
+    instanceVersion: number,
+    settings: Record<string, unknown>,
+  ): Promise<import('../types/app').SaveDeviceDriverSettingsResult> {
+    const fn = (window as any).go?.main?.App?.SaveDeviceDriverSettings;
+    if (typeof fn === 'function') {
+      const res = await fn(driverId, endpoint || '', instanceVersion || 0, settings);
+      if (res && typeof res === 'object') {
+        return {
+          saved: Boolean(res.saved),
+          appliedToActiveDevice: Boolean(res.appliedToActiveDevice),
+        };
+      }
+    }
+    return { saved: true, appliedToActiveDevice: false };
+  }
+
+  async installMarketplaceDriver(
+    driverId: string,
+    downloadUrl = '',
+    sha256 = '',
+  ): Promise<import('../types/app').MarketplaceInstallResult | null> {
+    const res = await (window as any).go?.main?.App?.InstallMarketplaceDriver?.(driverId, downloadUrl, sha256);
+    return res ?? null;
+  }
+
+  async connectDeviceDriver(driverId: string): Promise<boolean> {
+    const fn = (window as any).go?.main?.App?.ConnectDeviceDriver;
+    if (typeof fn !== 'function') return false;
+    const res = await fn(driverId);
+    return Boolean(res);
+  }
+
+  async uninstallDeviceDriver(
+    driverId: string,
+    removeData = false,
+  ): Promise<import('../types/app').MarketplaceInstallResult | null> {
+    const res = await (window as any).go?.main?.App?.UninstallDeviceDriver?.(driverId, removeData);
+    return res ?? null;
+  }
+
+  async importDeviceDriverPackage(
+    zipPath = '',
+  ): Promise<import('../types/app').MarketplaceInstallResult | null> {
+    const res = await (window as any).go?.main?.App?.ImportDeviceDriverPackage?.(zipPath);
+    return res ?? null;
+  }
+
+  async openDriversFolder(): Promise<void> {
+    await (window as any).go?.main?.App?.OpenDriversFolder?.();
+  }
+
+  async getHardwareRecommendations(): Promise<import('../types/app').HardwareRecommendation[]> {
+    const fn = (window as any).go?.main?.App?.GetHardwareRecommendations;
+    if (typeof fn !== 'function') return [];
+    const list = await fn();
+    return Array.isArray(list) ? list : [];
+  }
+
+  onHardwareRecommendationsUpdate(
+    callback: (items: import('../types/app').HardwareRecommendation[]) => void,
+  ): () => void {
+    return EventsOn('hardware-recommendations-updated', (payload) => {
+      if (Array.isArray(payload)) {
+        callback(payload as import('../types/app').HardwareRecommendation[]);
+      }
+    });
+  }
+
   async getPluginLogs(pluginId: string): Promise<string[]> {
     const lines = await (window as any).go?.main?.App?.GetPluginLogs?.(pluginId);
     return Array.isArray(lines) ? lines : [];

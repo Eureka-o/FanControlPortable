@@ -201,14 +201,19 @@ func (m *Manager) disconnect(notify bool) {
 }
 
 func (m *Manager) disconnectWithGeneration(notify bool, expected uint64) bool {
-	m.operationControl.cancelActive()
-	m.CancelPendingSpeedPush()
-	m.mutex.Lock()
-	if expected != 0 && m.connectionGen.Load() != expected {
-		m.mutex.Unlock()
-		return false
+	if expected != 0 {
+		if !m.connectionGen.CompareAndSwap(expected, expected+1) {
+			return false
+		}
+		m.operationControl.cancelActive()
+		m.CancelPendingSpeedPush()
+		m.mutex.Lock()
+	} else {
+		m.operationControl.cancelActive()
+		m.CancelPendingSpeedPush()
+		m.mutex.Lock()
+		m.connectionGen.Add(1)
 	}
-	m.connectionGen.Add(1)
 	if !m.isConnected {
 		m.mutex.Unlock()
 		return false

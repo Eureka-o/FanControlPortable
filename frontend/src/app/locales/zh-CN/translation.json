@@ -72,8 +72,32 @@
     }
   },
   "advancedDevices": {
-    "title": "已支持设备",
-    "subtitle": "管理 WiFi/虚拟串口兼容设备和用户 BLE/HID 原生档案。BLE/HID 会在连接原生设备时自动遍历，不在这里手动启用。",
+    "title": "设备管理",
+    "subtitle": "查看和管理内置与扩展设备驱动、兼容设备连接与 DIY 自定义协议。",
+    "tabs": {
+      "myDevices": "我的设备",
+      "discover": "获取更多设备",
+      "diy": "DIY 与协议调试"
+    },
+    "filters": {
+      "all": "全部 ({{count}})",
+      "native": "原生设备 ({{count}})",
+      "compat": "兼容与自定义 ({{count}})"
+    },
+    "searchPlaceholder": "搜索设备名称、连接方式或厂商...",
+    "hardwareRecommendation": {
+      "installNow": "立即安装",
+      "title": "检测到未安装驱动的设备：{{device}}",
+      "description": "可在线获取对应设备驱动，或直接导入本地 .zip 驱动包。",
+      "action": "获取驱动"
+    },
+    "driversStore": {
+      "title": "在线设备驱动",
+      "description": "飞智、黑鲨等核心设备已直接内置；这里用于按需获取 HKC 等扩展或社区外置设备驱动包。",
+      "searchPlaceholder": "搜索设备驱动名称、连接方式或说明...",
+      "empty": "当前暂无可下载的外部设备驱动，内置原生设备已开箱即用，也可直接导入本地 .zip 驱动包。",
+      "localDirHint": "外部设备驱动独立保存在本地 drivers/ 目录，与功能插件相互隔离。"
+    },
     "gate": {
       "title": "高级设备区域",
       "description": "此页面用于已支持设备记录、DIY 主控适配和原始协议测试。错误命令或接口不匹配可能导致设备异常。",
@@ -98,9 +122,20 @@
       "scanBle": "扫描 BLE",
       "probeGatt": "探测 GATT",
       "applyGatt": "应用 GATT 建议",
-      "addCustomCommand": "添加指令"
+      "addCustomCommand": "添加指令",
+      "importDriverZip": "导入驱动包 (.zip)",
+      "manageDriver": "前往管理",
+      "uninstallDriver": "卸载驱动",
+      "connectDriver": "切换连接",
+      "switchNow": "立即切换连接",
+      "openDriversFolder": "打开驱动目录"
     },
     "sections": {
+      "nativeDevices": "原生设备与驱动",
+      "nativeDevicesHint": "内置官方设备与已安装的外部设备驱动，接入电脑后自动识别，无需手动配置 IP 或端口。",
+      "emptyNative": "没有符合筛选条件的原生设备或驱动。",
+      "compatDevices": "兼容与自定义设备",
+      "compatDevicesHint": "WiFi / 虚拟串口兼容设备需要手动启用；自定义设备支持编辑、导出与删除。",
       "supported": "设备模板库",
       "supportedHint": "内置模板是只读基线，用于兼容设备和自定义原生档案的发包、速度映射、解析规则和连接默认值。",
       "user": "设备库",
@@ -121,7 +156,14 @@
     },
     "status": {
       "active": "已启用",
+      "connected": "已连接",
+      "connectedBadge": "已连接 · {{device}}",
+      "disconnected": "未连接",
+      "autoReady": "自动识别",
+      "disabled": "已停用",
       "builtin": "内置设备",
+      "builtinDriver": "内置驱动",
+      "externalDriver": "扩展驱动",
       "template": "模板",
       "user": "用户设备",
       "working": "正在应用设备变更...",
@@ -138,6 +180,7 @@
       "brightness": "亮度",
       "powerOnStart": "通电自启",
       "smartStartStop": "智能启停",
+      "shutdownDelay": "关机延时",
       "screen": "屏幕",
       "none": "暂无能力标记"
     },
@@ -257,7 +300,10 @@
       "deleteTitle": "删除设备",
       "deleteDescription": "这里只会从 FanControl 中移除已保存的用户设备，不会改动内置模板。",
       "deleteWarning": "如果这个设备正在启用，FanControl 会尽量切换到同一连接方式下的其他设备。",
-      "deleteAction": "删除设备"
+      "deleteAction": "删除设备",
+      "uninstallDriverTitle": "卸载设备驱动「{{name}}」",
+      "uninstallDriverDescription": "卸载后会立即断开该驱动控制的设备并移除本地驱动文件，无需重启软件。",
+      "removeDriverDataOption": "同时删除该驱动保存的设备参数"
     },
     "validation": {
       "nameRequired": "请先填写设备名称。",
@@ -347,7 +393,17 @@
       "importFileFailed": "读取设备文件失败：{{error}}",
       "debugSent": "调试命令已发送",
       "debugFailed": "调试命令失败：{{error}}",
-      "nativeAutoManaged": "BLE/HID 原生设备会自动遍历连接，不需要在高级设备中启用。"
+      "nativeAutoManaged": "BLE/HID 原生设备会自动遍历连接，不需要在高级设备中启用。",
+      "driverEnabled": "设备驱动已启用",
+      "driverDisabled": "设备驱动已停用",
+      "driverToggleFailed": "切换设备驱动状态失败：{{error}}",
+      "driverInstalled": "设备驱动 {{name}} 已安装并启用",
+      "driverInstalledBusy": "已安装 {{name}} 驱动；当前已有设备运行中，未打断连接",
+      "driverConnected": "已切换到该设备驱动",
+      "driverConnectFailed": "切换连接失败：{{error}}",
+      "driverInstallFailed": "安装设备驱动失败：{{error}}",
+      "driverUninstalled": "设备驱动 {{name}} 已卸载",
+      "driverUninstallFailed": "卸载设备驱动失败：{{error}}"
     }
   },
   "store": {
@@ -491,6 +547,18 @@
       "description": "点击连接设备以搜索可用设备",
       "titleWithDevice": "{{name}} 未连接",
       "descriptionWithDevice": "当前启用设备为 {{name}}，确认连接方式和地址后即可连接。"
+    },
+    "hardwareDiscovery": {
+      "title": "发现设备：{{name}}",
+      "description": "首次使用需安装对应外置设备驱动（纯脚本，免重启），安装后自动连接控速。",
+      "installAndConnect": "立即安装并连接",
+      "installing": "正在安装...",
+      "importOffline": "导入离线包",
+      "openDeviceManagement": "设备管理",
+      "dismiss": "暂不提示",
+      "browseMoreDevices": "获取更多设备驱动",
+      "installSuccess": "已安装 {{name}} 驱动并准备连接",
+      "installFailed": "安装驱动失败：{{error}}"
     },
     "monitorOnly": {
       "entryTitle": "不需要连接设备？",
@@ -834,6 +902,7 @@
     },
     "hints": {
       "dragPoint": "点击或拖拽节点调整转速",
+      "driverStartupFloor": "0% 停转 · 起转 ≥ {{minActive}}%",
       "curveLegend": "实线: 基础 · 虚线: 学习"
     },
     "editor": {
@@ -1138,6 +1207,7 @@
       "customSpeedDescription": "固定当前设备速度，适合特殊场景",
       "customSpeedWarning": "自定义速度会禁用智能温控",
       "customSpeedRangeHint": "手动速度范围为 {{min}} 到 {{max}}，请根据散热需求谨慎设置。",
+      "driverStartupFloorHint": "0% 停转，有效起转区间 {{minActive}}%–100%（低于 {{minActive}}% 的非零目标会自动抬升至 {{minActive}}%）。",
       "customSpeedInvalid": "请输入 {{min}} 到 {{max}} 范围内的速度。",
       "toasts": {
         "profileSwitched": "温控曲线已切换",
@@ -1205,7 +1275,10 @@
       "wifiSmartStartStopStandbySpeed": "待机时转速",
       "wifiSmartStartStopStandbySpeedDescription": "固件在电脑心跳超时后会使用该待机速度。建议保持 1%。",
       "betaBadge": "Beta",
-      "contextRefreshing": "正在匹配 {{device}} 的设备设置..."
+      "contextRefreshing": "正在匹配 {{device}} 的设备设置...",
+      "pluginDriverSettingsTitle": "{{device}} 驱动专属设置",
+      "stallAlertTitle": "散热器疑似进入深停状态",
+      "stallAlertDescription": "已下发目标转速但实测持续为 0 RPM，已暂停智能学习，请按散热器机身电源键唤醒。"
     },
     "legionFnQ": {
       "sectionTitle": "拯救者 Fn+Q 联动",
@@ -1302,12 +1375,17 @@
       "pendingRestartToast": "已提交更改，重启核心服务后生效。",
       "restartCoreNow": "立即重启核心",
       "settingsSaved": "插件设置已保存",
+      "settingsSavedAsDefault": "已保存为默认设置（将在设备连接后生效）",
+      "settingsAppliedToDevice": "设置已保存并应用到当前活动设备",
       "saveSettingsButton": "保存",
       "logsTitle": "{{name}} 运行日志",
       "logsEmpty": "暂无日志输出",
       "uninstallDialogTitle": "卸载 {{name}}",
       "uninstallInprocHint": "进程内插件处于核心进程加载状态，确认后将在下次重启核心服务时自动删除文件。",
       "uninstallSidecarHint": "卸载将立即停止插件并移除安装目录。",
+      "uninstallScriptDriverHint": "卸载将立即安全断开对应设备并移除驱动脚本，无需重启软件。",
+      "hardwareRecommendationTitle": "检测到已连接设备：{{device}}",
+      "hardwareRecommendationDescription": "该设备尚未安装或启用驱动插件，可前往插件市场一键下载并免重启启用，或导入本地离线包。",
       "removeDataOption": "同时删除该插件保存的配置与数据",
       "uninstallSuccess": "已卸载 {{name}}",
       "host": {

@@ -7,26 +7,35 @@ import {
   Bluetooth,
   Boxes,
   CheckCircle2,
+  Cpu,
   Download,
   FileInput,
-  Library,
+  FolderArchive,
+  FolderOpen,
   Loader2,
   Pencil,
   Plus,
   RadioTower,
   RefreshCw,
   Save,
+  Search,
   Send,
   ShieldAlert,
+  Store,
   Trash2,
   Usb,
   Wifi,
+  Wrench,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 import { types } from '../../../wailsjs/go/models';
 import { apiService } from '../services/api';
-import type { DeviceDebugCommandResult } from '../types/app';
+import type {
+  DeviceDebugCommandResult,
+  HardwareRecommendation,
+  ManagedDeviceDriverInfo,
+} from '../types/app';
 import {
   Badge,
   Button,
@@ -37,7 +46,9 @@ import {
   DialogHeader,
   DialogTitle,
   NumberInput,
+  ToggleSwitch,
 } from './ui';
+import MarketplacePanel from './settings/MarketplacePanel';
 import DeviceProfileEditorDialog from './devices/DeviceProfileEditorDialog';
 import {
   createDraftFromProfile,
@@ -54,8 +65,12 @@ import {
 interface AdvancedDevicesPanelProps {
   config: types.AppConfig;
   isConnected: boolean;
+  runtimeDeviceProfile?: types.DeviceProfile | null;
   onConfigChange: (config: types.AppConfig) => void;
 }
+
+type DeviceManagementTab = 'my-devices' | 'discover' | 'diy';
+type MyDevicesFilter = 'all' | 'native' | 'compat';
 
 function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -76,9 +91,6 @@ function transportIcon(transport?: string) {
   }
 }
 
-const DEVICE_TRANSPORT_VALUES: DeviceTransport[] = ['wifi', 'ble', 'serial', 'hid', 'usb'];
-const COMPATIBILITY_TRANSPORT_VALUES: DeviceTransport[] = ['wifi', 'serial'];
-
 function isManualCompatibilityTransport(transport?: string) {
   const normalized = normalizeTransport(transport);
   return normalized === 'wifi' || normalized === 'serial';
@@ -92,20 +104,6 @@ function activeIdsByTransportFromConfig(config: types.AppConfig): Record<string,
 function activeIdsByTransportFromPayload(payload?: types.DeviceProfilesPayload | null): Record<string, string> {
   const raw = (payload as any)?.activeIdsByTransport;
   return raw && typeof raw === 'object' ? raw as Record<string, string> : {};
-}
-
-function profileForTransport(profiles: types.DeviceProfile[], transport: DeviceTransport) {
-  return profiles.find((profile) => normalizeTransport(profile.transport) === transport) || null;
-}
-
-function activeProfileForTransport(
-  profiles: types.DeviceProfile[],
-  activeIdsByTransport: Record<string, string>,
-  transport: DeviceTransport,
-) {
-  const activeId = activeIdsByTransport[transport] || '';
-  return profiles.find((profile) => profile.id === activeId && normalizeTransport(profile.transport) === transport)
-    || profileForTransport(profiles, transport);
 }
 
 function isLikelyHexCommand(value: string) {
@@ -245,17 +243,17 @@ function CapabilityPills({ profile }: { profile: types.DeviceProfile }) {
 
 function ProfileRow({
   profile,
+  connected = false,
   active,
   selectable = true,
-  context,
   onSelect,
   onEdit,
   onDelete,
 }: {
   profile: types.DeviceProfile;
+  connected?: boolean;
   active?: boolean;
   selectable?: boolean;
-  context?: 'template' | 'device';
   onSelect?: (profileID: string) => void;
   onEdit?: (profile: types.DeviceProfile) => void;
   onDelete?: (profile: types.DeviceProfile) => void;
@@ -264,9 +262,7 @@ function ProfileRow({
   const Icon = transportIcon(profile.transport);
   const identity = getProfileIdentity(profile);
   const displayName = getProfileDisplayName(profile, t('advancedDevices.status.unnamedDevice'));
-  const builtInLabel = context === 'template'
-    ? t('advancedDevices.status.template')
-    : t('advancedDevices.status.builtin');
+  const isManualCompat = isManualCompatibilityTransport(profile.transport);
 
   return (
     <div data-theme-ui="setting-row" className="flex flex-col gap-3 px-5 py-4 transition-colors duration-200 hover:bg-muted/25 lg:flex-row lg:items-center lg:justify-between">
@@ -277,8 +273,14 @@ function ProfileRow({
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <div className="truncate text-[15px] font-semibold tracking-[-0.01em] text-foreground">{displayName}</div>
-            {active && isManualCompatibilityTransport(profile.transport) && <Badge variant="success">{t('advancedDevices.status.active')}</Badge>}
-            {profile.builtIn ? <Badge variant="info">{builtInLabel}</Badge> : <Badge>{t('advancedDevices.status.user')}</Badge>}
+            {connected && <Badge variant="success">{t('advancedDevices.status.connected')}</Badge>}
+            {active && isManualCompat && <Badge variant="info">{t('advancedDevices.status.active')}</Badge>}
+            {!isManualCompat && !connected && (
+              <Badge variant="default">{t('advancedDevices.status.autoReady')}</Badge>
+            )}
+            {profile.builtIn
+              ? <Badge variant="info">{t('advancedDevices.status.builtin')}</Badge>
+              : <Badge>{t('advancedDevices.status.user')}</Badge>}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
             <span>{t(`advancedDevices.transport.${normalizeTransport(profile.transport)}`)}</span>
@@ -292,7 +294,7 @@ function ProfileRow({
         </div>
       </div>
 
-      <div className="flex shrink-0 flex-wrap gap-2 lg:justify-end">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 lg:justify-end">
         {selectable && (
           <Button
             variant={active ? 'secondary' : 'outline'}
@@ -329,62 +331,129 @@ function ProfileRow({
   );
 }
 
-function ConnectionCategoryBanner({
-  profiles,
-  activeId,
-  activeIdsByTransport,
-  onSelect,
+function DriverRow({
+  driverItem,
+  toggling,
+  connecting,
+  highlighted,
+  onToggle,
+  onConnect,
+  onUninstall,
 }: {
-  profiles: types.DeviceProfile[];
-  activeId: string;
-  activeIdsByTransport: Record<string, string>;
-  onSelect: (profileID: string) => void;
+  driverItem: ManagedDeviceDriverInfo;
+  toggling: boolean;
+  connecting?: boolean;
+  highlighted?: boolean;
+  onToggle: (driverID: string, enabled: boolean) => void;
+  onConnect?: (driverID: string) => void;
+  onUninstall?: (driverItem: ManagedDeviceDriverInfo) => void;
 }) {
   const { t } = useTranslation();
+  const Icon = transportIcon(driverItem.transport || 'hid');
+  const capLabels: Record<string, string> = {
+    read: t('advancedDevices.capabilities.read'),
+    setSpeed: t('advancedDevices.capabilities.setSpeed'),
+    smartStartStop: t('advancedDevices.capabilities.smartStartStop'),
+    shutdownDelay: t('advancedDevices.capabilities.shutdownDelay'),
+  };
+  const pills = (driverItem.capabilities || []).map((c) => capLabels[c] || c).filter(Boolean);
+  const controlLabel = driverItem.controlUnit === 'percent_1000'
+    ? '0.1% PWM'
+    : driverItem.controlUnit === 'rpm'
+      ? 'RPM'
+      : driverItem.controlUnit || '';
+  const telemetryLabel = driverItem.telemetryUnit === 'rpm' ? 'RPM' : '';
 
   return (
-    <div data-theme-card="advanced-compatibility-banner" className="rounded-[20px] border border-border/75 bg-card p-5 shadow-sm">
-      <div className="flex flex-col gap-1 pb-3.5">
-        <div className="text-base font-semibold tracking-[-0.015em] text-foreground">{t('advancedDevices.connectionBanner.title')}</div>
-        <div className="text-[13px] leading-[1.45] text-muted-foreground">{t('advancedDevices.connectionBanner.description')}</div>
+    <div
+      data-theme-ui="setting-row"
+      className={`flex flex-col gap-3 px-5 py-4 transition-colors duration-200 hover:bg-muted/25 lg:flex-row lg:items-center lg:justify-between ${
+        highlighted ? 'bg-primary/8 ring-1 ring-inset ring-primary/35' : ''
+      }`}
+    >
+      <div className="flex min-w-0 gap-3.5">
+        <div data-theme-ui="setting-row-icon" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] border border-border/70 bg-background text-muted-foreground">
+          <Icon className="h-4.5 w-4.5" />
+        </div>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="truncate text-[15px] font-semibold tracking-[-0.01em] text-foreground">
+              {driverItem.name || driverItem.id}
+            </div>
+            {driverItem.connected && <Badge variant="success">{t('advancedDevices.status.connected')}</Badge>}
+            {!driverItem.connected && driverItem.enabled && driverItem.supported && (
+              <Badge variant="default">{t('advancedDevices.status.autoReady')}</Badge>
+            )}
+            {!driverItem.enabled && (
+              <Badge variant="warning">{t('advancedDevices.status.disabled')}</Badge>
+            )}
+            <Badge variant={driverItem.source === 'external-driver' ? 'default' : 'info'}>
+              {driverItem.source === 'external-driver'
+                ? t('advancedDevices.status.externalDriver')
+                : t('advancedDevices.status.builtinDriver')}
+            </Badge>
+            {driverItem.version && (
+              <span className="font-mono text-[11px] text-muted-foreground">v{driverItem.version}</span>
+            )}
+            {driverItem.firmwareVersion && (
+              <span className="rounded-md bg-muted/70 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                {driverItem.firmwareVersion}
+              </span>
+            )}
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <span>{t(`advancedDevices.transport.${normalizeTransport(driverItem.transport)}`)}</span>
+            {driverItem.vendor && <span>{driverItem.vendor}</span>}
+            {controlLabel && <span>{telemetryLabel ? `${controlLabel} / ${telemetryLabel}` : controlLabel}</span>}
+          </div>
+          {driverItem.description && (
+            <div className="mt-1 text-[13px] leading-[1.45] text-muted-foreground">{driverItem.description}</div>
+          )}
+          {driverItem.reason && (
+            <div className="mt-1 text-xs text-amber-600 dark:text-amber-400">{driverItem.reason}</div>
+          )}
+          {pills.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {pills.map((item) => (
+                <span key={item} className="rounded-full border border-border/70 bg-muted/45 px-2 py-0.5 text-[11px] text-muted-foreground">
+                  {item}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
-      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-        {COMPATIBILITY_TRANSPORT_VALUES.map((transport) => {
-          const profile = activeProfileForTransport(profiles, activeIdsByTransport, transport);
-          const Icon = transportIcon(transport);
-          const active = Boolean(profile?.id && profile.id === activeId);
-          const displayName = profile ? getProfileDisplayName(profile, t('advancedDevices.status.unnamedDevice')) : '';
 
-          return (
-            <button
-              key={transport}
-              type="button"
-              disabled={!profile}
-              onClick={() => profile && onSelect(profile.id)}
-              className={`min-h-24 rounded-2xl border px-3.5 py-3 text-left transition-colors ${
-                active
-                  ? 'border-primary/45 bg-primary/8 text-primary'
-                  : 'border-border/70 bg-muted/30 hover:border-border hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-65'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <span data-theme-ui="setting-row-icon" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] border border-border/70 bg-card text-muted-foreground">
-                    <Icon className="h-4 w-4" />
-                  </span>
-                  <span className="truncate text-[14px] font-semibold">{t(`advancedDevices.transport.${transport}`)}</span>
-                </div>
-                {active && <Badge variant="success">{t('advancedDevices.status.active')}</Badge>}
-              </div>
-              <div className="mt-2 truncate text-[14px] font-medium text-foreground">
-                {profile ? displayName : t('advancedDevices.connectionBanner.noDevice')}
-              </div>
-              <div className="mt-1 truncate text-xs text-muted-foreground">
-                {profile ? summarizeConnection(profile) : t('advancedDevices.connectionBanner.addHint')}
-              </div>
-            </button>
-          );
-        })}
+      <div className="flex shrink-0 flex-wrap items-center gap-3 lg:justify-end">
+        {!driverItem.connected && driverItem.enabled && driverItem.supported && onConnect && (
+          <Button
+            variant="outline"
+            size="sm"
+            loading={Boolean(connecting)}
+            onClick={() => onConnect(driverItem.id)}
+          >
+            {t('advancedDevices.actions.connectDriver')}
+          </Button>
+        )}
+        {driverItem.canUninstall && onUninstall && (
+          <Button
+            variant="danger"
+            size="sm"
+            onClick={() => onUninstall(driverItem)}
+            icon={<Trash2 className="h-3.5 w-3.5" />}
+          >
+            {t('advancedDevices.actions.uninstallDriver')}
+          </Button>
+        )}
+        {driverItem.canDisable && (
+          <ToggleSwitch
+            enabled={driverItem.enabled}
+            disabled={toggling || !driverItem.supported}
+            onChange={(checked) => onToggle(driverItem.id, checked)}
+            size="sm"
+            color="blue"
+          />
+        )}
       </div>
     </div>
   );
@@ -784,14 +853,26 @@ function DeleteDeviceDialog({
   );
 }
 
-export default function AdvancedDevicesPanel({ config, isConnected, onConfigChange }: AdvancedDevicesPanelProps) {
+export default function AdvancedDevicesPanel({
+  config,
+  isConnected,
+  runtimeDeviceProfile,
+  onConfigChange,
+}: AdvancedDevicesPanelProps) {
   const { t } = useTranslation();
-  const [unlocked, setUnlocked] = useState(false);
-  const [secondWarningOpen, setSecondWarningOpen] = useState(false);
+  const [activeSubTab, setActiveSubTab] = useState<DeviceManagementTab>('my-devices');
+  const [deviceFilter, setDeviceFilter] = useState<MyDevicesFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [diyUnlocked, setDiyUnlocked] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [importingDriverZip, setImportingDriverZip] = useState(false);
+  const [togglingDriverMap, setTogglingDriverMap] = useState<Record<string, boolean>>({});
+  const [connectingDriverId, setConnectingDriverId] = useState<string | null>(null);
+  const [installingRecId, setInstallingRecId] = useState<string | null>(null);
   const [profiles, setProfiles] = useState<types.DeviceProfile[]>([]);
-  const [supportedProfiles, setSupportedProfiles] = useState<types.DeviceProfile[]>([]);
+  const [deviceDrivers, setDeviceDrivers] = useState<ManagedDeviceDriverInfo[]>([]);
+  const [hardwareRecommendations, setHardwareRecommendations] = useState<HardwareRecommendation[]>([]);
   const [activeId, setActiveId] = useState((config as any).activeDeviceProfileId || '');
   const [activeIdsByTransport, setActiveIdsByTransport] = useState<Record<string, string>>(
     () => activeIdsByTransportFromConfig(config),
@@ -802,7 +883,18 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
   const [debugProfileOpen, setDebugProfileOpen] = useState(false);
   const [debugProfileDraft, setDebugProfileDraft] = useState<DeviceProfileDraft | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<types.DeviceProfile | null>(null);
+  const [uninstallDriverTarget, setUninstallDriverTarget] = useState<ManagedDeviceDriverInfo | null>(null);
+  const [removeDriverData, setRemoveDriverData] = useState(false);
+  const [uninstallingDriver, setUninstallingDriver] = useState(false);
+  const [driverMarketRefreshNonce, setDriverMarketRefreshNonce] = useState(0);
+  const [highlightedDriverId, setHighlightedDriverId] = useState<string | null>(null);
   const [importCode, setImportCode] = useState('');
+
+  useEffect(() => {
+    if (!highlightedDriverId) return;
+    const timer = window.setTimeout(() => setHighlightedDriverId(null), 2200);
+    return () => window.clearTimeout(timer);
+  }, [highlightedDriverId]);
 
   const activeProfile = useMemo(
     () => profiles.find((profile) => profile.id === activeId) || profiles[0] || null,
@@ -812,15 +904,55 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
     () => profiles.filter((profile) => !profile.builtIn),
     [profiles],
   );
-  const deviceProfilesByTransport = useMemo(
-    () => DEVICE_TRANSPORT_VALUES
-      .map((transport) => ({
-        transport,
-        profiles: profiles.filter((profile) => normalizeTransport(profile.transport) === transport),
-      }))
-      .filter((group) => group.profiles.length > 0),
+  const nativeProfiles = useMemo(
+    () => profiles.filter((profile) => !isManualCompatibilityTransport(profile.transport)),
     [profiles],
   );
+  const compatProfiles = useMemo(
+    () => profiles.filter((profile) => isManualCompatibilityTransport(profile.transport)),
+    [profiles],
+  );
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredDrivers = useMemo(() => {
+    if (!normalizedQuery) return deviceDrivers;
+    return deviceDrivers.filter((item) =>
+      [item.name, item.id, item.vendor, item.description, item.transport, item.deviceFamily]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .includes(normalizedQuery),
+    );
+  }, [deviceDrivers, normalizedQuery]);
+  const filteredNativeProfiles = useMemo(() => {
+    if (!normalizedQuery) return nativeProfiles;
+    return nativeProfiles.filter((p) =>
+      [p.displayName, p.model, p.vendor, p.id, p.transport, summarizeConnection(p)]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .includes(normalizedQuery),
+    );
+  }, [nativeProfiles, normalizedQuery]);
+  const filteredCompatProfiles = useMemo(() => {
+    if (!normalizedQuery) return compatProfiles;
+    return compatProfiles.filter((p) =>
+      [p.displayName, p.model, p.vendor, p.id, p.transport, summarizeConnection(p)]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .includes(normalizedQuery),
+    );
+  }, [compatProfiles, normalizedQuery]);
+
+  const connectedDisplayName = useMemo(() => {
+    if (!isConnected) return '';
+    const activeDriver = deviceDrivers.find((d) => d.connected);
+    if (activeDriver) return activeDriver.name || activeDriver.id;
+    if (runtimeDeviceProfile) {
+      return getProfileDisplayName(runtimeDeviceProfile, t('advancedDevices.status.unnamedDevice'));
+    }
+    return '';
+  }, [deviceDrivers, isConnected, runtimeDeviceProfile, t]);
 
   const refreshConfig = useCallback(async () => {
     try {
@@ -834,13 +966,15 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
   const loadProfiles = useCallback(async () => {
     setLoading(true);
     try {
-      const [payload, supported] = await Promise.all([
+      const [payload, drivers, recs] = await Promise.all([
         apiService.getDeviceProfiles(),
-        apiService.getSupportedDeviceProfiles(),
+        apiService.getDeviceDrivers().catch(() => [] as ManagedDeviceDriverInfo[]),
+        apiService.getHardwareRecommendations().catch(() => [] as HardwareRecommendation[]),
       ]);
       const nextProfiles = Array.isArray(payload?.profiles) ? payload.profiles : [];
       setProfiles(nextProfiles);
-      setSupportedProfiles(Array.isArray(supported) ? supported : []);
+      setDeviceDrivers(Array.isArray(drivers) ? drivers : []);
+      setHardwareRecommendations(Array.isArray(recs) ? recs : []);
       setActiveId(payload?.activeId || nextProfiles[0]?.id || '');
       setActiveIdsByTransport(activeIdsByTransportFromPayload(payload));
     } catch (error) {
@@ -851,10 +985,14 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
   }, [t]);
 
   useEffect(() => {
-    if (unlocked) {
-      void loadProfiles();
-    }
-  }, [loadProfiles, unlocked]);
+    void loadProfiles();
+    const unsubRecs = apiService.onHardwareRecommendationsUpdate((recs) => {
+      setHardwareRecommendations(Array.isArray(recs) ? recs : []);
+    });
+    return () => {
+      unsubRecs();
+    };
+  }, [loadProfiles, isConnected]);
 
   useEffect(() => {
     const configActiveId = ((config as any).activeDeviceProfileId || '') as string;
@@ -863,6 +1001,102 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
     }
     setActiveIdsByTransport(activeIdsByTransportFromConfig(config));
   }, [config]);
+
+  const handleToggleDriver = useCallback(async (driverID: string, enabled: boolean) => {
+    setTogglingDriverMap((prev) => ({ ...prev, [driverID]: true }));
+    try {
+      const updated = await apiService.setDeviceDriverEnabled(driverID, enabled);
+      setDeviceDrivers(updated);
+      await refreshConfig();
+      toast.success(
+        enabled
+          ? t('advancedDevices.toast.driverEnabled')
+          : t('advancedDevices.toast.driverDisabled'),
+      );
+    } catch (error) {
+      toast.error(t('advancedDevices.toast.driverToggleFailed', { error: getErrorMessage(error) }));
+    } finally {
+      setTogglingDriverMap((prev) => ({ ...prev, [driverID]: false }));
+    }
+  }, [refreshConfig, t]);
+
+  const handleConnectDriver = useCallback(async (driverID: string) => {
+    setConnectingDriverId(driverID);
+    try {
+      await apiService.connectDeviceDriver(driverID);
+      toast.success(t('advancedDevices.toast.driverConnected'));
+      await loadProfiles();
+    } catch (error) {
+      toast.error(t('advancedDevices.toast.driverConnectFailed', { error: getErrorMessage(error) }));
+    } finally {
+      setConnectingDriverId(null);
+    }
+  }, [loadProfiles, t]);
+
+  const handleInstallRecommendedDriver = useCallback(async (rec: HardwareRecommendation) => {
+    setInstallingRecId(rec.pluginId);
+    try {
+      const res = await apiService.installMarketplaceDriver(rec.pluginId, '', '');
+      if (!res) return;
+      if (res.activeDeviceBusy) {
+        toast.info(t('advancedDevices.toast.driverInstalledBusy', { name: res.name || rec.name }), {
+          action: {
+            label: t('advancedDevices.actions.switchNow'),
+            onClick: () => { void handleConnectDriver(res.id); },
+          },
+        });
+      } else {
+        toast.success(t('advancedDevices.toast.driverInstalled', { name: res.name || rec.name }));
+      }
+      await loadProfiles();
+      setDriverMarketRefreshNonce((n) => n + 1);
+    } catch (error) {
+      toast.error(t('advancedDevices.toast.driverInstallFailed', { error: getErrorMessage(error) }));
+    } finally {
+      setInstallingRecId(null);
+    }
+  }, [handleConnectDriver, loadProfiles, t]);
+
+  const handleImportDriverZip = useCallback(async () => {
+    setImportingDriverZip(true);
+    try {
+      const res = await apiService.importDeviceDriverPackage('');
+      if (!res) return;
+      if (res.activeDeviceBusy) {
+        toast.info(t('advancedDevices.toast.driverInstalledBusy', { name: res.name || res.id }), {
+          action: {
+            label: t('advancedDevices.actions.switchNow'),
+            onClick: () => { void handleConnectDriver(res.id); },
+          },
+        });
+      } else {
+        toast.success(t('advancedDevices.toast.driverInstalled', { name: res.name || res.id }));
+      }
+      await loadProfiles();
+      setDriverMarketRefreshNonce((n) => n + 1);
+    } catch (error) {
+      toast.error(t('advancedDevices.toast.driverInstallFailed', { error: getErrorMessage(error) }));
+    } finally {
+      setImportingDriverZip(false);
+    }
+  }, [handleConnectDriver, loadProfiles, t]);
+
+  const handleConfirmUninstallDriver = useCallback(async () => {
+    if (!uninstallDriverTarget) return;
+    setUninstallingDriver(true);
+    try {
+      await apiService.uninstallDeviceDriver(uninstallDriverTarget.id, removeDriverData);
+      toast.success(t('advancedDevices.toast.driverUninstalled', { name: uninstallDriverTarget.name }));
+      setUninstallDriverTarget(null);
+      setRemoveDriverData(false);
+      await loadProfiles();
+      setDriverMarketRefreshNonce((n) => n + 1);
+    } catch (error) {
+      toast.error(t('advancedDevices.toast.driverUninstallFailed', { error: getErrorMessage(error) }));
+    } finally {
+      setUninstallingDriver(false);
+    }
+  }, [loadProfiles, removeDriverData, t, uninstallDriverTarget]);
 
   const handleSelectProfile = async (profileID: string) => {
     if (!profileID || profileID === activeId) return;
@@ -984,35 +1218,14 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
     }
   };
 
-  if (!unlocked) {
-    return (
-      <>
-        <GuardedEntry onFirstConfirm={() => setSecondWarningOpen(true)} />
-        <Dialog open={secondWarningOpen} onOpenChange={setSecondWarningOpen}>
-          <DialogContent className="max-w-md">
-            <DialogHeader>
-              <DialogTitle>{t('advancedDevices.gate.dialogTitle')}</DialogTitle>
-              <DialogDescription>{t('advancedDevices.gate.dialogDescription')}</DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button variant="secondary" onClick={() => setSecondWarningOpen(false)}>
-                {t('common.actions.cancel')}
-              </Button>
-              <Button
-                onClick={() => {
-                  setSecondWarningOpen(false);
-                  setUnlocked(true);
-                }}
-                icon={<ShieldAlert className="h-4 w-4" />}
-              >
-                {t('advancedDevices.gate.confirm')}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-      </>
-    );
-  }
+  const nativeTotalCount = deviceDrivers.length + nativeProfiles.length;
+  const compatTotalCount = compatProfiles.length;
+  const allTotalCount = nativeTotalCount + compatTotalCount;
+  const subTabs: Array<{ id: DeviceManagementTab; label: string; icon: ComponentType<{ className?: string }> }> = [
+    { id: 'my-devices', label: t('advancedDevices.tabs.myDevices'), icon: Boxes },
+    { id: 'discover', label: t('advancedDevices.tabs.discover'), icon: Store },
+    { id: 'diy', label: t('advancedDevices.tabs.diy'), icon: Wrench },
+  ];
 
   return (
     <div data-page-reveal="cards" className="space-y-4">
@@ -1020,18 +1233,116 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-2xl font-semibold tracking-normal text-foreground">{t('advancedDevices.title')}</h1>
-            {activeProfile && <Badge variant="info">{getProfileDisplayName(activeProfile, t('advancedDevices.status.unnamedDevice'))}</Badge>}
+            {isConnected && connectedDisplayName ? (
+              <Badge variant="success">
+                {t('advancedDevices.status.connectedBadge', { device: connectedDisplayName })}
+              </Badge>
+            ) : (
+              <Badge variant="default">{t('advancedDevices.status.disconnected')}</Badge>
+            )}
           </div>
           <p className="mt-1 max-w-3xl text-sm leading-6 text-muted-foreground">{t('advancedDevices.subtitle')}</p>
         </div>
         <div className="flex shrink-0 flex-wrap gap-2">
-          <Button variant="secondary" onClick={() => void loadProfiles()} loading={loading} icon={<RefreshCw className="h-4 w-4" />}>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              void loadProfiles();
+              if (activeSubTab === 'discover') {
+                setDriverMarketRefreshNonce((n) => n + 1);
+              }
+            }}
+            loading={loading}
+            icon={<RefreshCw className="h-4 w-4" />}
+          >
             {t('common.actions.refresh')}
           </Button>
-          <Button onClick={() => setAddOpen(true)} icon={<Plus className="h-4 w-4" />}>
-            {t('advancedDevices.actions.addDevice')}
+          <Button
+            variant="outline"
+            onClick={() => void handleImportDriverZip()}
+            loading={importingDriverZip}
+            icon={<FolderArchive className="h-4 w-4" />}
+          >
+            {t('advancedDevices.actions.importDriverZip')}
           </Button>
         </div>
+      </div>
+
+      {hardwareRecommendations.length > 0 && (
+        <div className="rounded-[20px] border border-primary/35 bg-primary/5 px-5 py-4 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="text-sm font-semibold text-foreground">
+                {t('advancedDevices.hardwareRecommendation.title', {
+                  device: hardwareRecommendations.map((r) => r.name).join(' / '),
+                })}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                {t('advancedDevices.hardwareRecommendation.description')}
+              </div>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                icon={<Download className="h-3.5 w-3.5" />}
+                loading={installingRecId === hardwareRecommendations[0].pluginId}
+                disabled={Boolean(installingRecId) || importingDriverZip}
+                onClick={() => { void handleInstallRecommendedDriver(hardwareRecommendations[0]); }}
+              >
+                {t('advancedDevices.hardwareRecommendation.installNow')}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                icon={<FolderArchive className="h-3.5 w-3.5" />}
+                loading={importingDriverZip}
+                onClick={() => { void handleImportDriverZip(); }}
+              >
+                {t('advancedDevices.actions.importDriverZip')}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<Store className="h-3.5 w-3.5" />}
+                onClick={() => {
+                  setActiveSubTab('discover');
+                  setDriverMarketRefreshNonce((n) => n + 1);
+                }}
+              >
+                {t('advancedDevices.hardwareRecommendation.action')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2 border-b border-border/60 pb-3">
+        {subTabs.map((tab) => {
+          const TabIcon = tab.icon;
+          const active = activeSubTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setActiveSubTab(tab.id);
+                if (tab.id === 'discover') {
+                  setDriverMarketRefreshNonce((n) => n + 1);
+                } else if (tab.id === 'my-devices') {
+                  void loadProfiles();
+                }
+              }}
+              className={`inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3.5 py-2 text-sm font-medium transition-colors ${
+                active
+                  ? 'border-primary/45 bg-primary/10 text-primary'
+                  : 'border-border/70 bg-card text-muted-foreground hover:border-border hover:text-foreground'
+              }`}
+            >
+              <TabIcon className="h-4 w-4 shrink-0" />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
       </div>
 
       {busy && (
@@ -1041,116 +1352,213 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
         </div>
       )}
 
-      <ConnectionCategoryBanner
-        profiles={profiles}
-        activeId={activeId}
-        activeIdsByTransport={activeIdsByTransport}
-        onSelect={handleSelectProfile}
-      />
-
-      <Section
-        title={t('advancedDevices.sections.supported')}
-        description={t('advancedDevices.sections.supportedHint')}
-        icon={Library}
-      >
-        {supportedProfiles.length > 0 ? (
-          supportedProfiles.map((profile) => (
-            <ProfileRow
-              key={profile.id}
-              profile={profile}
-              context="template"
-              active={isManualCompatibilityTransport(profile.transport) && profile.id === (activeIdsByTransport[normalizeTransport(profile.transport)] || activeId)}
-              selectable={isManualCompatibilityTransport(profile.transport)}
-              onSelect={handleSelectProfile}
-            />
-          ))
-        ) : (
-          <EmptyState>{t('advancedDevices.sections.emptySupported')}</EmptyState>
-        )}
-      </Section>
-
-      <Section
-        title={t('advancedDevices.sections.user')}
-        description={t('advancedDevices.sections.userHint')}
-        icon={Boxes}
-        action={(
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void handleBatchExport()}
-            loading={busy}
-            disabled={exportableUserProfiles.length === 0}
-            icon={<Download className="h-3.5 w-3.5" />}
-          >
-            {t('advancedDevices.actions.batchExport')}
-          </Button>
-        )}
-      >
-        {profiles.length > 0 ? (
-          deviceProfilesByTransport.map((group) => (
-            <div key={group.transport} className="border-b border-border/60 last:border-b-0">
-              <div className="flex items-center justify-between gap-2 bg-muted/25 px-4 py-2">
-                <div className="text-xs font-medium text-muted-foreground">{t(`advancedDevices.transport.${group.transport}`)}</div>
-                <Badge>
-                  {t('advancedDevices.connectionBanner.count', { count: group.profiles.length })}
-                </Badge>
-              </div>
-              {group.profiles.map((profile) => (
-                <ProfileRow
-                  key={profile.id}
-                  profile={profile}
-                  context="device"
-                  active={isManualCompatibilityTransport(profile.transport) && profile.id === (activeIdsByTransport[normalizeTransport(profile.transport)] || activeId)}
-                  selectable={isManualCompatibilityTransport(profile.transport)}
-                  onSelect={handleSelectProfile}
-                  onEdit={handleEditProfile}
-                  onDelete={requestDeleteProfile}
-                />
+      {activeSubTab === 'my-devices' && (
+        <div className="space-y-4">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all' as const, label: t('advancedDevices.filters.all', { count: allTotalCount }) },
+                  { id: 'native' as const, label: t('advancedDevices.filters.native', { count: nativeTotalCount }) },
+                  { id: 'compat' as const, label: t('advancedDevices.filters.compat', { count: compatTotalCount }) },
+                ]
+              ).map((pill) => (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => setDeviceFilter(pill.id)}
+                  className={`cursor-pointer rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                    deviceFilter === pill.id
+                      ? 'border-primary/45 bg-primary/10 text-primary'
+                      : 'border-border/70 bg-card text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {pill.label}
+                </button>
               ))}
             </div>
-          ))
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t('advancedDevices.searchPlaceholder')}
+                className="h-8 w-full rounded-xl border border-border/75 bg-background pr-3 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-primary/50"
+              />
+            </div>
+          </div>
+
+          {(deviceFilter === 'all' || deviceFilter === 'native') && (
+            <Section
+              title={t('advancedDevices.sections.nativeDevices')}
+              description={t('advancedDevices.sections.nativeDevicesHint')}
+              icon={Cpu}
+            >
+              {filteredDrivers.length === 0 && filteredNativeProfiles.length === 0 ? (
+                <EmptyState>{t('advancedDevices.sections.emptyNative')}</EmptyState>
+              ) : (
+                <>
+                  {filteredDrivers.map((drv) => (
+                    <DriverRow
+                      key={drv.id}
+                      driverItem={drv}
+                      toggling={Boolean(togglingDriverMap[drv.id])}
+                      connecting={connectingDriverId === drv.id}
+                      highlighted={highlightedDriverId === drv.id}
+                      onToggle={(id, checked) => { void handleToggleDriver(id, checked); }}
+                      onConnect={(id) => { void handleConnectDriver(id); }}
+                      onUninstall={(item) => {
+                        setRemoveDriverData(false);
+                        setUninstallDriverTarget(item);
+                      }}
+                    />
+                  ))}
+                  {filteredNativeProfiles.map((profile) => (
+                    <ProfileRow
+                      key={profile.id}
+                      profile={profile}
+                      connected={Boolean(isConnected && runtimeDeviceProfile?.id === profile.id)}
+                      selectable={false}
+                      onEdit={handleEditProfile}
+                      onDelete={requestDeleteProfile}
+                    />
+                  ))}
+                </>
+              )}
+            </Section>
+          )}
+
+          {(deviceFilter === 'all' || deviceFilter === 'compat') && (
+            <Section
+              title={t('advancedDevices.sections.compatDevices')}
+              description={t('advancedDevices.sections.compatDevicesHint')}
+              icon={Boxes}
+              action={(
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void handleBatchExport()}
+                    loading={busy}
+                    disabled={exportableUserProfiles.length === 0}
+                    icon={<Download className="h-3.5 w-3.5" />}
+                  >
+                    {t('advancedDevices.actions.batchExport')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => setAddOpen(true)}
+                    icon={<Plus className="h-3.5 w-3.5" />}
+                  >
+                    {t('advancedDevices.actions.addDevice')}
+                  </Button>
+                </>
+              )}
+            >
+              {filteredCompatProfiles.length > 0 ? (
+                filteredCompatProfiles.map((profile) => (
+                  <ProfileRow
+                    key={profile.id}
+                    profile={profile}
+                    connected={Boolean(isConnected && runtimeDeviceProfile?.id === profile.id)}
+                    active={profile.id === (activeIdsByTransport[normalizeTransport(profile.transport)] || activeId)}
+                    selectable
+                    onSelect={handleSelectProfile}
+                    onEdit={handleEditProfile}
+                    onDelete={requestDeleteProfile}
+                  />
+                ))
+              ) : (
+                <EmptyState>{t('advancedDevices.sections.emptyUser')}</EmptyState>
+              )}
+            </Section>
+          )}
+        </div>
+      )}
+
+      {activeSubTab === 'discover' && (
+        <div className="space-y-4">
+          <MarketplacePanel
+            mode="drivers"
+            config={config}
+            onConfigChange={onConfigChange}
+            refreshNonce={driverMarketRefreshNonce}
+            onPluginsChanged={async () => {
+              await loadProfiles();
+            }}
+            onManageInstalled={(driverID) => {
+              setActiveSubTab('my-devices');
+              setDeviceFilter('all');
+              setSearchQuery('');
+              setHighlightedDriverId(driverID);
+              void loadProfiles();
+            }}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[20px] border border-border/75 bg-card px-5 py-3.5 text-xs text-muted-foreground shadow-sm">
+            <span>{t('advancedDevices.driversStore.localDirHint')}</span>
+            <Button
+              size="sm"
+              variant="outline"
+              icon={<FolderOpen className="h-3.5 w-3.5" />}
+              onClick={() => { void apiService.openDriversFolder(); }}
+            >
+              {t('advancedDevices.actions.openDriversFolder')}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {activeSubTab === 'diy' && (
+        !diyUnlocked ? (
+          <GuardedEntry onFirstConfirm={() => setDiyUnlocked(true)} />
         ) : (
-          <EmptyState>{t('advancedDevices.sections.emptyUser')}</EmptyState>
-        )}
-      </Section>
+          <div className="space-y-4">
+            <Section
+              title={t('advancedDevices.sections.importDevices')}
+              description={t('advancedDevices.importExport.description')}
+              icon={FileInput}
+              action={(
+                <Button size="sm" onClick={() => setAddOpen(true)} icon={<Plus className="h-3.5 w-3.5" />}>
+                  {t('advancedDevices.actions.addDevice')}
+                </Button>
+              )}
+            >
+              <ImportDevicePanel
+                importCode={importCode}
+                busy={busy}
+                onImportCodeChange={setImportCode}
+                onImport={() => void handleImport()}
+                onImportFile={(file) => void handleImportFile(file)}
+              />
+            </Section>
 
-      <Section
-        title={t('advancedDevices.sections.importDevices')}
-        description={t('advancedDevices.importExport.description')}
-        icon={FileInput}
-      >
-        <ImportDevicePanel
-          importCode={importCode}
-          busy={busy}
-          onImportCodeChange={setImportCode}
-          onImport={() => void handleImport()}
-          onImportFile={(file) => void handleImportFile(file)}
-        />
-      </Section>
-
-      <Section
-        title={t('advancedDevices.sections.debug')}
-        description={t('advancedDevices.sections.debugHint')}
-        icon={ShieldAlert}
-      >
-        <DebugProfilePanel
-          isConnected={isConnected}
-          activeProfile={activeProfile}
-          config={config}
-          onSaveDraft={handleSaveDebugDraft}
-        />
-      </Section>
+            <Section
+              title={t('advancedDevices.sections.debug')}
+              description={t('advancedDevices.sections.debugHint')}
+              icon={ShieldAlert}
+            >
+              <DebugProfilePanel
+                isConnected={isConnected}
+                activeProfile={activeProfile}
+                config={config}
+                onSaveDraft={handleSaveDebugDraft}
+              />
+            </Section>
+          </div>
+        )
+      )}
 
       <DeviceProfileEditorDialog
         open={addOpen}
-        supportedProfiles={supportedProfiles}
+        supportedProfiles={[]}
         onOpenChange={setAddOpen}
         onSave={handleSaveProfile}
       />
 
       <DeviceProfileEditorDialog
         open={editOpen}
-        supportedProfiles={supportedProfiles}
+        supportedProfiles={[]}
         initialDraft={editProfileDraft}
         onOpenChange={(open) => {
           setEditOpen(open);
@@ -1163,7 +1571,7 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
 
       <DeviceProfileEditorDialog
         open={debugProfileOpen}
-        supportedProfiles={supportedProfiles}
+        supportedProfiles={[]}
         initialDraft={debugProfileDraft}
         onOpenChange={(open) => {
           setDebugProfileOpen(open);
@@ -1184,6 +1592,53 @@ export default function AdvancedDevicesPanel({ config, isConnected, onConfigChan
         }}
         onConfirm={() => void confirmDeleteProfile()}
       />
+
+      <Dialog
+        open={Boolean(uninstallDriverTarget)}
+        onOpenChange={(open) => {
+          if (!uninstallingDriver && !open) {
+            setUninstallDriverTarget(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {uninstallDriverTarget
+                ? t('advancedDevices.dialog.uninstallDriverTitle', { name: uninstallDriverTarget.name })
+                : ''}
+            </DialogTitle>
+            <DialogDescription>
+              {t('advancedDevices.dialog.uninstallDriverDescription')}
+            </DialogDescription>
+          </DialogHeader>
+          <label className="flex cursor-pointer items-center gap-2 text-sm text-foreground">
+            <input
+              type="checkbox"
+              checked={removeDriverData}
+              onChange={(e) => setRemoveDriverData(e.target.checked)}
+              className="h-4 w-4 rounded border-border"
+            />
+            <span>{t('advancedDevices.dialog.removeDriverDataOption')}</span>
+          </label>
+          <DialogFooter>
+            <Button
+              variant="secondary"
+              onClick={() => setUninstallDriverTarget(null)}
+              disabled={uninstallingDriver}
+            >
+              {t('common.actions.cancel')}
+            </Button>
+            <Button
+              variant="danger"
+              loading={uninstallingDriver}
+              onClick={() => { void handleConfirmUninstallDriver(); }}
+            >
+              {t('advancedDevices.actions.uninstallDriver')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

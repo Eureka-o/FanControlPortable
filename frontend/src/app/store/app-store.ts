@@ -134,6 +134,12 @@ const fanDataEquals = (left: types.FanData | null, right: types.FanData | null) 
     left.workMode === right.workMode &&
     left.transport === right.transport &&
     left.speedUnit === right.speedUnit &&
+    left.controlUnit === right.controlUnit &&
+    left.telemetryUnit === right.telemetryUnit &&
+    left.physicalRpm === right.physicalRpm &&
+    left.physicalRpmValid === right.physicalRpmValid &&
+    left.operationalState === right.operationalState &&
+    Boolean(left.stallAlert) === Boolean(right.stallAlert) &&
     flyDigiCapabilityEquals(left.flyDigiCapability, right.flyDigiCapability);
 };
 
@@ -227,6 +233,7 @@ interface AppStore {
 
 export const selectTemperature = (state: AppStore) => state.temperature;
 export const selectFanData = (state: AppStore) => state.fanData;
+export const selectFanStallAlert = (state: AppStore) => Boolean(state.fanData?.stallAlert);
 export const selectTemperatureHistoryPoints = (state: AppStore) => (
   state.temperatureHistoryEnabled ? state.temperatureHistoryPoints : state.sessionHistoryPoints
 );

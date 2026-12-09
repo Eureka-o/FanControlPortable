@@ -229,6 +229,7 @@ function LiveHome() {
       onConfigChange={setConfig}
       onOpenCurveEditor={() => setActiveTab('curve')}
       onOpenHistoryDetails={() => openCurveTab('history-details')}
+      onOpenDeviceManagement={() => setActiveTab('devices')}
       diagnosticsExporting={diagnosticsExporting}
       onExportDiagnostics={exportDiagnostics}
       onEnableMonitorOnly={() => setMonitorOnlyDialogOpen(true)}
@@ -281,6 +282,7 @@ function LiveHome() {
           <AdvancedDevicesPanel
             config={safeConfig}
             isConnected={view.isConnected}
+            runtimeDeviceProfile={view.runtimeDeviceProfile}
             onConfigChange={setConfig}
           />
         }

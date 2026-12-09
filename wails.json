@@ -13,9 +13,9 @@
   "info": {
     "companyName": "Eureka-o",
     "productName": "FanControl",
-    "productVersion": "3.0.1",
+    "productVersion": "3.1.0",
     "copyright": "Copyright (c) 2026 Eureka-o",
-    "comments": "FanControl 3.0.1"
+    "comments": "FanControl 3.1.0"
   },
   "nsisType": "multiple"
 }

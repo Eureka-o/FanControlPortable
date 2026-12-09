@@ -110,6 +110,10 @@ func migrateLegacyLearningOffsetsToActiveDevice(cfg *types.AppConfig) bool {
 }
 
 func prepareSmartControlOffsetsForUpdate(cfg *types.AppConfig, oldCfg types.AppConfig) bool {
+	return prepareSmartControlOffsetsForUpdateWithDeviceKey(cfg, oldCfg, "")
+}
+
+func prepareSmartControlOffsetsForUpdateWithDeviceKey(cfg *types.AppConfig, oldCfg types.AppConfig, runtimeDeviceKey string) bool {
 	if cfg == nil {
 		return false
 	}
@@ -121,6 +125,10 @@ func prepareSmartControlOffsetsForUpdate(cfg *types.AppConfig, oldCfg types.AppC
 	cfg.SmartControl.LearnedOffsetsByProfile = merged
 	oldKey := activeLearningScopeKey(&oldCfg)
 	newKey := activeLearningScopeKey(cfg)
+	if trimmed := strings.TrimSpace(runtimeDeviceKey); trimmed != "" {
+		oldKey = activeLearningScopeKeyForDeviceKey(&oldCfg, trimmed)
+		newKey = activeLearningScopeKeyForDeviceKey(cfg, trimmed)
+	}
 	if oldKey != "" && oldKey != newKey {
 		cfg.SmartControl.LearnedOffsetsByProfile[oldKey] = cloneIntSlice(oldCfg.SmartControl.LearnedOffsets)
 		changed = true
@@ -194,6 +202,60 @@ func syncSmartControlOffsetsForDeviceKey(cfg *types.AppConfig, deviceKey string)
 		}
 	}
 	return changed
+}
+
+// syncSmartControlOffsetsForDeviceKeyIsolated switches learning offsets strictly into deviceKey's
+// own bucket without ever inheriting another device's legacy LearnedOffsets or heat/cool residuals.
+func syncSmartControlOffsetsForDeviceKeyIsolated(cfg *types.AppConfig, deviceKey string) bool {
+	key := activeLearningScopeKeyForDeviceKey(cfg, deviceKey)
+	if cfg == nil || key == "" {
+		return false
+	}
+	ensureLearnedOffsetsByProfile(cfg)
+	expectedLen := smartControlCurveLen(cfg)
+	loaded, ok := cfg.SmartControl.LearnedOffsetsByProfile[key]
+	changed := false
+	if !ok || loaded == nil {
+		loaded = make([]int, expectedLen)
+		cfg.SmartControl.LearnedOffsetsByProfile[key] = loaded
+		changed = true
+	} else if len(loaded) != expectedLen {
+		loaded = resizeIntSlice(loaded, expectedLen)
+		cfg.SmartControl.LearnedOffsetsByProfile[key] = loaded
+		changed = true
+	}
+	if len(cfg.SmartControl.LearnedOffsets) != len(loaded) {
+		cfg.SmartControl.LearnedOffsets = cloneIntSlice(loaded)
+		changed = true
+	} else {
+		for i := range loaded {
+			if cfg.SmartControl.LearnedOffsets[i] != loaded[i] {
+				cfg.SmartControl.LearnedOffsets = cloneIntSlice(loaded)
+				changed = true
+				break
+			}
+		}
+	}
+	// Reset unscoped transient heat/cool residual slices on device switch so RPM values
+	// never leak into percent-domain drivers (or vice versa).
+	if hasNonZeroIntSlice(cfg.SmartControl.LearnedOffsetsHeat) || len(cfg.SmartControl.LearnedOffsetsHeat) != expectedLen {
+		cfg.SmartControl.LearnedOffsetsHeat = make([]int, expectedLen)
+		changed = true
+	}
+	if hasNonZeroIntSlice(cfg.SmartControl.LearnedOffsetsCool) || len(cfg.SmartControl.LearnedOffsetsCool) != expectedLen {
+		cfg.SmartControl.LearnedOffsetsCool = make([]int, expectedLen)
+		changed = true
+	}
+	return changed
+}
+
+func hasNonZeroIntSlice(vals []int) bool {
+	for _, v := range vals {
+		if v != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func resizeIntSlice(input []int, size int) []int {

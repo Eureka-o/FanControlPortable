@@ -51,8 +51,165 @@ export namespace deviceproto {
 
 }
 
+export namespace driver {
+
+	export class HardwareRecommendation {
+	    pluginId: string;
+	    name: string;
+	    deviceFamily: string;
+	    transport: string;
+	    endpointId: string;
+	    vid?: number;
+	    pid?: number;
+	    usagePage?: number;
+	    usage?: number;
+	    downloadSize?: number;
+	    source: string;
+
+	    static createFrom(source: any = {}) {
+	        return new HardwareRecommendation(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.pluginId = source["pluginId"];
+	        this.name = source["name"];
+	        this.deviceFamily = source["deviceFamily"];
+	        this.transport = source["transport"];
+	        this.endpointId = source["endpointId"];
+	        this.vid = source["vid"];
+	        this.pid = source["pid"];
+	        this.usagePage = source["usagePage"];
+	        this.usage = source["usage"];
+	        this.downloadSize = source["downloadSize"];
+	        this.source = source["source"];
+	    }
+	}
+	export class SettingOption {
+	    label: string;
+	    labelI18n?: Record<string, string>;
+	    value: string;
+
+	    static createFrom(source: any = {}) {
+	        return new SettingOption(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.label = source["label"];
+	        this.labelI18n = source["labelI18n"];
+	        this.value = source["value"];
+	    }
+	}
+	export class SettingField {
+	    key: string;
+	    title: string;
+	    titleI18n?: Record<string, string>;
+	    description?: string;
+	    descriptionI18n?: Record<string, string>;
+	    type: string;
+	    default?: any;
+	    options?: SettingOption[];
+	    min?: number;
+	    max?: number;
+	    step?: number;
+
+	    static createFrom(source: any = {}) {
+	        return new SettingField(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.key = source["key"];
+	        this.title = source["title"];
+	        this.titleI18n = source["titleI18n"];
+	        this.description = source["description"];
+	        this.descriptionI18n = source["descriptionI18n"];
+	        this.type = source["type"];
+	        this.default = source["default"];
+	        this.options = this.convertValues(source["options"], SettingOption);
+	        this.min = source["min"];
+	        this.max = source["max"];
+	        this.step = source["step"];
+	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+
+}
+
 export namespace guiapp {
 
+	export class ActiveDeviceDriverState {
+	    active: boolean;
+	    driverId?: string;
+	    displayName?: string;
+	    firmwareVersion?: string;
+	    endpoint?: string;
+	    instanceVersion?: number;
+	    controlUnit?: string;
+	    telemetryUnit?: string;
+	    minActiveTarget?: number;
+	    maxTarget?: number;
+	    supportsZeroTarget?: boolean;
+	    settingsSchema?: driver.SettingField[];
+	    savedSettings?: Record<string, any>;
+
+	    static createFrom(source: any = {}) {
+	        return new ActiveDeviceDriverState(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.active = source["active"];
+	        this.driverId = source["driverId"];
+	        this.displayName = source["displayName"];
+	        this.firmwareVersion = source["firmwareVersion"];
+	        this.endpoint = source["endpoint"];
+	        this.instanceVersion = source["instanceVersion"];
+	        this.controlUnit = source["controlUnit"];
+	        this.telemetryUnit = source["telemetryUnit"];
+	        this.minActiveTarget = source["minActiveTarget"];
+	        this.maxTarget = source["maxTarget"];
+	        this.supportsZeroTarget = source["supportsZeroTarget"];
+	        this.settingsSchema = this.convertValues(source["settingsSchema"], driver.SettingField);
+	        this.savedSettings = source["savedSettings"];
+	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class BlackSharkLcdDisplayPayload {
 	    pos: number;
 	    items: number[];
@@ -106,6 +263,78 @@ export namespace guiapp {
 	        this.path = source["path"];
 	        this.error = source["error"];
 	    }
+	}
+	export class ManagedDeviceDriverState {
+	    id: string;
+	    name: string;
+	    vendor?: string;
+	    deviceFamily?: string;
+	    transport?: string;
+	    source: string;
+	    runtime?: string;
+	    version?: string;
+	    description?: string;
+	    controlUnit?: string;
+	    telemetryUnit?: string;
+	    capabilities?: string[];
+	    enabled: boolean;
+	    canDisable: boolean;
+	    canUninstall: boolean;
+	    connected: boolean;
+	    endpoint?: string;
+	    firmwareVersion?: string;
+	    instanceVersion?: number;
+	    supported: boolean;
+	    reason?: string;
+	    settingsSchema?: driver.SettingField[];
+
+	    static createFrom(source: any = {}) {
+	        return new ManagedDeviceDriverState(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.vendor = source["vendor"];
+	        this.deviceFamily = source["deviceFamily"];
+	        this.transport = source["transport"];
+	        this.source = source["source"];
+	        this.runtime = source["runtime"];
+	        this.version = source["version"];
+	        this.description = source["description"];
+	        this.controlUnit = source["controlUnit"];
+	        this.telemetryUnit = source["telemetryUnit"];
+	        this.capabilities = source["capabilities"];
+	        this.enabled = source["enabled"];
+	        this.canDisable = source["canDisable"];
+	        this.canUninstall = source["canUninstall"];
+	        this.connected = source["connected"];
+	        this.endpoint = source["endpoint"];
+	        this.firmwareVersion = source["firmwareVersion"];
+	        this.instanceVersion = source["instanceVersion"];
+	        this.supported = source["supported"];
+	        this.reason = source["reason"];
+	        this.settingsSchema = this.convertValues(source["settingsSchema"], driver.SettingField);
+	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class SceneRulePayload {
 	    name?: string;
@@ -409,6 +638,20 @@ export namespace guiapp {
 
 export namespace ipc {
 
+	export class SaveDeviceDriverSettingsResult {
+	    saved: boolean;
+	    appliedToActiveDevice: boolean;
+
+	    static createFrom(source: any = {}) {
+	        return new SaveDeviceDriverSettingsResult(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.saved = source["saved"];
+	        this.appliedToActiveDevice = source["appliedToActiveDevice"];
+	    }
+	}
 	export class TransferDeviceImageParams {
 	    dataBase64: string;
 	    fileName?: string;
@@ -444,12 +687,16 @@ export namespace marketplace {
 	    author: string;
 	    category: string;
 	    runtime: string;
+	    role?: string;
+	    deviceFamily?: string;
+	    transport?: string;
 	    uiSlot: string;
 	    platform: string;
 	    minCoreVersion?: string;
 	    protocolVersion: number;
 	    hostApiVersion?: number;
 	    capabilities?: string[];
+	    hardwareMatch?: plugins.HardwareMatchManifest;
 	    restartRequired: boolean;
 	    downloadUrl: string;
 	    sha256: string;
@@ -475,12 +722,16 @@ export namespace marketplace {
 	        this.author = source["author"];
 	        this.category = source["category"];
 	        this.runtime = source["runtime"];
+	        this.role = source["role"];
+	        this.deviceFamily = source["deviceFamily"];
+	        this.transport = source["transport"];
 	        this.uiSlot = source["uiSlot"];
 	        this.platform = source["platform"];
 	        this.minCoreVersion = source["minCoreVersion"];
 	        this.protocolVersion = source["protocolVersion"];
 	        this.hostApiVersion = source["hostApiVersion"];
 	        this.capabilities = source["capabilities"];
+	        this.hardwareMatch = this.convertValues(source["hardwareMatch"], plugins.HardwareMatchManifest);
 	        this.restartRequired = source["restartRequired"];
 	        this.downloadUrl = source["downloadUrl"];
 	        this.sha256 = source["sha256"];
@@ -493,6 +744,24 @@ export namespace marketplace {
 	        this.reason = source["reason"];
 	        this.pendingRestart = source["pendingRestart"];
 	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class CatalogThemeView {
 	    id: string;
@@ -546,6 +815,7 @@ export namespace marketplace {
 	    latencyMs?: number;
 	    updatedAt: string;
 	    plugins: CatalogPluginView[];
+	    drivers: CatalogPluginView[];
 	    themes: CatalogThemeView[];
 
 	    static createFrom(source: any = {}) {
@@ -559,6 +829,7 @@ export namespace marketplace {
 	        this.latencyMs = source["latencyMs"];
 	        this.updatedAt = source["updatedAt"];
 	        this.plugins = this.convertValues(source["plugins"], CatalogPluginView);
+	        this.drivers = this.convertValues(source["drivers"], CatalogPluginView);
 	        this.themes = this.convertValues(source["themes"], CatalogThemeView);
 	    }
 
@@ -587,6 +858,8 @@ export namespace marketplace {
 	    version: string;
 	    runtime?: string;
 	    restartRequired: boolean;
+	    activeDeviceBusy?: boolean;
+	    connectedImmediately?: boolean;
 	    message?: string;
 
 	    static createFrom(source: any = {}) {
@@ -601,6 +874,8 @@ export namespace marketplace {
 	        this.version = source["version"];
 	        this.runtime = source["runtime"];
 	        this.restartRequired = source["restartRequired"];
+	        this.activeDeviceBusy = source["activeDeviceBusy"];
+	        this.connectedImmediately = source["connectedImmediately"];
 	        this.message = source["message"];
 	    }
 	}
@@ -609,8 +884,190 @@ export namespace marketplace {
 
 export namespace plugins {
 
+	export class BLEMatchRuleManifest {
+	    namePrefixes?: string[];
+	    serviceUuids?: string[];
+	    manufacturerId?: number;
+	    manufacturerDataHex?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new BLEMatchRuleManifest(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.namePrefixes = source["namePrefixes"];
+	        this.serviceUuids = source["serviceUuids"];
+	        this.manufacturerId = source["manufacturerId"];
+	        this.manufacturerDataHex = source["manufacturerDataHex"];
+	    }
+	}
+	export class MDNSMatchRuleManifest {
+	    serviceType: string;
+	    txtContains?: Record<string, string>;
+
+	    static createFrom(source: any = {}) {
+	        return new MDNSMatchRuleManifest(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.serviceType = source["serviceType"];
+	        this.txtContains = source["txtContains"];
+	    }
+	}
+	export class SerialMatchRuleManifest {
+	    vid: number;
+	    pid: number;
+	    productContains?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new SerialMatchRuleManifest(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.vid = source["vid"];
+	        this.pid = source["pid"];
+	        this.productContains = source["productContains"];
+	    }
+	}
+	export class USBMatchRuleManifest {
+	    vid: number;
+	    pid: number;
+	    interfaceClass?: number;
+	    productContains?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new USBMatchRuleManifest(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.vid = source["vid"];
+	        this.pid = source["pid"];
+	        this.interfaceClass = source["interfaceClass"];
+	        this.productContains = source["productContains"];
+	    }
+	}
+	export class HIDMatchRuleManifest {
+	    vid: number;
+	    pid: number;
+	    usagePage?: number;
+	    usage?: number;
+
+	    static createFrom(source: any = {}) {
+	        return new HIDMatchRuleManifest(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.vid = source["vid"];
+	        this.pid = source["pid"];
+	        this.usagePage = source["usagePage"];
+	        this.usage = source["usage"];
+	    }
+	}
+	export class HardwareMatchManifest {
+	    hid?: HIDMatchRuleManifest[];
+	    excludeHid?: HIDMatchRuleManifest[];
+	    ble?: BLEMatchRuleManifest[];
+	    usb?: USBMatchRuleManifest[];
+	    serial?: SerialMatchRuleManifest[];
+	    mdns?: MDNSMatchRuleManifest[];
+
+	    static createFrom(source: any = {}) {
+	        return new HardwareMatchManifest(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.hid = this.convertValues(source["hid"], HIDMatchRuleManifest);
+	        this.excludeHid = this.convertValues(source["excludeHid"], HIDMatchRuleManifest);
+	        this.ble = this.convertValues(source["ble"], BLEMatchRuleManifest);
+	        this.usb = this.convertValues(source["usb"], USBMatchRuleManifest);
+	        this.serial = this.convertValues(source["serial"], SerialMatchRuleManifest);
+	        this.mdns = this.convertValues(source["mdns"], MDNSMatchRuleManifest);
+	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class DriverManifestSpec {
+	    deviceFamily: string;
+	    transport: string;
+	    transportPriority?: number;
+	    controlUnit?: string;
+	    telemetryUnit?: string;
+	    hostControlsSpeed?: boolean;
+	    supportsZeroTarget?: boolean;
+	    minActiveTarget?: number;
+	    maxTarget?: number;
+	    keepaliveIntervalMs?: number;
+	    telemetryPollMs?: number;
+	    stallDetectDurationMs?: number;
+	    hardwareMatch?: HardwareMatchManifest;
+
+	    static createFrom(source: any = {}) {
+	        return new DriverManifestSpec(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.deviceFamily = source["deviceFamily"];
+	        this.transport = source["transport"];
+	        this.transportPriority = source["transportPriority"];
+	        this.controlUnit = source["controlUnit"];
+	        this.telemetryUnit = source["telemetryUnit"];
+	        this.hostControlsSpeed = source["hostControlsSpeed"];
+	        this.supportsZeroTarget = source["supportsZeroTarget"];
+	        this.minActiveTarget = source["minActiveTarget"];
+	        this.maxTarget = source["maxTarget"];
+	        this.keepaliveIntervalMs = source["keepaliveIntervalMs"];
+	        this.telemetryPollMs = source["telemetryPollMs"];
+	        this.stallDetectDurationMs = source["stallDetectDurationMs"];
+	        this.hardwareMatch = this.convertValues(source["hardwareMatch"], HardwareMatchManifest);
+	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+
+
+
 	export class SettingOption {
 	    label: string;
+	    labelI18n?: Record<string, string>;
 	    value: string;
 
 	    static createFrom(source: any = {}) {
@@ -620,13 +1077,16 @@ export namespace plugins {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.label = source["label"];
+	        this.labelI18n = source["labelI18n"];
 	        this.value = source["value"];
 	    }
 	}
 	export class SettingField {
 	    key: string;
 	    title: string;
+	    titleI18n?: Record<string, string>;
 	    description?: string;
+	    descriptionI18n?: Record<string, string>;
 	    type: string;
 	    default?: any;
 	    options?: SettingOption[];
@@ -642,7 +1102,9 @@ export namespace plugins {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.key = source["key"];
 	        this.title = source["title"];
+	        this.titleI18n = source["titleI18n"];
 	        this.description = source["description"];
+	        this.descriptionI18n = source["descriptionI18n"];
 	        this.type = source["type"];
 	        this.default = source["default"];
 	        this.options = this.convertValues(source["options"], SettingOption);
@@ -674,11 +1136,15 @@ export namespace plugins {
 	    name: string;
 	    kind: string;
 	    runtime?: string;
+	    role?: string;
+	    entry?: string;
 	    uiSlot?: string;
 	    category?: string;
 	    version?: string;
+	    instanceVersion?: number;
 	    description?: string;
 	    capabilities?: string[];
+	    driver?: DriverManifestSpec;
 	    frontend?: string;
 	    style?: string;
 	    icon?: string;
@@ -704,11 +1170,15 @@ export namespace plugins {
 	        this.name = source["name"];
 	        this.kind = source["kind"];
 	        this.runtime = source["runtime"];
+	        this.role = source["role"];
+	        this.entry = source["entry"];
 	        this.uiSlot = source["uiSlot"];
 	        this.category = source["category"];
 	        this.version = source["version"];
+	        this.instanceVersion = source["instanceVersion"];
 	        this.description = source["description"];
 	        this.capabilities = source["capabilities"];
+	        this.driver = this.convertValues(source["driver"], DriverManifestSpec);
 	        this.frontend = source["frontend"];
 	        this.style = source["style"];
 	        this.icon = source["icon"];
@@ -743,6 +1213,8 @@ export namespace plugins {
 		    return a;
 		}
 	}
+
+
 
 
 }
@@ -1813,6 +2285,7 @@ export namespace types {
 	    legionFnQSupport: LegionFnQSupportCache;
 	    rtss: RTSSConfig;
 	    plugins?: Record<string, boolean>;
+	    deviceDrivers?: Record<string, boolean>;
 	    pluginDevPaths?: string[];
 	    pluginCatalogUrl?: string;
 	    nativeAutoBLEScanUnix?: number;
@@ -1899,6 +2372,7 @@ export namespace types {
 	        this.legionFnQSupport = this.convertValues(source["legionFnQSupport"], LegionFnQSupportCache);
 	        this.rtss = this.convertValues(source["rtss"], RTSSConfig);
 	        this.plugins = source["plugins"];
+	        this.deviceDrivers = source["deviceDrivers"];
 	        this.pluginDevPaths = source["pluginDevPaths"];
 	        this.pluginCatalogUrl = source["pluginCatalogUrl"];
 	        this.nativeAutoBLEScanUnix = source["nativeAutoBLEScanUnix"];
@@ -2768,6 +3242,15 @@ export namespace types {
 	    workMode: string;
 	    transport?: string;
 	    speedUnit?: string;
+	    controlUnit?: string;
+	    telemetryUnit?: string;
+	    physicalRpm?: number;
+	    physicalRpmValid?: boolean;
+	    targetPercentTicks?: number;
+	    minActiveTarget?: number;
+	    supportsZeroTarget?: boolean;
+	    operationalState?: string;
+	    stallAlert?: boolean;
 	    flyDigiCapability?: FlyDigiRuntimeCapability;
 
 	    static createFrom(source: any = {}) {
@@ -2791,6 +3274,15 @@ export namespace types {
 	        this.workMode = source["workMode"];
 	        this.transport = source["transport"];
 	        this.speedUnit = source["speedUnit"];
+	        this.controlUnit = source["controlUnit"];
+	        this.telemetryUnit = source["telemetryUnit"];
+	        this.physicalRpm = source["physicalRpm"];
+	        this.physicalRpmValid = source["physicalRpmValid"];
+	        this.targetPercentTicks = source["targetPercentTicks"];
+	        this.minActiveTarget = source["minActiveTarget"];
+	        this.supportsZeroTarget = source["supportsZeroTarget"];
+	        this.operationalState = source["operationalState"];
+	        this.stallAlert = source["stallAlert"];
 	        this.flyDigiCapability = this.convertValues(source["flyDigiCapability"], FlyDigiRuntimeCapability);
 	    }
 

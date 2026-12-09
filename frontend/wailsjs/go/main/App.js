@@ -46,6 +46,10 @@ export function ConnectDeviceCandidate(arg1) {
   return window['go']['main']['App']['ConnectDeviceCandidate'](arg1);
 }
 
+export function ConnectDeviceDriver(arg1) {
+  return window['go']['main']['App']['ConnectDeviceDriver'](arg1);
+}
+
 export function ConnectNativeDevice(arg1) {
   return window['go']['main']['App']['ConnectNativeDevice'](arg1);
 }
@@ -104,6 +108,10 @@ export function ExportFanCurveProfilesToFile(arg1) {
 
 export function FetchMarketplaceCatalog(arg1) {
   return window['go']['main']['App']['FetchMarketplaceCatalog'](arg1);
+}
+
+export function GetActiveDeviceDriver() {
+  return window['go']['main']['App']['GetActiveDeviceDriver']();
 }
 
 export function GetAppVersion() {
@@ -174,6 +182,10 @@ export function GetDeviceDebugFrames() {
   return window['go']['main']['App']['GetDeviceDebugFrames']();
 }
 
+export function GetDeviceDrivers() {
+  return window['go']['main']['App']['GetDeviceDrivers']();
+}
+
 export function GetDeviceProfiles() {
   return window['go']['main']['App']['GetDeviceProfiles']();
 }
@@ -188,6 +200,10 @@ export function GetFanCurve() {
 
 export function GetFanCurveProfiles() {
   return window['go']['main']['App']['GetFanCurveProfiles']();
+}
+
+export function GetHardwareRecommendations() {
+  return window['go']['main']['App']['GetHardwareRecommendations']();
 }
 
 export function GetPluginLogs(arg1) {
@@ -238,6 +254,10 @@ export function HideWindow() {
   return window['go']['main']['App']['HideWindow']();
 }
 
+export function ImportDeviceDriverPackage(arg1) {
+  return window['go']['main']['App']['ImportDeviceDriverPackage'](arg1);
+}
+
 export function ImportDeviceProfiles(arg1) {
   return window['go']['main']['App']['ImportDeviceProfiles'](arg1);
 }
@@ -252,6 +272,10 @@ export function ImportMarketplacePackage(arg1) {
 
 export function InitSystemTray() {
   return window['go']['main']['App']['InitSystemTray']();
+}
+
+export function InstallMarketplaceDriver(arg1, arg2, arg3) {
+  return window['go']['main']['App']['InstallMarketplaceDriver'](arg1, arg2, arg3);
 }
 
 export function InstallMarketplacePlugin(arg1, arg2, arg3) {
@@ -300,6 +324,10 @@ export function ManualSetFanSpeed(arg1) {
 
 export function OnWindowClosing(arg1) {
   return window['go']['main']['App']['OnWindowClosing'](arg1);
+}
+
+export function OpenDriversFolder() {
+  return window['go']['main']['App']['OpenDriversFolder']();
 }
 
 export function OpenPluginsFolder() {
@@ -392,6 +420,10 @@ export function ResumeUpdateDownload() {
 
 export function SaveAxisNoiseProfile(arg1) {
   return window['go']['main']['App']['SaveAxisNoiseProfile'](arg1);
+}
+
+export function SaveDeviceDriverSettings(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['SaveDeviceDriverSettings'](arg1, arg2, arg3, arg4);
 }
 
 export function SaveDeviceProfile(arg1, arg2) {
@@ -490,6 +522,10 @@ export function SetDebugMode(arg1) {
   return window['go']['main']['App']['SetDebugMode'](arg1);
 }
 
+export function SetDeviceDriverEnabled(arg1, arg2) {
+  return window['go']['main']['App']['SetDeviceDriverEnabled'](arg1, arg2);
+}
+
 export function SetFanCurve(arg1) {
   return window['go']['main']['App']['SetFanCurve'](arg1);
 }
@@ -580,6 +616,10 @@ export function TestTemperatureReading() {
 
 export function TransferDeviceImage(arg1) {
   return window['go']['main']['App']['TransferDeviceImage'](arg1);
+}
+
+export function UninstallDeviceDriver(arg1, arg2) {
+  return window['go']['main']['App']['UninstallDeviceDriver'](arg1, arg2);
 }
 
 export function UninstallPlugin(arg1, arg2) {

@@ -18,6 +18,7 @@ const (
 	wmEndSession      = 0x0016
 	wmQuit            = 0x0012
 	wsPopup           = 0x80000000
+	endSessionLogoff  = 0x80000000
 )
 
 var (
@@ -72,6 +73,17 @@ func RegisterSessionEndNotifications(onEnd func()) (func(), error) {
 	if onEnd == nil {
 		return func() {}, nil
 	}
+	return RegisterSessionEndNotificationsWithReason(func(SessionEndReason) {
+		onEnd()
+	})
+}
+
+// RegisterSessionEndNotificationsWithReason listens for confirmed Windows shutdown/logoff events
+// and reports whether lParam indicates user logoff (ENDSESSION_LOGOFF) vs OS shutdown/reboot.
+func RegisterSessionEndNotificationsWithReason(onEnd func(SessionEndReason)) (func(), error) {
+	if onEnd == nil {
+		return func() {}, nil
+	}
 
 	notifier := &sessionEndNotifier{}
 	ready := make(chan error, 1)
@@ -82,7 +94,7 @@ func RegisterSessionEndNotifications(onEnd func()) (func(), error) {
 	return notifier.stop, nil
 }
 
-func (n *sessionEndNotifier) run(ready chan<- error, onEnd func()) {
+func (n *sessionEndNotifier) run(ready chan<- error, onEnd func(SessionEndReason)) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	n.threadID.Store(windows.GetCurrentThreadId())
@@ -106,7 +118,7 @@ func (n *sessionEndNotifier) run(ready chan<- error, onEnd func()) {
 	}
 }
 
-func registerSessionWindow(n *sessionEndNotifier, onEnd func()) (func(), error) {
+func registerSessionWindow(n *sessionEndNotifier, onEnd func(SessionEndReason)) (func(), error) {
 	for _, proc := range []*windows.LazyProc{
 		procRegisterClassExW, procCreateWindowExW, procDefWindowProcW,
 		procGetMessageW, procTranslateMessage, procDispatchMessageW,
@@ -129,7 +141,7 @@ func registerSessionWindow(n *sessionEndNotifier, onEnd func()) (func(), error) 
 	empty, _ := windows.UTF16PtrFromString("")
 	n.callback = windows.NewCallback(func(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		defer func() { _ = recover() }()
-		if result, handled := handleSessionEndMessage(message, wParam, onEnd); handled {
+		if result, handled := handleSessionEndMessageWithReason(message, wParam, lParam, onEnd); handled {
 			return result
 		}
 		result, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)
@@ -174,12 +186,24 @@ func (n *sessionEndNotifier) stop() {
 }
 
 func handleSessionEndMessage(message uint32, wParam uintptr, onEnd func()) (uintptr, bool) {
+	return handleSessionEndMessageWithReason(message, wParam, 0, func(SessionEndReason) {
+		if onEnd != nil {
+			onEnd()
+		}
+	})
+}
+
+func handleSessionEndMessageWithReason(message uint32, wParam, lParam uintptr, onEnd func(SessionEndReason)) (uintptr, bool) {
 	switch message {
 	case wmQueryEndSession:
 		return 1, true
 	case wmEndSession:
 		if wParam != 0 && onEnd != nil {
-			onEnd()
+			reason := SessionEndReasonShutdown
+			if lParam&endSessionLogoff != 0 {
+				reason = SessionEndReasonLogoff
+			}
+			onEnd(reason)
 		}
 		return 0, true
 	default:

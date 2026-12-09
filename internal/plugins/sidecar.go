@@ -338,7 +338,16 @@ func (r *SidecarRunner) invokeInternal(ctx context.Context, method string, paylo
 		r.pendingMu.Unlock()
 	}()
 
-	if err := r.writeLine(stdin, sidecarEnvelope{
+	writeCtx := ctx
+	if writeCtx == nil {
+		writeCtx = context.Background()
+	}
+	if _, hasDeadline := writeCtx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(writeCtx, r.opts.InvokeTimeout)
+		defer cancel()
+	}
+	if err := r.writeLineContext(writeCtx, stdin, sidecarEnvelope{
 		Type:    "request",
 		ID:      reqID,
 		Method:  trimmedMethod,
@@ -639,6 +648,7 @@ func (r *SidecarRunner) handleStdoutLine(line string) {
 		}
 		r.pendingMu.Lock()
 		ch := r.pending[msg.ID]
+		delete(r.pending, msg.ID)
 		r.pendingMu.Unlock()
 		if ch != nil {
 			select {
@@ -748,6 +758,23 @@ func (r *SidecarRunner) writeLine(stdin io.WriteCloser, msg sidecarEnvelope) err
 	return err
 }
 
+// writeLineContext bounds stdin pipe writes by ctx so a wedged child process cannot block callers indefinitely.
+func (r *SidecarRunner) writeLineContext(ctx context.Context, stdin io.WriteCloser, msg sidecarEnvelope) error {
+	if ctx == nil {
+		return r.writeLine(stdin, msg)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- r.writeLine(stdin, msg)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (r *SidecarRunner) consumeStderr(stderr io.ReadCloser) {
 	scanner := bufio.NewScanner(stderr)
 	scanner.Buffer(make([]byte, 0, 8*1024), 64*1024)
@@ -788,7 +815,7 @@ func (r *SidecarRunner) sendShutdownAndTerminate(cmd *exec.Cmd, stdin io.WriteCl
 		r.pendingMu.Lock()
 		r.pending[reqID] = ch
 		r.pendingMu.Unlock()
-		_ = r.writeLine(stdin, sidecarEnvelope{Type: "request", ID: reqID, Method: "shutdown", Payload: json.RawMessage(`{}`)})
+		_ = r.writeLineContext(ctx, stdin, sidecarEnvelope{Type: "request", ID: reqID, Method: "shutdown", Payload: json.RawMessage(`{}`)})
 		select {
 		case <-ch:
 		case <-ctx.Done():
@@ -819,12 +846,13 @@ func (r *SidecarRunner) failAllPending(err error) {
 	r.pending = make(map[string]chan sidecarEnvelope)
 	r.pendingMu.Unlock()
 
+	// Do NOT close ch here: handleStdoutLine may concurrently deliver a late response;
+	// delivering into the buffered cap-1 channel avoids send-on-closed-channel panics completely.
 	for _, ch := range pending {
 		select {
 		case ch <- sidecarEnvelope{Type: "response", OK: false, Error: err.Error()}:
 		default:
 		}
-		close(ch)
 	}
 }
 

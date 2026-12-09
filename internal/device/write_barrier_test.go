@@ -118,3 +118,45 @@ func TestDisconnectCancelsPendingSpeedPush(t *testing.T) {
 	default:
 	}
 }
+
+func TestDisconnectWithStaleGenerationPreservesPendingPush(t *testing.T) {
+	manager := NewManager(nil)
+	manager.isConnected = true
+	manager.deviceType = types.DeviceTransportWiFi
+	manager.connectionGen.Store(5)
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondRan := make(chan struct{})
+	manager.PushSpeedAsync(
+		func() bool {
+			close(firstStarted)
+			<-releaseFirst
+			return true
+		},
+		nil,
+	)
+	<-firstStarted
+	manager.PushSpeedAsync(
+		func() bool {
+			close(secondRan)
+			return true
+		},
+		nil,
+	)
+
+	// Stale generation (4 != 5) must NOT cancel pending push or disconnect current connection.
+	if manager.DisconnectIfConnectionGeneration(4) {
+		t.Fatal("stale generation disconnect must return false")
+	}
+	if !manager.IsConnected() {
+		t.Fatal("stale generation disconnect closed active connection")
+	}
+
+	close(releaseFirst)
+	select {
+	case <-secondRan:
+	case <-time.After(time.Second):
+		t.Fatal("stale generation disconnect cancelled active connection's pending push")
+	}
+}

@@ -143,6 +143,10 @@ func (a *CoreApp) autoConnectNativeWithBLECooldown(ctx context.Context, profiles
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Fast local HID driver probe (built-in native drivers + installed external drivers) runs before slow 10s BLE scan.
+	if ok, info := a.TryConnectDeviceDriver(ctx, "", false); ok {
+		return true, info
+	}
 	a.seedNativeBLEAutoScanCooldown()
 	success, info := a.deviceManager.AutoConnectNativeProfilesContext(ctx, profiles)
 	a.persistNativeBLEAutoScanCooldown()

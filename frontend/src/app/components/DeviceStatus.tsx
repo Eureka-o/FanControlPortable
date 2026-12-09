@@ -33,11 +33,13 @@ import {
   getFanSpeedTicks,
   getFanSpeedUnit,
   readCurrentFanSpeed,
+  readPreciseTargetFanSpeed,
   readTargetFanSpeed,
+  readTelemetryFanSpeed,
 } from '../lib/fan-speed';
 import { getFlyDigiRuntimeCapability } from '../lib/manualGearPresets';
 import { translateWorkModeLabel } from '../lib/work-mode';
-import type { DeviceSettings } from '../types/app';
+import type { DeviceSettings, HardwareRecommendation, MarketplaceProgressEvent } from '../types/app';
 import { applyPowerSpoofToTemperature } from '../lib/power-spoof';
 import { selectFanData, selectTemperature, useAppStore } from '../store/app-store';
 import { isBridgeStartingTelemetry } from '../store/app-store-logic';
@@ -70,6 +72,7 @@ interface DeviceStatusProps {
   onConfigChange: (config: types.AppConfig) => void;
   onOpenCurveEditor: () => void;
   onOpenHistoryDetails: () => void;
+  onOpenDeviceManagement?: () => void;
   onExportDiagnostics?: () => void;
   diagnosticsExporting?: boolean;
 }
@@ -665,27 +668,35 @@ const FanSpeedDisplay = memo(function FanSpeedDisplay({
   currentSpeed,
   targetSpeed,
   unit,
+  telemetryUnit,
+  gaugeRatio,
   minSpeed,
   maxSpeed,
 }: {
   currentSpeed: number | undefined;
   targetSpeed: number | undefined;
   unit: string;
+  telemetryUnit?: string;
+  gaugeRatio?: number;
   minSpeed: number;
   maxSpeed: number;
 }) {
   const { t } = useTranslation();
   const speedSpan = Math.max(1, maxSpeed - minSpeed);
-  const ratio = Math.min(1, Math.max(0, ((currentSpeed ?? minSpeed) - minSpeed) / speedSpan));
-  const unitLabel = unit || '%';
-  const subLabel = t('deviceStatus.fan.targetSummary', { target: targetSpeed ?? '--', unit: unitLabel });
+  const ratio = typeof gaugeRatio === 'number' && Number.isFinite(gaugeRatio)
+    ? Math.min(1, Math.max(0, gaugeRatio))
+    : Math.min(1, Math.max(0, ((currentSpeed ?? minSpeed) - minSpeed) / speedSpan));
+  const controlUnitLabel = unit || '%';
+  const primaryUnitLabel = telemetryUnit || controlUnitLabel;
+  const formattedTarget = typeof targetSpeed === 'number' ? formatFanSpeedValue(targetSpeed) : '--';
+  const subLabel = t('deviceStatus.fan.targetSummary', { target: formattedTarget, unit: controlUnitLabel });
 
   return (
     <div className="flex w-full max-w-[20rem] flex-col items-center justify-center">
       <SemiGauge value={ratio} color="var(--primary)">
         <div className="flex min-w-[5.25rem] items-baseline justify-center gap-1 leading-none">
           <AnimatedSpeedValue speed={currentSpeed} />
-          <span className="text-xs font-medium leading-none text-muted-foreground">{unitLabel}</span>
+          <span className="text-xs font-medium leading-none text-muted-foreground">{primaryUnitLabel}</span>
         </div>
         <span className="mt-1.5 max-w-[11rem] truncate text-[11px] leading-none text-muted-foreground">
           {subLabel}
@@ -1598,17 +1609,32 @@ const LiveFanMetricCard = memo(function LiveFanMetricCard({
     }
     return fanSpeedRange;
   }, [fanSpeedRange, fanSpeedUnit, flyDigiCapability]);
-  const currentFanSpeed = clampFanSpeedToRange(
-    readCurrentFanSpeed(fanData, fanSpeedUnit, config as any, runtimeDeviceProfile as any),
-    displayFanSpeedRange,
-  );
-  const targetFanSpeed = clampFanSpeedToRange(
-    readTargetFanSpeed(fanData, fanSpeedUnit, config as any, runtimeDeviceProfile as any),
-    displayFanSpeedRange,
-  );
+  const telemetrySpeed = readTelemetryFanSpeed(fanData, fanSpeedUnit, config as any, runtimeDeviceProfile as any);
+  const telemetryUnitLabel = fanSpeedUnitLabel(telemetrySpeed.unit);
+  const currentFanSpeed = telemetrySpeed.isSplitDomain
+    ? telemetrySpeed.value
+    : clampFanSpeedToRange(telemetrySpeed.value, displayFanSpeedRange);
+  const preciseTarget = readPreciseTargetFanSpeed(fanData, fanSpeedUnit, config as any, runtimeDeviceProfile as any);
+  const targetFanSpeed = typeof preciseTarget === 'number'
+    ? Math.max(displayFanSpeedRange.min, Math.min(displayFanSpeedRange.max, preciseTarget))
+    : clampFanSpeedToRange(
+        readTargetFanSpeed(fanData, fanSpeedUnit, config as any, runtimeDeviceProfile as any),
+        displayFanSpeedRange,
+      );
   const displayCurrentFanSpeed = monitorOnlyActive && !isConnected ? undefined : currentFanSpeed;
   const displayTargetFanSpeed = monitorOnlyActive && !isConnected ? undefined : targetFanSpeed;
-  const fanSpinDuration = getFanSpinDuration(currentFanSpeed, displayFanSpeedRange.min, displayFanSpeedRange.max);
+  const splitGaugeRatio = telemetrySpeed.isSplitDomain
+    ? (displayCurrentFanSpeed === 0
+        ? 0
+        : typeof displayTargetFanSpeed === 'number'
+          ? displayTargetFanSpeed / Math.max(1, displayFanSpeedRange.max)
+          : typeof displayCurrentFanSpeed === 'number'
+            ? Math.min(1, displayCurrentFanSpeed / 4000)
+            : 0)
+    : undefined;
+  const fanSpinDuration = telemetrySpeed.isSplitDomain
+    ? getFanSpinDuration(currentFanSpeed, 0, 4000)
+    : getFanSpinDuration(currentFanSpeed, displayFanSpeedRange.min, displayFanSpeedRange.max);
   const fanHeaderIcon = useMemo(
     () => <SpinningFanIcon duration={fanSpinDuration} className="h-4 w-4" />,
     [fanSpinDuration],
@@ -1634,6 +1660,8 @@ const LiveFanMetricCard = memo(function LiveFanMetricCard({
           currentSpeed={displayCurrentFanSpeed}
           targetSpeed={displayTargetFanSpeed}
           unit={fanSpeedLabel}
+          telemetryUnit={telemetryUnitLabel}
+          gaugeRatio={splitGaugeRatio}
           minSpeed={displayFanSpeedRange.min}
           maxSpeed={displayFanSpeedRange.max}
         />
@@ -1747,6 +1775,169 @@ const LiveTemperatureHistoryCard = memo(function LiveTemperatureHistoryCard({
   );
 });
 
+const LiveHardwareDiscoveryCard = memo(function LiveHardwareDiscoveryCard({
+  active,
+  onOpenDeviceManagement,
+}: {
+  active: boolean;
+  onOpenDeviceManagement?: () => void;
+}) {
+  const { t } = useTranslation();
+  const [recommendations, setRecommendations] = useState<HardwareRecommendation[]>([]);
+  const [dismissedIds, setDismissedIds] = useState<Record<string, boolean>>({});
+  const [installingId, setInstallingId] = useState<string | null>(null);
+  const [importingZip, setImportingZip] = useState(false);
+  const [progress, setProgress] = useState<MarketplaceProgressEvent | null>(null);
+
+  useEffect(() => {
+    if (!active) {
+      setRecommendations([]);
+      return;
+    }
+    let cancelled = false;
+    void apiService.getHardwareRecommendations().then((items) => {
+      if (!cancelled) setRecommendations(items);
+    });
+    const unsubRecs = apiService.onHardwareRecommendationsUpdate((items) => {
+      if (!cancelled) setRecommendations(items);
+    });
+    const unsubProgress = apiService.onMarketplaceProgress((evt) => {
+      if (!cancelled && evt && evt.kind === 'driver') {
+        setProgress(evt);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubRecs();
+      unsubProgress();
+    };
+  }, [active]);
+
+  const visible = useMemo(
+    () => recommendations.filter((item) => !dismissedIds[item.pluginId]),
+    [dismissedIds, recommendations],
+  );
+
+  if (!active || visible.length === 0) {
+    return null;
+  }
+
+  const handleInstall = async (rec: HardwareRecommendation) => {
+    setInstallingId(rec.pluginId);
+    setProgress(null);
+    try {
+      const res = await apiService.installMarketplaceDriver(rec.pluginId, '', '');
+      if (res) {
+        toast.success(t('deviceStatus.hardwareDiscovery.installSuccess', { name: rec.name }));
+        setRecommendations((prev) => prev.filter((item) => item.pluginId !== rec.pluginId));
+      }
+    } catch (error) {
+      toast.error(t('deviceStatus.hardwareDiscovery.installFailed', { error: getErrorMessage(error) }));
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
+  const handleImportOffline = async () => {
+    setImportingZip(true);
+    try {
+      const res = await apiService.importDeviceDriverPackage('');
+      if (res) {
+        toast.success(t('deviceStatus.hardwareDiscovery.installSuccess', { name: res.name || res.id }));
+        setRecommendations((prev) => prev.filter((item) => item.pluginId !== res.id));
+      }
+    } catch (error) {
+      toast.error(t('deviceStatus.hardwareDiscovery.installFailed', { error: getErrorMessage(error) }));
+    } finally {
+      setImportingZip(false);
+    }
+  };
+
+  return (
+    <div data-theme-card="hardware-discovery" className="space-y-2.5">
+      {visible.map((rec) => {
+        const isInstalling = installingId === rec.pluginId;
+        const sizeLabel = rec.downloadSize && rec.downloadSize > 0
+          ? rec.downloadSize < 1024 * 1024
+            ? `${Math.max(1, Math.round(rec.downloadSize / 1024))} KB`
+            : `${(rec.downloadSize / (1024 * 1024)).toFixed(1)} MB`
+          : '';
+        const pct = isInstalling && progress && progress.id === rec.pluginId && progress.percent >= 0
+          ? progress.percent
+          : null;
+        return (
+          <div
+            key={rec.pluginId}
+            className="flex flex-col gap-3 rounded-xl border border-primary/30 bg-primary/8 px-4 py-3.5 shadow-sm shadow-black/5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Sparkles className="h-4 w-4 shrink-0 text-primary" />
+                <span className="text-sm font-semibold text-foreground">
+                  {t('deviceStatus.hardwareDiscovery.title', { name: rec.name })}
+                </span>
+                <span className="rounded-md border border-primary/25 bg-background/70 px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase text-primary">
+                  {rec.transport || 'hid'}
+                </span>
+                {sizeLabel && (
+                  <span className="text-[11px] text-muted-foreground">~{sizeLabel}</span>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t('deviceStatus.hardwareDiscovery.description')}
+              </p>
+              {pct !== null && (
+                <div className="mt-2 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-primary/15">
+                  <div
+                    className="h-full rounded-full bg-primary transition-all duration-200"
+                    style={{ width: `${Math.min(100, Math.max(5, pct))}%` }}
+                  />
+                </div>
+              )}
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                loading={isInstalling}
+                disabled={Boolean(installingId) || importingZip}
+                onClick={() => void handleInstall(rec)}
+                icon={<Download className="h-3.5 w-3.5" />}
+              >
+                {isInstalling
+                  ? t('deviceStatus.hardwareDiscovery.installing')
+                  : t('deviceStatus.hardwareDiscovery.installAndConnect')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={importingZip}
+                disabled={Boolean(installingId) || importingZip}
+                onClick={() => void handleImportOffline()}
+              >
+                {t('deviceStatus.hardwareDiscovery.importOffline')}
+              </Button>
+              {onOpenDeviceManagement && (
+                <Button variant="ghost" size="sm" onClick={onOpenDeviceManagement}>
+                  {t('deviceStatus.hardwareDiscovery.openDeviceManagement')}
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={isInstalling}
+                onClick={() => setDismissedIds((prev) => ({ ...prev, [rec.pluginId]: true }))}
+              >
+                {t('deviceStatus.hardwareDiscovery.dismiss')}
+              </Button>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
 /* ── Main component ── */
 
 export default function DeviceStatus({
@@ -1764,6 +1955,7 @@ export default function DeviceStatus({
   onConfigChange,
   onOpenCurveEditor: onOpenCurveEditorProp,
   onOpenHistoryDetails: onOpenHistoryDetailsProp,
+  onOpenDeviceManagement,
 	onExportDiagnostics,
 	diagnosticsExporting = false,
 	monitorOnlyActive = false,
@@ -1989,6 +2181,12 @@ export default function DeviceStatus({
         </div>
       </div>
 
+      {/* ── Hardware fingerprint discovery banner (when disconnected & external driver needed) ── */}
+      <LiveHardwareDiscoveryCard
+        active={!isConnected && !monitorOnlyActive && !coreServiceError}
+        onOpenDeviceManagement={onOpenDeviceManagement}
+      />
+
       {/* ── Bridge warning ── */}
       <LiveBridgeWarningBanner
         isConnected={isConnected}
@@ -2078,6 +2276,16 @@ export default function DeviceStatus({
             <Button onClick={onConnect} size="md" icon={<RotateCw className="h-4 w-4" />}>
               {t('deviceStatus.actions.connectDevice')}
             </Button>
+            {onOpenDeviceManagement && (
+              <Button
+                variant="secondary"
+                size="md"
+                onClick={onOpenDeviceManagement}
+                icon={<Sparkles className="h-4 w-4" />}
+              >
+                {t('deviceStatus.hardwareDiscovery.browseMoreDevices')}
+              </Button>
+            )}
             {onExportDiagnostics && (
               <Button
                 variant="secondary"

@@ -98,6 +98,9 @@ func configSpeedToTargetUnit(speed int, unit string) int {
 }
 
 func (a *CoreApp) activeDeviceCapabilities() types.DeviceCapabilities {
+	if st := a.activePluginSession(); st != nil {
+		return buildPluginDriverProfile(st).Capabilities
+	}
 	if a.deviceManager != nil && a.deviceManager.IsConnected() {
 		return a.deviceManager.ActiveCapabilities()
 	}
@@ -190,8 +193,12 @@ func (a *CoreApp) UpdateConfig(cfg types.AppConfig) error {
 	// 本函数内部按曲线长度给 LearnedOffsets 定长（smartcontrol 的 NormalizeConfigForUnit），
 	// 传 4 会把它截成 4、丢掉 80℃ 那格的已学偏移，与 syncSmartControlOffsetsForDeviceKey 的长度约定冲突。
 	cfg.SmartControl, _ = smartcontrol.NormalizeConfigForUnit(cfg.SmartControl, a.smartControlCurveInterp(&cfg), cfg.DebugMode, unit)
-	prepareSmartControlOffsetsForUpdate(&cfg, oldCfg)
 	runtimeDeviceKey := a.activeDeviceCurveScopeKey(cfg)
+	if _, connectedRuntime := a.connectedRuntimeDeviceProfile(); connectedRuntime {
+		prepareSmartControlOffsetsForUpdateWithDeviceKey(&cfg, oldCfg, runtimeDeviceKey)
+	} else {
+		prepareSmartControlOffsetsForUpdate(&cfg, oldCfg)
+	}
 	syncSmartControlOffsetsForDeviceKey(&cfg, runtimeDeviceKey)
 	storeDeviceFanCurveStateForKeyAndUnit(&cfg, runtimeDeviceKey, cfg, unit)
 	cfg.LegionFnQ = types.NormalizeLegionFnQConfig(cfg.LegionFnQ)
@@ -204,6 +211,12 @@ func (a *CoreApp) UpdateConfig(cfg types.AppConfig) error {
 	}
 	if cfg.Plugins == nil {
 		cfg.Plugins = map[string]bool{}
+	}
+	if cfg.DeviceDrivers == nil && len(oldCfg.DeviceDrivers) > 0 {
+		cfg.DeviceDrivers = cloneBoolMap(oldCfg.DeviceDrivers)
+	}
+	if cfg.DeviceDrivers == nil {
+		cfg.DeviceDrivers = map[string]bool{}
 	}
 	if cfg.PluginDevPaths == nil && len(oldCfg.PluginDevPaths) > 0 {
 		cfg.PluginDevPaths = append([]string(nil), oldCfg.PluginDevPaths...)
@@ -384,6 +397,7 @@ func (a *CoreApp) SetAutoControl(enabled bool) error {
 	}
 
 	err := a.commitConfigUpdate(cfg, func(types.AppConfig) {
+		a.arbiterWrite().BumpControlEpoch()
 		if enabled {
 			a.userSetAutoControl = true
 			a.forceNextAutoTarget.Store(true)
@@ -402,11 +416,30 @@ func (a *CoreApp) applyCurrentGearSetting() error {
 	if !a.activeDeviceSupportsManualGears() {
 		return fmt.Errorf("当前设备不支持手动挡位")
 	}
+	cfg := a.configManager.Get()
+	unit := a.activeDeviceSpeedUnit(&cfg)
+	types.NormalizeManualGearRPMForUnit(&cfg, unit)
+	if a.hasActivePluginDriver() {
+		setGear := strings.TrimSpace(cfg.ManualGear)
+		if _, ok := types.GearIndex(setGear); !ok {
+			setGear = "quiet"
+		}
+		level := a.getRememberedManualLevel(setGear, cfg.ManualLevel)
+		rpm := cfg.ResolveGearRPM(setGear, level)
+		if rpm < 0 {
+			return fmt.Errorf("当前手动挡位没有可用速度")
+		}
+		a.logInfo("应用外置驱动手动挡位设置: %s %s (%d%s)", setGear, level, rpm, types.FanSpeedDisplaySuffix(unit))
+		a.arbiterWrite().BumpControlEpoch()
+		if !a.setTargetSpeedWithMode(configSpeedToTargetUnit(rpm, unit), unit, false) {
+			return fmt.Errorf("手动挡位下发失败")
+		}
+		return nil
+	}
 	if a.deviceManager == nil {
 		return fmt.Errorf("设备未连接")
 	}
 	fanData := a.deviceManager.GetCurrentFanData()
-	cfg := a.configManager.Get()
 	setGear := strings.TrimSpace(cfg.ManualGear)
 	if _, ok := types.GearIndex(setGear); !ok {
 		setGear = ""
@@ -419,7 +452,7 @@ func (a *CoreApp) applyCurrentGearSetting() error {
 	}
 	level := a.getRememberedManualLevel(setGear, cfg.ManualLevel)
 	rpm := cfg.ResolveGearRPM(setGear, level)
-	unit := a.activeDeviceSpeedUnit(&cfg)
+	unit = a.activeDeviceSpeedUnit(&cfg)
 	if rpm <= 0 {
 		return fmt.Errorf("当前手动挡位没有可用速度")
 	}
@@ -428,6 +461,7 @@ func (a *CoreApp) applyCurrentGearSetting() error {
 
 	// 黑鲨由 SetManualGearRPM 内部路由到 SetBlackSharkFixedSpeedForGear（按档位下发固定转速），
 	// 与「点一下挡位」走的是同一条路 —— 开关智能变频时的下发结果因此与手动点挡位完全一致。
+	a.arbiterWrite().BumpControlEpoch()
 	a.deviceManager.CancelPendingSpeedPush()
 	if !a.deviceManager.SetManualGearRPM(setGear, level, rpm) {
 		return fmt.Errorf("手动挡位下发失败")
@@ -449,8 +483,15 @@ func (a *CoreApp) SetManualGear(gear, level string) bool {
 	if !manualGearSupported {
 		return false
 	}
-	if wasConnected && (a.deviceManager == nil || !a.deviceManager.SetManualGearRPM(gear, level, rpm)) {
-		return false
+	a.arbiterWrite().BumpControlEpoch()
+	if wasConnected {
+		if a.hasActivePluginDriver() {
+			if !a.setTargetSpeedWithMode(configSpeedToTargetUnit(rpm, unit), unit, false) {
+				return false
+			}
+		} else if a.deviceManager == nil || !a.deviceManager.SetManualGearRPM(gear, level, rpm) {
+			return false
+		}
 	}
 
 	cfg = a.configManager.Get()
@@ -501,6 +542,7 @@ func (a *CoreApp) SetCustomSpeed(enabled bool, rpm int) error {
 	a.mutex.Unlock()
 
 	if enabled && wasConnected {
+		a.arbiterWrite().BumpControlEpoch()
 		if a.deviceManager != nil {
 			a.deviceManager.CancelPendingSpeedPush()
 		}
@@ -511,7 +553,9 @@ func (a *CoreApp) SetCustomSpeed(enabled bool, rpm int) error {
 	}
 
 	a.mutex.Lock()
-	err := a.commitConfigUpdate(cfg, nil)
+	err := a.commitConfigUpdate(cfg, func(types.AppConfig) {
+		a.arbiterWrite().BumpControlEpoch()
+	})
 	a.mutex.Unlock()
 
 	if err != nil {

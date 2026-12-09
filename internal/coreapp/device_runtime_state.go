@@ -126,6 +126,30 @@ func (a *CoreApp) deviceRuntimeSnapshot(includeConfiguredProfile ...bool) device
 	lastSuccessfulReadAt := a.lastSuccessfulDeviceReadAt
 	a.mutex.RUnlock()
 
+	if pluginSt := a.activePluginSession(); pluginSt != nil {
+		profile := buildPluginDriverProfile(pluginSt)
+		snapshot := deviceRuntimeSnapshotData{
+			Connected:            true,
+			Settings:             pluginSt.settings,
+			CurrentData:          pluginSt.lastFanData,
+			Profile:              profile,
+			Capabilities:         profile.Capabilities,
+			ProductID:            pluginSt.endpoint.PID,
+			Model:                pluginSt.displayName,
+			LastSuccessfulReadAt: lastSuccessfulReadAt,
+		}
+		phase := a.connectionPhase.Load()
+		snapshot.Runtime = resolveDeviceRuntimeStatus(deviceRuntimeStatusInput{
+			Connected:     true,
+			Discovering:   phase == deviceConnectionPhaseDiscovering || a.reconnectInProgress.Load(),
+			Connecting:    phase == deviceConnectionPhaseConnecting,
+			Suspended:     a.systemSuspended.Load(),
+			SettingsReady: snapshot.Settings != nil && snapshot.Settings.Available,
+			Capabilities:  snapshot.Capabilities,
+		})
+		return snapshot
+	}
+
 	connected := coreConnected && manager != nil && manager.IsConnected()
 	var profile types.DeviceProfile
 	if a.configManager != nil {

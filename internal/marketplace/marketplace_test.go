@@ -481,3 +481,229 @@ func TestSafeExtractZipHandlesWindowsBackslashDirectoryEntries(t *testing.T) {
 		t.Fatalf("expected unwrapped spark.svg, err=%v", err)
 	}
 }
+
+func TestFetchCatalogSeparatesDriversFromPlugins(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cat := Catalog{
+			SchemaVersion: 1,
+			UpdatedAt:     "2026-12-08T20:00:00Z",
+			Plugins: []PluginEntry{
+				{
+					ID:              "rtss-osd",
+					Name:            "RTSS OSD",
+					Version:         "1.0.0",
+					Category:        "telemetry",
+					Runtime:         plugins.RuntimeInprocDLL,
+					UISlot:          "settings-panel",
+					Platform:        plugins.CurrentPlatform(),
+					MinCoreVersion:  "3.0.0",
+					ProtocolVersion: 1,
+					HostAPIVersion:  1,
+					DownloadURL:     "https://example.com/rtss.zip",
+					SHA256:          strings.Repeat("a", 64),
+					Size:            1024,
+				},
+			},
+			Drivers: []PluginEntry{
+				{
+					ID:              "driver-hkc-f50pro",
+					Name:            "HKC F50 Pro",
+					Version:         "1.0.0",
+					Category:        plugins.CategoryDeviceDriver,
+					Runtime:         plugins.RuntimeLuaDriver,
+					Role:            "primary-cooler",
+					DeviceFamily:    "hkc-f50pro",
+					Transport:       "hid",
+					UISlot:          "none",
+					Platform:        plugins.PlatformAny,
+					MinCoreVersion:  "3.1.0",
+					ProtocolVersion: 1,
+					HostAPIVersion:  1,
+					DownloadURL:     "https://example.com/hkc.zip",
+					SHA256:          strings.Repeat("b", 64),
+					Size:            4188,
+					HardwareMatch: &plugins.HardwareMatchManifest{
+						HID: []plugins.HIDMatchRuleManifest{{VID: plugins.FlexUint16(0x4348), PID: plugins.FlexUint16(0xF500)}},
+					},
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(cat)
+	}))
+	defer srv.Close()
+
+	view, err := FetchCatalog(context.Background(), srv.URL+"/catalog.json", plugins.CurrentPlatform(), "3.1.0", InstalledPluginMap{}, nil, nil)
+	if err != nil {
+		t.Fatalf("FetchCatalog failed: %v", err)
+	}
+	if len(view.Plugins) != 1 || view.Plugins[0].ID != "rtss-osd" {
+		t.Fatalf("expected only functional plugins in view.Plugins, got %+v", view.Plugins)
+	}
+	if len(view.Drivers) != 1 || view.Drivers[0].ID != "driver-hkc-f50pro" || !view.Drivers[0].Compatible {
+		t.Fatalf("expected compatible HKC driver in view.Drivers, got %+v", view.Drivers)
+	}
+	fps := ExtractHardwareFingerprints(view)
+	if len(fps) != 1 || fps[0].PluginID != "driver-hkc-f50pro" {
+		t.Fatalf("expected fingerprint extracted from view.Drivers, got %+v", fps)
+	}
+}
+
+func TestFetchCatalogRejectsStaleJSDelivrWhenFreshOriginOrMirrorArrives(t *testing.T) {
+	stalePayload, err := json.Marshal(Catalog{
+		SchemaVersion: 1,
+		UpdatedAt:     "2026-12-06T00:00:00Z",
+		Plugins: []PluginEntry{{
+			ID:              "rtss-osd",
+			Name:            "RTSS OSD",
+			Version:         "1.0.0",
+			Runtime:         plugins.RuntimeInprocDLL,
+			UISlot:          "settings-panel",
+			Platform:        plugins.CurrentPlatform(),
+			ProtocolVersion: 1,
+			DownloadURL:     "https://example.com/rtss.zip",
+			SHA256:          strings.Repeat("a", 64),
+			Size:            1024,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshPayload, err := json.Marshal(Catalog{
+		SchemaVersion: 1,
+		UpdatedAt:     "2026-12-08T20:00:00Z",
+		Plugins: []PluginEntry{{
+			ID:              "rtss-osd",
+			Name:            "RTSS OSD",
+			Version:         "1.0.0",
+			Runtime:         plugins.RuntimeInprocDLL,
+			UISlot:          "settings-panel",
+			Platform:        plugins.CurrentPlatform(),
+			ProtocolVersion: 1,
+			DownloadURL:     "https://example.com/rtss.zip",
+			SHA256:          strings.Repeat("a", 64),
+			Size:            1024,
+		}},
+		Drivers: []PluginEntry{{
+			ID:              "driver-hkc-f50pro",
+			Name:            "HKC F50 Pro",
+			Version:         "1.0.0",
+			Category:        plugins.CategoryDeviceDriver,
+			Runtime:         plugins.RuntimeLuaDriver,
+			Role:            "primary-cooler",
+			UISlot:          "none",
+			Platform:        plugins.PlatformAny,
+			MinCoreVersion:  "3.1.0",
+			ProtocolVersion: 1,
+			HostAPIVersion:  1,
+			DownloadURL:     "https://example.com/hkc.zip",
+			SHA256:          strings.Repeat("b", 64),
+			Size:            4188,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	staleJSDelivr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(stalePayload)
+	}))
+	defer staleJSDelivr.Close()
+
+	freshOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(80 * time.Millisecond)
+		_, _ = w.Write(freshPayload)
+	}))
+	defer freshOrigin.Close()
+
+	origBuilder := mirrorCandidateBuilder
+	mirrorCandidateBuilder = func(rawURL string) []ghmirror.Candidate {
+		return []ghmirror.Candidate{
+			{Name: "jsdelivr", Label: "jsDelivr 镜像", URL: staleJSDelivr.URL + "/catalog.json"},
+			{Name: "origin", Label: "GitHub 源站", URL: freshOrigin.URL + "/catalog.json"},
+		}
+	}
+	t.Cleanup(func() { mirrorCandidateBuilder = origBuilder })
+
+	view, err := FetchCatalog(
+		context.Background(),
+		DefaultCatalogURL,
+		plugins.CurrentPlatform(),
+		"3.1.0",
+		InstalledPluginMap{},
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("FetchCatalog failed: %v", err)
+	}
+	if len(view.Drivers) != 1 || view.Drivers[0].ID != "driver-hkc-f50pro" {
+		t.Fatalf("expected fresh catalog containing driver-hkc-f50pro, got drivers=%+v source=%q", view.Drivers, view.ResolvedSource)
+	}
+	if view.ResolvedSource != "GitHub 源站" {
+		t.Fatalf("expected fresh origin to beat stale jsDelivr, got %q", view.ResolvedSource)
+	}
+}
+
+func TestDownloadAndVerifyRacesMirrorsAndOriginDirectly(t *testing.T) {
+	pkgBytes, pkgSHA := buildTestZip(t, map[string]string{
+		"plugin.json": `{"id":"driver-hkc-f50pro","name":"HKC F50 Pro","version":"1.0.0","runtime":"lua-driver"}`,
+		"driver.lua":  "return {}",
+	})
+
+	var headHits int
+	slowMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			headHits++
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(600 * time.Millisecond):
+			_, _ = w.Write(pkgBytes)
+		}
+	}))
+	defer slowMirror.Close()
+
+	fastOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			headHits++
+		}
+		time.Sleep(25 * time.Millisecond)
+		_, _ = w.Write(pkgBytes)
+	}))
+	defer fastOrigin.Close()
+
+	origBuilder := mirrorCandidateBuilder
+	mirrorCandidateBuilder = func(rawURL string) []ghmirror.Candidate {
+		return []ghmirror.Candidate{
+			{Name: "slow-mirror", Label: "慢速镜像", URL: slowMirror.URL + "/driver.zip"},
+			{Name: "origin", Label: "GitHub 源站", URL: fastOrigin.URL + "/driver.zip"},
+		}
+	}
+	t.Cleanup(func() { mirrorCandidateBuilder = origBuilder })
+
+	start := time.Now()
+	zipPath, gotSHA, cleanup, err := DownloadAndVerify(
+		context.Background(),
+		"https://github.com/Eureka-o/FanControl-Plugins/releases/download/driver-hkc-f50pro-v1.0.0/driver-hkc-f50pro-v1.0.0-any.zip",
+		pkgSHA,
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("DownloadAndVerify failed: %v", err)
+	}
+	defer cleanup()
+	if gotSHA != pkgSHA {
+		t.Fatalf("SHA mismatch: got %q want %q", gotSHA, pkgSHA)
+	}
+	if _, err := os.Stat(zipPath); err != nil {
+		t.Fatalf("downloaded file missing: %v", err)
+	}
+	if headHits != 0 {
+		t.Fatalf("expected direct concurrent GET racing without HEAD probe, got %d HEAD hits", headHits)
+	}
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("expected fast route to win without waiting on slow route, took %v", elapsed)
+	}
+}

@@ -16,6 +16,10 @@ func RegisterHIDInterfaceArrivalNotifications(uint16, []uint16, func(string)) (f
 	return func() {}, nil
 }
 
+func RegisterAllHIDInterfaceArrivalNotifications(func(string)) (func(), error) {
+	return func() {}, nil
+}
+
 func RegisterBluetoothLEInterfaceArrivalNotifications(func(string)) (func(), error) {
 	return func() {}, nil
 }

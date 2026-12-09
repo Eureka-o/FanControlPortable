@@ -10,12 +10,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/ghmirror"
 	"github.com/Eureka-o/FanControlPortable/internal/plugins"
 )
 
-const maxCatalogBytes = 4 << 20
+const (
+	maxCatalogBytes           = 4 << 20
+	catalogAuthoritativeGrace = 450 * time.Millisecond
+	catalogNonAuthGrace       = 2500 * time.Millisecond
+)
 
 var mirrorCandidateBuilder = ghmirror.BuildCandidates
 
@@ -49,7 +54,7 @@ func FetchCatalog(
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		return nil, fmt.Errorf("解析市场目录 JSON 失败: %w", err)
 	}
-	if catalog.SchemaVersion != 1 {
+	if catalog.SchemaVersion != 1 && catalog.SchemaVersion != 2 {
 		return nil, fmt.Errorf("不支持的市场目录版本: %d", catalog.SchemaVersion)
 	}
 
@@ -64,32 +69,28 @@ func FetchCatalog(
 		LatencyMs:      latencyMs,
 		UpdatedAt:      catalog.UpdatedAt,
 		Plugins:        make([]CatalogPluginView, 0, len(catalog.Plugins)),
+		Drivers:        make([]CatalogPluginView, 0, len(catalog.Drivers)),
 		Themes:         make([]CatalogThemeView, 0, len(catalog.Themes)),
 	}
 
-	for _, entry := range catalog.Plugins {
-		entry.DownloadURL = resolveCatalogPackageURL(localBaseDir, entry.DownloadURL)
-		item := CatalogPluginView{PluginEntry: entry}
-		compat, reason := evaluatePluginCompat(entry, platform, coreVersion)
-		item.Compatible = compat
-		item.Reason = reason
-
-		if existing, ok := installedPlugins[entry.ID]; ok {
-			item.InstalledVersion = existing.Version
-			item.PendingRestart = existing.PendingRestart
+	seenDrivers := make(map[string]bool)
+	for _, entry := range catalog.Drivers {
+		item := evaluateCatalogPluginEntry(entry, localBaseDir, platform, coreVersion, installedPlugins)
+		if item.Category == "" {
+			item.Category = plugins.CategoryDeviceDriver
 		}
+		view.Drivers = append(view.Drivers, item)
+		seenDrivers[item.ID] = true
+	}
 
-		switch {
-		case !compat:
-			item.InstallStatus = InstallStatusIncompatible
-		case item.InstalledVersion != "":
-			if compareSemver(entry.Version, item.InstalledVersion) > 0 {
-				item.InstallStatus = InstallStatusUpdateAvailable
-			} else {
-				item.InstallStatus = InstallStatusInstalled
+	for _, entry := range catalog.Plugins {
+		item := evaluateCatalogPluginEntry(entry, localBaseDir, platform, coreVersion, installedPlugins)
+		if isCatalogDeviceDriverEntry(item.PluginEntry) {
+			if !seenDrivers[item.ID] {
+				view.Drivers = append(view.Drivers, item)
+				seenDrivers[item.ID] = true
 			}
-		default:
-			item.InstallStatus = InstallStatusNotInstalled
+			continue
 		}
 		view.Plugins = append(view.Plugins, item)
 	}
@@ -130,33 +131,44 @@ func readCatalogBytes(ctx context.Context, rawLocation string, clientFactory HTT
 	if isRemoteURL(rawLocation) {
 		candidates := mirrorCandidateBuilder(rawLocation)
 		headers := map[string]string{
-			"Accept":     "application/json",
-			"User-Agent": "FanControl-Marketplace",
+			"Accept":        "application/json",
+			"Cache-Control": "no-cache",
+			"Pragma":        "no-cache",
+			"User-Agent":    "FanControl-Marketplace",
 		}
-		validate := func(data []byte) error {
+		score := func(cand ghmirror.Candidate, data []byte) (ghmirror.RaceScore, error) {
 			var probe Catalog
 			if err := json.Unmarshal(data, &probe); err != nil {
-				return fmt.Errorf("invalid catalog JSON: %w", err)
+				return ghmirror.RaceScore{}, fmt.Errorf("invalid catalog JSON: %w", err)
 			}
-			if probe.SchemaVersion != 1 {
-				return fmt.Errorf("unsupported catalog schemaVersion: %d", probe.SchemaVersion)
+			if probe.SchemaVersion != 1 && probe.SchemaVersion != 2 {
+				return ghmirror.RaceScore{}, fmt.Errorf("unsupported catalog schemaVersion: %d", probe.SchemaVersion)
 			}
-			return nil
+			return ghmirror.RaceScore{
+				Freshness:     parseCatalogUpdatedAt(probe.UpdatedAt),
+				Richness:      len(probe.Drivers) + len(probe.Plugins) + len(probe.Themes),
+				Authoritative: !isLongCacheCatalogCandidate(cand),
+			}, nil
 		}
 
-		var lastErr error
-		for _, bypassProxy := range []bool{false, true} {
-			client := resolveClient(clientFactory, bypassProxy)
-			data, winner, latencyMs, err := ghmirror.RaceGet(ctx, candidates, client, headers, maxCatalogBytes, validate)
-			if err == nil {
-				return data, winner.Label, latencyMs, nil
-			}
-			lastErr = err
-			if ctx.Err() != nil {
-				break
-			}
+		routes := ghmirror.BuildDownloadRoutes(
+			candidates,
+			resolveClient(clientFactory, false),
+			resolveClient(clientFactory, true),
+		)
+		data, winner, latencyMs, err := ghmirror.RaceGetBest(
+			ctx,
+			routes,
+			headers,
+			maxCatalogBytes,
+			catalogAuthoritativeGrace,
+			catalogNonAuthGrace,
+			score,
+		)
+		if err == nil {
+			return data, winner.Label, latencyMs, nil
 		}
-		return nil, "", 0, fmt.Errorf("获取市场目录失败: %w", lastErr)
+		return nil, "", 0, fmt.Errorf("获取市场目录失败: %w", err)
 	}
 
 	localPath := resolveLocalPath(rawLocation)
@@ -168,6 +180,24 @@ func readCatalogBytes(ctx context.Context, rawLocation string, clientFactory HTT
 		return nil, "", 0, fmt.Errorf("市场目录超过大小限制")
 	}
 	return data, "本地索引", 0, nil
+}
+
+func parseCatalogUpdatedAt(raw string) int64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02"} {
+		if ts, err := time.Parse(layout, trimmed); err == nil {
+			return ts.Unix()
+		}
+	}
+	return 0
+}
+
+func isLongCacheCatalogCandidate(cand ghmirror.Candidate) bool {
+	return strings.EqualFold(strings.TrimSpace(cand.Name), "jsdelivr") ||
+		strings.Contains(strings.ToLower(cand.URL), "cdn.jsdelivr.net")
 }
 
 func resolveClient(factory HTTPClientFactory, bypassProxy bool) *http.Client {
@@ -208,14 +238,58 @@ func resolveCatalogPackageURL(localBaseDir, rawDownloadURL string) string {
 	return filepath.Clean(filepath.Join(localBaseDir, resolved))
 }
 
+func isCatalogDeviceDriverEntry(entry PluginEntry) bool {
+	if strings.EqualFold(strings.TrimSpace(entry.Category), plugins.CategoryDeviceDriver) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(entry.Runtime), plugins.RuntimeLuaDriver) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(entry.Role), "primary-cooler")
+}
+
+func evaluateCatalogPluginEntry(
+	entry PluginEntry,
+	localBaseDir string,
+	platform string,
+	coreVersion string,
+	installedPlugins InstalledPluginMap,
+) CatalogPluginView {
+	entry.DownloadURL = resolveCatalogPackageURL(localBaseDir, entry.DownloadURL)
+	item := CatalogPluginView{PluginEntry: entry}
+	compat, reason := evaluatePluginCompat(entry, platform, coreVersion)
+	item.Compatible = compat
+	item.Reason = reason
+
+	if existing, ok := installedPlugins[entry.ID]; ok {
+		item.InstalledVersion = existing.Version
+		item.PendingRestart = existing.PendingRestart
+	}
+
+	switch {
+	case !compat:
+		item.InstallStatus = InstallStatusIncompatible
+	case item.InstalledVersion != "":
+		if compareSemver(entry.Version, item.InstalledVersion) > 0 {
+			item.InstallStatus = InstallStatusUpdateAvailable
+		} else {
+			item.InstallStatus = InstallStatusInstalled
+		}
+	default:
+		item.InstallStatus = InstallStatusNotInstalled
+	}
+	return item
+}
+
 func evaluatePluginCompat(entry PluginEntry, platform, coreVersion string) (bool, string) {
-	if entry.Platform != "" && entry.Platform != platform {
+	allowAny := entry.Runtime == plugins.RuntimeFrontendOnly || entry.Runtime == plugins.RuntimeLuaDriver
+	if entry.Platform != "" && entry.Platform != platform && !(allowAny && strings.EqualFold(entry.Platform, plugins.PlatformAny)) {
 		return false, fmt.Sprintf("平台不匹配（需要 %s）", entry.Platform)
 	}
 	if entry.ProtocolVersion != plugins.SupportedProtocolVersion {
 		return false, fmt.Sprintf("协议版本不兼容（需要 v%d）", entry.ProtocolVersion)
 	}
-	if entry.HostAPIVersion != 0 && entry.HostAPIVersion != plugins.SupportedHostAPIVersion {
+	if entry.HostAPIVersion != 0 && (entry.HostAPIVersion < plugins.SupportedHostAPIVersion || entry.HostAPIVersion > plugins.MaxSupportedHostAPIVersion) {
 		return false, fmt.Sprintf("宿主接口版本不兼容（v%d）", entry.HostAPIVersion)
 	}
 	if entry.MinCoreVersion != "" && compareSemver(normalizedCoreVersion(coreVersion), entry.MinCoreVersion) < 0 {

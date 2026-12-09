@@ -15,18 +15,22 @@ import (
 
 // Manager owns built-in plugins plus external sidecar & in-process DLL plugins.
 type Manager struct {
-	logger      types.Logger
-	plugins     []Plugin
-	observers   []FanDataObserver
-	external    []PluginInfo
-	manifests   map[string]Manifest
-	sidecars    map[string]*SidecarRunner
-	inprocs     map[string]*InprocRunner
-	pendingRst  map[string]bool
-	pluginsDir  string
-	configDir   string
-	coreVersion string
-	devDirs     []string
+	logger               types.Logger
+	plugins              []Plugin
+	observers            []FanDataObserver
+	external             []PluginInfo
+	manifests            map[string]Manifest
+	instanceVersions     map[string]uint64
+	reloadLocks          map[string]*sync.Mutex
+	sidecars             map[string]*SidecarRunner
+	inprocs              map[string]*InprocRunner
+	pendingRst           map[string]bool
+	pluginsDir           string
+	configDir            string
+	coreVersion          string
+	devDirs              []string
+	excludeDeviceDrivers bool
+	onlyDeviceDrivers    bool
 
 	onEvent        func(pluginID, event string, payload json.RawMessage)
 	onSnapshotDiff func()
@@ -38,11 +42,219 @@ type Manager struct {
 
 func NewManager(logger types.Logger) *Manager {
 	return &Manager{
-		logger:     logger,
-		manifests:  make(map[string]Manifest),
-		sidecars:   make(map[string]*SidecarRunner),
-		inprocs:    make(map[string]*InprocRunner),
-		pendingRst: make(map[string]bool),
+		logger:           logger,
+		manifests:        make(map[string]Manifest),
+		instanceVersions: make(map[string]uint64),
+		reloadLocks:      make(map[string]*sync.Mutex),
+		sidecars:         make(map[string]*SidecarRunner),
+		inprocs:          make(map[string]*InprocRunner),
+		pendingRst:       make(map[string]bool),
+	}
+}
+
+// SetExcludeDeviceDrivers configures this manager to ignore device-driver packages (used for functional plugins/).
+func (m *Manager) SetExcludeDeviceDrivers(exclude bool) {
+	if m == nil {
+		return
+	}
+	m.mutex.Lock()
+	m.excludeDeviceDrivers = exclude
+	m.mutex.Unlock()
+}
+
+// SetOnlyDeviceDrivers configures this manager to only load device-driver packages (used for drivers/).
+func (m *Manager) SetOnlyDeviceDrivers(only bool) {
+	if m == nil {
+		return
+	}
+	m.mutex.Lock()
+	m.onlyDeviceDrivers = only
+	m.mutex.Unlock()
+}
+
+// ExternalDriverRecord pairs a discovered external sidecar device driver with its manifest and instance version.
+type ExternalDriverRecord struct {
+	Info            PluginInfo
+	Manifest        Manifest
+	InstanceVersion uint64
+}
+
+func (m *Manager) pluginReloadMutex(pluginID string) *sync.Mutex {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if m.reloadLocks == nil {
+		m.reloadLocks = make(map[string]*sync.Mutex)
+	}
+	mu := m.reloadLocks[pluginID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		m.reloadLocks[pluginID] = mu
+	}
+	return mu
+}
+
+// ReloadExternalPlugin executes a serialized per-plugin hot-reload transaction:
+//  1. Acquires per-plugin reload lock.
+//  2. Invokes revokeActive (so CoreApp detaches any active DeviceOwnershipArbiter session).
+//  3. Stops & removes any running sidecar runner for pluginID.
+//  4. Executes swapFn (install/update/uninstall filesystem swap).
+//  5. Refreshes manifests and bumps instanceVersion for pluginID.
+func (m *Manager) ReloadExternalPlugin(pluginID string, revokeActive func(id string), swapFn func() error) error {
+	if m == nil {
+		return fmt.Errorf("插件管理器未初始化")
+	}
+	id := strings.TrimSpace(pluginID)
+	if id == "" {
+		return fmt.Errorf("插件 ID 不能为空")
+	}
+	plMu := m.pluginReloadMutex(id)
+	plMu.Lock()
+	defer plMu.Unlock()
+
+	if revokeActive != nil {
+		revokeActive(id)
+	}
+
+	m.mutex.Lock()
+	oldSidecar := m.sidecars[id]
+	delete(m.sidecars, id)
+	m.mutex.Unlock()
+	if oldSidecar != nil {
+		_ = oldSidecar.Stop()
+	}
+
+	if swapFn != nil {
+		if err := swapFn(); err != nil {
+			m.RefreshExternal()
+			return err
+		}
+	}
+
+	m.RefreshExternal()
+	m.mutex.Lock()
+	if m.instanceVersions == nil {
+		m.instanceVersions = make(map[string]uint64)
+	}
+	m.instanceVersions[id]++
+	m.mutex.Unlock()
+	return nil
+}
+
+// GetExternalManifest returns the validated manifest, PluginInfo, and current InstanceVersion for pluginID.
+func (m *Manager) GetExternalManifest(pluginID string) (Manifest, PluginInfo, uint64, bool) {
+	if m == nil {
+		return Manifest{}, PluginInfo{}, 0, false
+	}
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	manifest, ok := m.manifests[pluginID]
+	if !ok {
+		return Manifest{}, PluginInfo{}, 0, false
+	}
+	var info PluginInfo
+	for _, item := range m.external {
+		if item.ID == pluginID {
+			info = item
+			break
+		}
+	}
+	ver := m.instanceVersions[pluginID]
+	if ver == 0 {
+		ver = 1
+	}
+	info.InstanceVersion = ver
+	return manifest, info, ver, true
+}
+
+// ListExternalDrivers returns all discovered external device drivers (lua-driver and sidecar),
+// filtered by enabledByID when non-nil.
+func (m *Manager) ListExternalDrivers(enabledByID map[string]bool) []ExternalDriverRecord {
+	if m == nil {
+		return nil
+	}
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	out := make([]ExternalDriverRecord, 0)
+	for _, info := range m.external {
+		if info.Category != CategoryDeviceDriver || (info.Runtime != RuntimeLuaDriver && info.Runtime != RuntimeSidecar) {
+			continue
+		}
+		if enabledByID != nil {
+			if enabled, configured := enabledByID[info.ID]; configured && !enabled {
+				continue
+			}
+		}
+		manifest, ok := m.manifests[info.ID]
+		if !ok && info.Supported {
+			continue
+		}
+		ver := m.instanceVersions[info.ID]
+		if ver == 0 {
+			ver = 1
+		}
+		cpInfo := info
+		cpInfo.InstanceVersion = ver
+		out = append(out, ExternalDriverRecord{
+			Info:            cpInfo,
+			Manifest:        manifest,
+			InstanceVersion: ver,
+		})
+	}
+	return out
+}
+
+// EnsureExternalSidecarRunner starts (if needed) and returns the SidecarRunner for an external driver package.
+func (m *Manager) EnsureExternalSidecarRunner(pluginID string) (*SidecarRunner, error) {
+	if m == nil {
+		return nil, fmt.Errorf("驱动管理器未初始化")
+	}
+	id := strings.TrimSpace(pluginID)
+	m.mutex.Lock()
+	if runner := m.sidecars[id]; runner != nil {
+		m.mutex.Unlock()
+		return runner, nil
+	}
+	manifest, ok := m.manifests[id]
+	var target *PluginInfo
+	for i := range m.external {
+		if m.external[i].ID == id {
+			cp := m.external[i]
+			target = &cp
+			break
+		}
+	}
+	m.mutex.Unlock()
+	if !ok || target == nil || !target.Supported || manifest.Runtime != RuntimeSidecar {
+		return nil, fmt.Errorf("未找到可用的外部侧车驱动: %s", id)
+	}
+	if err := m.startSidecar(*target, manifest); err != nil {
+		return nil, err
+	}
+	m.mutex.Lock()
+	runner := m.sidecars[id]
+	m.mutex.Unlock()
+	if runner == nil {
+		return nil, fmt.Errorf("外部侧车驱动未就绪: %s", id)
+	}
+	return runner, nil
+}
+
+// StopExternalSidecarRunner terminates an idle external sidecar driver process immediately
+// so disconnected or uninstalled drivers do not keep background processes or file locks alive.
+func (m *Manager) StopExternalSidecarRunner(pluginID string) {
+	if m == nil {
+		return
+	}
+	id := strings.TrimSpace(pluginID)
+	if id == "" {
+		return
+	}
+	m.mutex.Lock()
+	runner := m.sidecars[id]
+	delete(m.sidecars, id)
+	m.mutex.Unlock()
+	if runner != nil {
+		_ = runner.Stop()
 	}
 }
 
@@ -120,15 +332,63 @@ func (m *Manager) RefreshExternal() []PluginInfo {
 	dir := m.pluginsDir
 	devDirs := append([]string(nil), m.devDirs...)
 	coreVersion := m.coreVersion
+	excludeDrivers := m.excludeDeviceDrivers
+	onlyDrivers := m.onlyDeviceDrivers
 	m.mutex.Unlock()
 
-	discovered, manifests := DiscoverExternalWithDev(dir, devDirs, CurrentPlatform(), coreVersion)
+	rawDiscovered, rawManifests := DiscoverExternalWithDev(dir, devDirs, CurrentPlatform(), coreVersion)
+	discovered := make([]PluginInfo, 0, len(rawDiscovered))
+	manifests := make(map[string]Manifest, len(rawManifests))
+	for _, item := range rawDiscovered {
+		isDriver := item.Category == CategoryDeviceDriver || item.Driver != nil
+		if excludeDrivers && isDriver {
+			continue
+		}
+		if onlyDrivers && !isDriver {
+			continue
+		}
+		discovered = append(discovered, item)
+		if man, ok := rawManifests[item.ID]; ok {
+			manifests[item.ID] = man
+		}
+	}
 
 	m.mutex.Lock()
+	if m.instanceVersions == nil {
+		m.instanceVersions = make(map[string]uint64)
+	}
+	var staleSidecars []*SidecarRunner
+	for id, newManifest := range manifests {
+		oldManifest, existed := m.manifests[id]
+		if !existed || oldManifest.Version != newManifest.Version || oldManifest.Backend != newManifest.Backend || oldManifest.Entry != newManifest.Entry {
+			m.instanceVersions[id]++
+			if runner, ok := m.sidecars[id]; ok {
+				staleSidecars = append(staleSidecars, runner)
+				delete(m.sidecars, id)
+			}
+		} else if m.instanceVersions[id] == 0 {
+			m.instanceVersions[id] = 1
+		}
+	}
+	for id, runner := range m.sidecars {
+		if _, stillExists := manifests[id]; !stillExists {
+			staleSidecars = append(staleSidecars, runner)
+			delete(m.sidecars, id)
+		}
+	}
 	m.external = discovered
 	m.manifests = manifests
-	cloned := clonePluginInfoSlice(discovered)
+	for i := range m.external {
+		if ver := m.instanceVersions[m.external[i].ID]; ver > 0 {
+			m.external[i].InstanceVersion = ver
+		}
+	}
+	cloned := clonePluginInfoSlice(m.external)
 	m.mutex.Unlock()
+
+	for _, runner := range staleSidecars {
+		_ = runner.Stop()
+	}
 	return cloned
 }
 
@@ -181,7 +441,15 @@ func (m *Manager) startSidecar(info PluginInfo, manifest Manifest) error {
 	m.mutex.Unlock()
 
 	if existing != nil {
-		return existing.Start()
+		if existing.opts.Manifest.Version == manifest.Version && existing.opts.PluginDir == info.Path && existing.opts.Manifest.Backend == manifest.Backend {
+			return existing.Start()
+		}
+		_ = existing.Stop()
+		m.mutex.Lock()
+		if m.sidecars[info.ID] == existing {
+			delete(m.sidecars, info.ID)
+		}
+		m.mutex.Unlock()
 	}
 
 	dataDir, _ := PluginDataDir(configDir, info.ID)
@@ -811,15 +1079,23 @@ func (m *Manager) PublishFanData(fanData *types.FanData) {
 	}
 
 	if fanData != nil {
-		isPct := types.NormalizeFanSpeedUnit(fanData.SpeedUnit) == types.FanSpeedUnitPercent
+		displayUnit := types.NormalizeFanSpeedUnit(fanData.SpeedUnit)
+		displayRPM := uint32(fanData.CurrentRPM)
+		if strings.EqualFold(strings.TrimSpace(fanData.TelemetryUnit), types.FanSpeedUnitRPM) || fanData.PhysicalRPMValid {
+			displayUnit = types.FanSpeedUnitRPM
+			if fanData.PhysicalRPMValid && fanData.PhysicalRPM >= 0 {
+				displayRPM = uint32(fanData.PhysicalRPM)
+			}
+		}
+		isPct := displayUnit == types.FanSpeedUnitPercent
 		for _, r := range inprocs {
-			r.OnFanData(uint32(fanData.CurrentRPM), isPct, true)
+			r.OnFanData(displayRPM, isPct, true)
 		}
 		if len(sidecarTargets) > 0 {
 			payload := map[string]any{
 				"connected": true,
-				"rpm":       fanData.CurrentRPM,
-				"speedUnit": types.NormalizeFanSpeedUnit(fanData.SpeedUnit),
+				"rpm":       displayRPM,
+				"speedUnit": displayUnit,
 			}
 			for _, r := range sidecarTargets {
 				_ = r.SendHostEvent("fan-data", payload)

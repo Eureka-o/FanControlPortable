@@ -72,8 +72,32 @@
     }
   },
   "advancedDevices": {
-    "title": "Supported devices",
-    "subtitle": "Manage WiFi/virtual serial compatibility devices and user BLE/HID native profiles. BLE/HID profiles are auto-traversed by native connect and are not manually enabled here.",
+    "title": "Device management",
+    "subtitle": "View and manage built-in & external device drivers, compatibility connections, and DIY protocols.",
+    "tabs": {
+      "myDevices": "My devices",
+      "discover": "Get more devices",
+      "diy": "DIY & protocol debug"
+    },
+    "filters": {
+      "all": "All ({{count}})",
+      "native": "Native ({{count}})",
+      "compat": "Compat & DIY ({{count}})"
+    },
+    "searchPlaceholder": "Search devices by name, transport, or vendor...",
+    "hardwareRecommendation": {
+      "installNow": "Install now",
+      "title": "Unsupported device detected: {{device}}",
+      "description": "Download the matching device driver online or import a local .zip driver package.",
+      "action": "Get driver"
+    },
+    "driversStore": {
+      "title": "Device Driver Catalog",
+      "description": "Core built-in devices (FlyDigi, BlackShark) work out of the box. Download HKC and other external device drivers here on demand.",
+      "searchPlaceholder": "Search device drivers by name, transport, or description...",
+      "empty": "No downloadable external device drivers are listed yet. Built-in native devices work out of the box, or import a local .zip driver package.",
+      "localDirHint": "External device drivers are stored in drivers/, isolated from functional plugins."
+    },
     "gate": {
       "title": "Advanced device area",
       "description": "This page is for supported-device records, DIY controllers, and raw protocol testing. Wrong commands or mismatched interfaces may cause device errors.",
@@ -98,9 +122,20 @@
       "scanBle": "Scan BLE",
       "probeGatt": "Probe GATT",
       "applyGatt": "Apply GATT",
-      "addCustomCommand": "Add command"
+      "addCustomCommand": "Add command",
+      "importDriverZip": "Import driver (.zip)",
+      "manageDriver": "Manage",
+      "uninstallDriver": "Uninstall",
+      "connectDriver": "Switch & connect",
+      "switchNow": "Switch now",
+      "openDriversFolder": "Open drivers folder"
     },
     "sections": {
+      "nativeDevices": "Native devices & drivers",
+      "nativeDevicesHint": "Built-in official devices and installed external drivers. Detected automatically when plugged in.",
+      "emptyNative": "No matching native devices or drivers.",
+      "compatDevices": "Compatibility & custom devices",
+      "compatDevicesHint": "WiFi and virtual serial devices can be enabled here; user custom devices can be edited, exported, or deleted.",
       "supported": "Device template library",
       "supportedHint": "Built-in templates are read-only baselines for packets, speed mapping, parsers, and transport defaults.",
       "user": "User-entered devices",
@@ -121,7 +156,14 @@
     },
     "status": {
       "active": "Active",
+      "connected": "Connected",
+      "connectedBadge": "Connected · {{device}}",
+      "disconnected": "Not connected",
+      "autoReady": "Auto-detect",
+      "disabled": "Disabled",
       "builtin": "Built-in device",
+      "builtinDriver": "Built-in driver",
+      "externalDriver": "External driver",
       "template": "Template",
       "user": "User",
       "working": "Applying device changes...",
@@ -138,6 +180,7 @@
       "brightness": "Brightness",
       "powerOnStart": "Power-on start",
       "smartStartStop": "Smart start/stop",
+      "shutdownDelay": "Shutdown delay",
       "screen": "Screen",
       "none": "No capability flags"
     },
@@ -257,7 +300,10 @@
       "deleteTitle": "Delete device",
       "deleteDescription": "This only removes the saved user device from FanControl. Built-in templates are not changed.",
       "deleteWarning": "If this device is enabled, FanControl will switch to another device for the same connection type when possible.",
-      "deleteAction": "Delete device"
+      "deleteAction": "Delete device",
+      "uninstallDriverTitle": "Uninstall driver \"{{name}}\"",
+      "uninstallDriverDescription": "Uninstalling detaches any active device controlled by this driver and removes its local files without restarting.",
+      "removeDriverDataOption": "Also remove saved settings for this driver"
     },
     "validation": {
       "nameRequired": "Enter a device name first.",
@@ -347,7 +393,17 @@
       "importFileFailed": "Failed to read device file: {{error}}",
       "debugSent": "Debug command sent",
       "debugFailed": "Debug command failed: {{error}}",
-      "nativeAutoManaged": "Native BLE/HID devices are auto-traversed when connecting and do not need enabling in Advanced Devices."
+      "nativeAutoManaged": "Native BLE/HID devices are auto-traversed when connecting and do not need enabling in Advanced Devices.",
+      "driverEnabled": "Device driver enabled",
+      "driverDisabled": "Device driver disabled",
+      "driverToggleFailed": "Failed to toggle device driver: {{error}}",
+      "driverInstalled": "Device driver {{name}} installed and enabled",
+      "driverInstalledBusy": "Installed {{name}} driver; keeping current active cooler uninterrupted",
+      "driverConnected": "Switched to selected device driver",
+      "driverConnectFailed": "Failed to switch device driver: {{error}}",
+      "driverInstallFailed": "Failed to install device driver: {{error}}",
+      "driverUninstalled": "Device driver {{name}} uninstalled",
+      "driverUninstallFailed": "Failed to uninstall device driver: {{error}}"
     }
   },
   "store": {
@@ -491,6 +547,18 @@
       "description": "Connect a device to search for available hardware.",
       "titleWithDevice": "{{name}} is not connected",
       "descriptionWithDevice": "{{name}} is the enabled device. Check its connection type and address, then connect."
+    },
+    "hardwareDiscovery": {
+      "title": "Device detected: {{name}}",
+      "description": "Install this lightweight external device driver (script-only, no restart) to connect and control fan speed automatically.",
+      "installAndConnect": "Install & connect",
+      "installing": "Installing...",
+      "importOffline": "Import offline zip",
+      "openDeviceManagement": "Devices",
+      "dismiss": "Dismiss",
+      "browseMoreDevices": "Get more device drivers",
+      "installSuccess": "Installed {{name}} driver and connecting",
+      "installFailed": "Failed to install driver: {{error}}"
     },
     "monitorOnly": {
       "entryTitle": "Don't need to connect a device?",
@@ -834,6 +902,7 @@
     },
     "hints": {
       "dragPoint": "Click or drag curve points to adjust speed",
+      "driverStartupFloor": "0% stop · active ≥ {{minActive}}%",
       "curveLegend": "Solid: base · Dashed: learned"
     },
     "editor": {
@@ -1138,6 +1207,7 @@
       "customSpeedDescription": "Fixed speed for the current device in special scenarios",
       "customSpeedWarning": "Custom speed disables smart temperature control",
       "customSpeedRangeHint": "Manual speed range is {{min}} to {{max}}. Adjust carefully for the cooling load.",
+      "driverStartupFloorHint": "0% stops the fan; active spin starts at {{minActive}}%–100% (non-zero targets below {{minActive}}% clamp to {{minActive}}%).",
       "customSpeedInvalid": "Enter a speed between {{min}} and {{max}}.",
       "toasts": {
         "profileSwitched": "Temperature curve switched",
@@ -1205,7 +1275,10 @@
       "wifiSmartStartStopStandbySpeed": "Standby speed",
       "wifiSmartStartStopStandbySpeedDescription": "The firmware uses this speed after the PC heartbeat times out. 1% is recommended.",
       "betaBadge": "Beta",
-      "contextRefreshing": "Matching device settings for {{device}}..."
+      "contextRefreshing": "Matching device settings for {{device}}...",
+      "pluginDriverSettingsTitle": "{{device}} Driver Settings",
+      "stallAlertTitle": "Cooler may be in deep-stop lock",
+      "stallAlertDescription": "Target speed was sent but measured RPM stays at 0. Smart learning is paused; press the physical power button on the cooler to wake it."
     },
     "legionFnQ": {
       "sectionTitle": "Legion Fn+Q integration",
@@ -1302,12 +1375,17 @@
       "pendingRestartToast": "Change staged; restart Core service to apply.",
       "restartCoreNow": "Restart Core Now",
       "settingsSaved": "Plugin settings saved",
+      "settingsSavedAsDefault": "Saved as default settings (applied when the device connects)",
+      "settingsAppliedToDevice": "Settings saved and applied to active device",
       "saveSettingsButton": "Save",
       "logsTitle": "{{name}} Logs",
       "logsEmpty": "No logs captured yet",
       "uninstallDialogTitle": "Uninstall {{name}}",
       "uninstallInprocHint": "In-process plugins are loaded inside Core. Files will be removed automatically on next Core restart.",
       "uninstallSidecarHint": "This will stop the plugin and remove its installation directory immediately.",
+      "uninstallScriptDriverHint": "This will cleanly detach the device and remove the driver script immediately without restarting.",
+      "hardwareRecommendationTitle": "Connected hardware detected: {{device}}",
+      "hardwareRecommendationDescription": "Install its driver plugin from the Plugin Store for instant hot-loading, or import a local .zip package.",
       "removeDataOption": "Also delete saved configuration and plugin data",
       "uninstallSuccess": "Uninstalled {{name}}",
       "host": {

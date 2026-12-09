@@ -208,6 +208,17 @@ const (
 	// ReqDeleteScreenHistory 删除本机缓存里的一张历史图片（直接删文件，不进回收站）。
 	ReqDeleteScreenHistory RequestType = "DeleteScreenHistory"
 
+	// 设备驱动管理相关（与功能插件隔离）
+	ReqGetDeviceDrivers             RequestType = "GetDeviceDrivers"
+	ReqSetDeviceDriverEnabled       RequestType = "SetDeviceDriverEnabled"
+	ReqGetActiveDeviceDriver        RequestType = "GetActiveDeviceDriver"
+	ReqSaveDeviceDriverSettings     RequestType = "SaveDeviceDriverSettings"
+	ReqGetHardwareRecommendations   RequestType = "GetHardwareRecommendations"
+	ReqSyncHardwareFingerprints     RequestType = "SyncHardwareFingerprints"
+	ReqPrepareDeviceDriverHotReload RequestType = "PrepareDeviceDriverHotReload"
+	ReqFinishDeviceDriverHotReload  RequestType = "FinishDeviceDriverHotReload"
+	ReqConnectDeviceDriver          RequestType = "ConnectDeviceDriver"
+
 	// 插件与扩展相关
 	ReqGetPlugins               RequestType = "GetPlugins"
 	ReqRefreshPlugins           RequestType = "RefreshPlugins"
@@ -219,6 +230,8 @@ const (
 	ReqGetPluginLogs            RequestType = "GetPluginLogs"
 	ReqSetPluginDevPaths        RequestType = "SetPluginDevPaths"
 	ReqMarkPluginPendingRestart RequestType = "MarkPluginPendingRestart"
+	ReqPreparePluginHotReload   RequestType = "PreparePluginHotReload"
+	ReqFinishPluginHotReload    RequestType = "FinishPluginHotReload"
 
 	// 系统相关
 	ReqPing              RequestType = "Ping"
@@ -1550,6 +1563,41 @@ type InvokePluginParams struct {
 type SavePluginSettingsParams struct {
 	PluginID string         `json:"pluginId"`
 	Settings map[string]any `json:"settings"`
+}
+
+type FinishPluginHotReloadParams struct {
+	PluginID string `json:"pluginId"`
+}
+
+type DeviceDriverIDParams struct {
+	DriverID string `json:"driverId"`
+}
+
+type SetDeviceDriverEnabledParams struct {
+	DriverID string `json:"driverId"`
+	Enabled  bool   `json:"enabled"`
+}
+
+type SaveDeviceDriverSettingsParams struct {
+	DriverID        string         `json:"driverId"`
+	Endpoint        string         `json:"endpoint,omitempty"`
+	InstanceVersion uint64         `json:"instanceVersion,omitempty"`
+	Settings        map[string]any `json:"settings"`
+}
+
+type SaveDeviceDriverSettingsResult struct {
+	Saved                 bool `json:"saved"`
+	AppliedToActiveDevice bool `json:"appliedToActiveDevice"`
+}
+
+type FinishDeviceDriverHotReloadParams struct {
+	DriverID      string `json:"driverId"`
+	AutoEnable    bool   `json:"autoEnable,omitempty"`
+	PreemptIfBusy bool   `json:"preemptIfBusy,omitempty"`
+}
+
+type SyncHardwareFingerprintsParams struct {
+	Entries json.RawMessage `json:"entries"`
 }
 
 type SetPluginDevPathsParams struct {

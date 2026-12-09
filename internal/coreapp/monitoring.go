@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/bridge"
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
 	"github.com/Eureka-o/FanControlPortable/internal/powernotify"
 	"github.com/Eureka-o/FanControlPortable/internal/smartcontrol"
@@ -112,14 +113,24 @@ func rampTemperatureSafetyFallbackTarget(target, previousTarget, rampUpLimit, ra
 	return smartcontrol.ApplyRampLimit(target, previousTarget, rampUpLimit, rampDownLimit)
 }
 
+func isCrossUnitTelemetry(fanData *types.FanData) bool {
+	return fanData != nil &&
+		fanData.ControlUnit != "" &&
+		fanData.TelemetryUnit != "" &&
+		types.NormalizeFanSpeedUnit(fanData.ControlUnit) != types.NormalizeFanSpeedUnit(fanData.TelemetryUnit)
+}
+
 func fanDataTargetForControlUnit(fanData *types.FanData, unit string) int {
 	if fanData == nil || types.NormalizeFanSpeedUnit(fanData.SpeedUnit) != types.NormalizeFanSpeedUnit(unit) {
 		return -1
 	}
+	if types.IsPercentSpeedUnit(unit) && fanData.TargetPercentTicks > 0 {
+		return types.ClampPercentTicks(fanData.TargetPercentTicks)
+	}
 	if fanData.TargetRPM > 0 {
 		return fanDataSpeedForControlUnit(int(fanData.TargetRPM), unit)
 	}
-	if fanData.CurrentRPM > 0 {
+	if !isCrossUnitTelemetry(fanData) && fanData.CurrentRPM > 0 {
 		return fanDataSpeedForControlUnit(int(fanData.CurrentRPM), unit)
 	}
 	return -1
@@ -613,6 +624,9 @@ func (a *CoreApp) startTemperatureMonitoring() {
 			a.syncBlackSharkCoolingSourceForMax(cfg, temp.CPUTemp, temp.GPUTemp)
 
 			fanData := a.deviceManager.GetCurrentFanData()
+			if pluginSt := a.activePluginSession(); pluginSt != nil && pluginSt.lastFanData != nil {
+				fanData = pluginSt.lastFanData
+			}
 			historyPoint, recorded := a.tempHistory.Add(temp, fanData)
 			if a.pluginManager != nil {
 				a.pluginManager.PublishSystemTelemetry(&temp)
@@ -696,6 +710,7 @@ func (a *CoreApp) startTemperatureMonitoring() {
 				target = rampTemperatureSafetyFallbackTarget(target, lastTargetRPM, smartCfg.RampUpLimit, smartCfg.RampDownLimit)
 				if target > 0 {
 					// 安全回退是"重要写入"：先作废还排着队的例行目标，否则那条旧目标随后会把安全值盖掉。
+					a.arbiterWrite().BumpControlEpoch()
 					a.deviceManager.CancelPendingSpeedPush()
 					// 必须按固定形态下发（`false`）：变频形态下主机不下发转速，回退会被静默吞掉并假报成功。
 					writeSucceeded := a.setTargetSpeedWithMode(target, speedUnit, false)
@@ -819,7 +834,8 @@ func (a *CoreApp) startTemperatureMonitoring() {
 
 				actualSpeed := 0
 				actualSpeedValid := false
-				if fanData != nil && fanData.CurrentRPM > 0 {
+				crossUnitTelemetry := isCrossUnitTelemetry(fanData)
+				if !crossUnitTelemetry && fanData != nil && fanData.CurrentRPM > 0 {
 					actualSpeed = fanDataSpeedForControlUnit(int(fanData.CurrentRPM), speedUnit)
 					actualSpeedValid = true
 				}
@@ -870,6 +886,10 @@ func (a *CoreApp) startTemperatureMonitoring() {
 				if targetLimited {
 					a.logInfo("智能控温目标受飞智当前供电/挡位上限限制: %dRPM -> %dRPM", requestedTargetRPM, targetRPM)
 				}
+				// Enforce hardware startup floor for active drivers (e.g. HKC F50 Pro: 0=stop, 200=20% min spin).
+				if minActive := a.activeDriverMinActiveTarget(); minActive > 0 && targetRPM > 0 && targetRPM < minActive {
+					targetRPM = minActive
+				}
 				decision.NoiseAdjustment = requestedTargetRPM - rawAxisNoiseTarget
 				decision.HardwareAdjustment = targetRPM - requestedTargetRPM
 				decision.FinalTarget = targetRPM
@@ -877,8 +897,43 @@ func (a *CoreApp) startTemperatureMonitoring() {
 				if actualSpeedValid {
 					observedRPM = actualSpeed
 				}
+				// 深停/零转检测：物理 RPM 与目标控制域分离；预期运转却读到新鲜 0 RPM 时 0ms 立即冻结学习。
+				physicalRPM := 0
+				physicalRPMValid := false
+				if fanData != nil {
+					if fanData.PhysicalRPMValid {
+						physicalRPM = fanData.PhysicalRPM
+						physicalRPMValid = true
+					} else if types.IsRPMSpeedUnit(speedUnit) {
+						physicalRPM = int(fanData.CurrentRPM)
+						physicalRPMValid = true
+					}
+				}
+				stallStatus := a.stallDetector.Evaluate(driver.StallInput{
+					Now:                 now,
+					Generation:          a.activeConnectionGeneration(),
+					HasTarget:           targetRPM >= 0,
+					TargetValue:         targetRPM,
+					MinActiveTarget:     a.activeDriverMinActiveTarget(),
+					PhysicalRPM:         physicalRPM,
+					TelemetryFresh:      physicalRPMValid,
+					TelemetryValid:      physicalRPMValid,
+					HostControlled:      a.activeDriverHostControlsSpeed(),
+					StallDetectDuration: a.activeDriverStallDetectDuration(),
+				})
+				if stallStatus.ResetLearningWindow && steadyObserver != nil {
+					steadyObserver.Reset()
+				}
+				if pluginSt := a.activePluginSession(); pluginSt != nil {
+					a.handleStallAlertTransition(stallStatus, pluginSt.displayName)
+				} else {
+					a.handleStallAlertTransition(stallStatus, "")
+				}
+
+				supportsZeroTarget := a.activeDriverSupportsZeroTarget()
+				targetValid := targetRPM > 0 || (supportsZeroTarget && targetRPM == 0)
 				forceSend := false
-				if targetRPM > 0 {
+				if targetValid {
 					forceSend = a.forceNextAutoTarget.Swap(false)
 				}
 				// 黑鲨主机侧调速：方向去抖（状态声明见 blackSharkHostDebounceSign）。
@@ -897,10 +952,10 @@ func (a *CoreApp) startTemperatureMonitoring() {
 					}
 				}
 				noiseLeaseActive := a.noiseDiagnosticLeaseActive()
-				shouldWrite := targetRPM > 0 && !noiseLeaseActive && !blackSharkHostDebounce && (forceSend || shouldSendTargetSpeed(targetRPM, prevTargetRPM, smartCfg.MinRPMChange, fanData, speedUnit))
+				shouldWrite := targetValid && !noiseLeaseActive && !blackSharkHostDebounce && (forceSend || shouldSendTargetSpeedWithZero(targetRPM, prevTargetRPM, smartCfg.MinRPMChange, fanData, speedUnit, supportsZeroTarget))
 				gateReason := "minimum-change"
 				switch {
-				case targetRPM <= 0:
+				case !targetValid:
 					gateReason = "no-target"
 				case noiseLeaseActive:
 					gateReason = "noise-diagnostic-active"
@@ -932,22 +987,40 @@ func (a *CoreApp) startTemperatureMonitoring() {
 					writeDeviceType := a.deviceManager.GetDeviceType()
 					writeDecisionTS := decision.Timestamp
 					writeAt := now
-					// 所有设备统一走异步队列合并下发：只保留最新目标并串行写入，
-					// 避免设备 I/O 卡住主温度采集与遥测上报线程。
-					a.deviceManager.PushSpeedAsync(
-						func() bool { return a.setTargetSpeed(writeTarget, writeUnit) },
-						func(ok bool) {
-							a.updateSmartControlDecisionWriteResult(writeDecisionTS, ok)
-							if ok {
-								if writeDeviceType == types.DeviceTransportWiFi {
+					writeGen := a.syncWriteArbiterGenerationIfOpen()
+					writeEpoch := a.arbiterWrite().ControlEpoch()
+					// 统一经由 ControlWriteArbiter 合并队列下发（替代 PushSpeedAsync）：
+					// 区分 written / skipped / coalesced / cancelled / sealed / failed，
+					// 仅真实写失败才置位 autoPushFailed，避免被合并或切模式作废误报失败。
+					a.arbiterWrite().Submit(driver.WriteTask{
+						Priority:          driver.PrioritySmartControl,
+						Generation:        writeGen,
+						ControlEpoch:      writeEpoch,
+						Intent:            "smart-control",
+						CoalesceKey:       "smart-control",
+						HasTarget:         true,
+						TargetValue:       writeTarget,
+						TargetUnit:        writeUnit,
+						KeepaliveInterval: a.activeDriverKeepaliveInterval(),
+						Execute: func(execCtx context.Context) (driver.WriteOutcome, error) {
+							return a.executeTargetSpeedWrite(execCtx, writeTarget, writeUnit, true)
+						},
+						OnDone: func(res driver.WriteResult) {
+							switch res.Outcome {
+							case driver.OutcomeWritten, driver.OutcomeSkipped:
+								a.updateSmartControlDecisionWriteResult(writeDecisionTS, true)
+								if res.Outcome == driver.OutcomeWritten && writeDeviceType == types.DeviceTransportWiFi {
 									lastAsyncWiFiWriteUnixNano.Store(writeAt.UnixNano())
 								}
-								return
+							case driver.OutcomeCoalesced, driver.OutcomeCancelled, driver.OutcomeSealed:
+								// 被更新目标合并、世代/模式切换作废或电源封口均非硬件故障。
+							case driver.OutcomeFailed:
+								a.updateSmartControlDecisionWriteResult(writeDecisionTS, false)
+								a.autoPushFailed.Store(true)
+								a.logError("智能控温速度下发失败，将在下个周期重试: %d%s", displaySpeedForLog(writeTarget, writeUnit), types.FanSpeedDisplaySuffix(writeUnit))
 							}
-							a.autoPushFailed.Store(true)
-							a.logError("智能控温速度下发失败，将在下个周期重试: %d%s", displaySpeedForLog(writeTarget, writeUnit), types.FanSpeedDisplaySuffix(writeUnit))
 						},
-					)
+					})
 					lastTargetRPM = targetRPM
 				}
 
@@ -978,7 +1051,7 @@ func (a *CoreApp) startTemperatureMonitoring() {
 				}
 				lastGateReason = gateReason
 
-				if smartCfg.Learning && advancedSampleUsable && !predictionActive && !targetLimited && !axisNoiseAdjusted && !a.noiseDiagnosticLeaseActive() {
+				if smartCfg.Learning && advancedSampleUsable && !predictionActive && !targetLimited && !axisNoiseAdjusted && !a.noiseDiagnosticLeaseActive() && !stallStatus.FreezeLearning {
 					steady := steadyObserver.ObserveWithEffectivePowerAt(now, controlTemp, observedRPM, effectivePower, controlCurve, smartCfg)
 					if steady.BucketIdx >= 0 && smartcontrol.AllowsLongTermOffsetLearning(steady, smartCfg) {
 						scopeKey := a.activeDeviceCurveScopeKey(cfg)
@@ -1285,10 +1358,29 @@ func applyFlyDigiRuntimeCapabilityToTarget(targetRPM int, fanData *types.FanData
 }
 
 func shouldSendTargetSpeed(targetRPM, prevTargetRPM, minRPMChange int, fanData *types.FanData, unit string) bool {
-	if targetRPM <= 0 {
+	return shouldSendTargetSpeedWithZero(targetRPM, prevTargetRPM, minRPMChange, fanData, unit, false)
+}
+
+func shouldSendTargetSpeedWithZero(targetRPM, prevTargetRPM, minRPMChange int, fanData *types.FanData, unit string, supportsZeroTarget bool) bool {
+	if targetRPM < 0 {
 		return false
 	}
-	if prevTargetRPM < 0 {
+	if targetRPM == 0 {
+		if !supportsZeroTarget {
+			return false
+		}
+		if prevTargetRPM != 0 {
+			return true
+		}
+		if fanData != nil {
+			if isCrossUnitTelemetry(fanData) {
+				return fanData.TargetPercentTicks > 0 || (fanData.PhysicalRPMValid && fanData.PhysicalRPM > 0)
+			}
+			return fanData.TargetRPM > 0 || fanData.CurrentRPM > 0
+		}
+		return false
+	}
+	if prevTargetRPM <= 0 {
 		return true
 	}
 	if absRPMDelta(targetRPM, prevTargetRPM) >= minRPMChange {
@@ -1296,6 +1388,16 @@ func shouldSendTargetSpeed(targetRPM, prevTargetRPM, minRPMChange int, fanData *
 	}
 	if fanData == nil {
 		return false
+	}
+	if isCrossUnitTelemetry(fanData) {
+		if fanData.PhysicalRPMValid && fanData.PhysicalRPM == 0 {
+			return true
+		}
+		deviceTarget := fanData.TargetPercentTicks
+		if deviceTarget == 0 && fanData.TargetRPM > 0 {
+			deviceTarget = fanDataSpeedForControlUnit(int(fanData.TargetRPM), unit)
+		}
+		return deviceTarget == 0 || absRPMDelta(targetRPM, deviceTarget) >= minRPMChange
 	}
 	deviceTargetRPM := fanDataSpeedForControlUnit(int(fanData.TargetRPM), unit)
 	deviceCurrentRPM := fanDataSpeedForControlUnit(int(fanData.CurrentRPM), unit)

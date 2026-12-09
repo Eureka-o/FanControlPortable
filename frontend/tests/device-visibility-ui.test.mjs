@@ -108,7 +108,8 @@ test('merges the curve history into the monitor-only homepage and hides its dock
 
 test('does not filter device library or profile controls by compatibility state', () => {
   assert.doesNotMatch(advanced, /allowWiFi/);
-  assert.match(advanced, /setSupportedProfiles\(Array\.isArray\(supported\) \? supported : \[\]\)/);
+  assert.doesNotMatch(advanced, /advancedDevices\.sections\.supported/);
+  assert.match(advanced, /apiService\.getDeviceDrivers\(\)/);
   assert.doesNotMatch(advanced, /normalizeTransport\(profile\.transport\) !== 'wifi'/);
   assert.doesNotMatch(editor, /allowWiFi/);
   assert.match(editor, /\{ value: 'wifi', label: t\('advancedDevices\.transport\.wifi'\) \}/);

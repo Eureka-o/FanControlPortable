@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,12 +11,273 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
 )
 
 const (
-	SupportedProtocolVersion = 1
-	SupportedHostAPIVersion  = 1
+	SupportedProtocolVersion   = 1
+	SupportedHostAPIVersion    = 1
+	MaxSupportedHostAPIVersion = 2
 )
+
+// FlexUint16 unmarshals either a JSON integer (17224) or hex/decimal string ("0x4348").
+type FlexUint16 uint16
+
+func (f *FlexUint16) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = 0
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		u, err := strconv.ParseUint(s, 0, 16)
+		if err != nil {
+			return fmt.Errorf("invalid uint16 value %q: %w", s, err)
+		}
+		*f = FlexUint16(u)
+		return nil
+	}
+	var n uint16
+	if err := json.Unmarshal(data, &n); err != nil {
+		return err
+	}
+	*f = FlexUint16(n)
+	return nil
+}
+
+type HIDMatchRuleManifest struct {
+	VID       FlexUint16 `json:"vid"`
+	PID       FlexUint16 `json:"pid"`
+	UsagePage FlexUint16 `json:"usagePage,omitempty"`
+	Usage     FlexUint16 `json:"usage,omitempty"`
+}
+
+type BLEMatchRuleManifest struct {
+	NamePrefixes        []string   `json:"namePrefixes,omitempty"`
+	ServiceUUIDs        []string   `json:"serviceUuids,omitempty"`
+	ManufacturerID      FlexUint16 `json:"manufacturerId,omitempty"`
+	ManufacturerDataHex string     `json:"manufacturerDataHex,omitempty"`
+}
+
+type USBMatchRuleManifest struct {
+	VID             FlexUint16 `json:"vid"`
+	PID             FlexUint16 `json:"pid"`
+	InterfaceClass  uint8      `json:"interfaceClass,omitempty"`
+	ProductContains string     `json:"productContains,omitempty"`
+}
+
+type SerialMatchRuleManifest struct {
+	VID             FlexUint16 `json:"vid"`
+	PID             FlexUint16 `json:"pid"`
+	ProductContains string     `json:"productContains,omitempty"`
+}
+
+type MDNSMatchRuleManifest struct {
+	ServiceType string            `json:"serviceType"`
+	TXTContains map[string]string `json:"txtContains,omitempty"`
+}
+
+type HardwareMatchManifest struct {
+	HID        []HIDMatchRuleManifest    `json:"hid,omitempty"`
+	ExcludeHID []HIDMatchRuleManifest    `json:"excludeHid,omitempty"`
+	BLE        []BLEMatchRuleManifest    `json:"ble,omitempty"`
+	USB        []USBMatchRuleManifest    `json:"usb,omitempty"`
+	Serial     []SerialMatchRuleManifest `json:"serial,omitempty"`
+	MDNS       []MDNSMatchRuleManifest   `json:"mdns,omitempty"`
+}
+
+// DriverManifestSpec declares device-driver metadata inside plugin.json.
+type DriverManifestSpec struct {
+	DeviceFamily          string                `json:"deviceFamily"`
+	Transport             string                `json:"transport"` // hid | usb | ble | serial | wifi | sidecar
+	TransportPriority     int                   `json:"transportPriority,omitempty"`
+	ControlUnit           string                `json:"controlUnit,omitempty"`   // rpm | percent_1000 | percent | gear_only
+	TelemetryUnit         string                `json:"telemetryUnit,omitempty"` // rpm | percent | none
+	HostControlsSpeed     *bool                 `json:"hostControlsSpeed,omitempty"`
+	SupportsZeroTarget    bool                  `json:"supportsZeroTarget,omitempty"`
+	MinActiveTarget       int                   `json:"minActiveTarget,omitempty"`
+	MaxTarget             int                   `json:"maxTarget,omitempty"`
+	KeepaliveIntervalMs   int                   `json:"keepaliveIntervalMs,omitempty"`
+	TelemetryPollMs       int                   `json:"telemetryPollMs,omitempty"`
+	StallDetectDurationMs int                   `json:"stallDetectDurationMs,omitempty"`
+	HardwareMatch         HardwareMatchManifest `json:"hardwareMatch,omitempty"`
+}
+
+func (h HardwareMatchManifest) ToDriverSpec() driver.HardwareMatchSpec {
+	out := driver.HardwareMatchSpec{
+		HID:        make([]driver.HIDMatchRule, 0, len(h.HID)),
+		ExcludeHID: make([]driver.HIDMatchRule, 0, len(h.ExcludeHID)),
+		BLE:        make([]driver.BLEMatchRule, 0, len(h.BLE)),
+	}
+	for _, r := range h.HID {
+		out.HID = append(out.HID, driver.HIDMatchRule{
+			VID:       uint16(r.VID),
+			PID:       uint16(r.PID),
+			UsagePage: uint16(r.UsagePage),
+			Usage:     uint16(r.Usage),
+		})
+	}
+	for _, r := range h.ExcludeHID {
+		out.ExcludeHID = append(out.ExcludeHID, driver.HIDMatchRule{
+			VID:       uint16(r.VID),
+			PID:       uint16(r.PID),
+			UsagePage: uint16(r.UsagePage),
+			Usage:     uint16(r.Usage),
+		})
+	}
+	for _, r := range h.BLE {
+		var mfgPrefix []byte
+		if hexStr := strings.TrimSpace(strings.TrimPrefix(r.ManufacturerDataHex, "0x")); hexStr != "" {
+			if decoded, err := hex.DecodeString(hexStr); err == nil {
+				mfgPrefix = decoded
+			}
+		}
+		out.BLE = append(out.BLE, driver.BLEMatchRule{
+			NamePrefixes:           append([]string(nil), r.NamePrefixes...),
+			ServiceUUIDs:           append([]string(nil), r.ServiceUUIDs...),
+			ManufacturerID:         uint16(r.ManufacturerID),
+			ManufacturerDataPrefix: mfgPrefix,
+		})
+	}
+	for _, r := range h.USB {
+		out.USB = append(out.USB, driver.USBMatchRule{
+			VID:             uint16(r.VID),
+			PID:             uint16(r.PID),
+			InterfaceClass:  r.InterfaceClass,
+			ProductContains: strings.TrimSpace(r.ProductContains),
+		})
+	}
+	for _, r := range h.Serial {
+		out.Serial = append(out.Serial, driver.SerialMatchRule{
+			VID:             uint16(r.VID),
+			PID:             uint16(r.PID),
+			ProductContains: strings.TrimSpace(r.ProductContains),
+		})
+	}
+	for _, r := range h.MDNS {
+		var txt map[string]string
+		if len(r.TXTContains) > 0 {
+			txt = make(map[string]string, len(r.TXTContains))
+			for k, v := range r.TXTContains {
+				txt[k] = v
+			}
+		}
+		out.MDNS = append(out.MDNS, driver.MDNSMatchRule{
+			ServiceType: strings.TrimSpace(r.ServiceType),
+			TXTContains: txt,
+		})
+	}
+	return out
+}
+
+// ToDriverMetadata converts a validated driver plugin Manifest into driver.DriverMetadata.
+func (m Manifest) ToDriverMetadata() driver.DriverMetadata {
+	role := strings.TrimSpace(m.Role)
+	if role == "" {
+		role = driver.RolePrimaryCooler
+	}
+	meta := driver.DriverMetadata{
+		ID:                m.ID,
+		DisplayName:       m.Name,
+		Role:              role,
+		HostControlsSpeed: true,
+	}
+	if m.Driver != nil {
+		d := m.Driver
+		meta.DeviceFamily = strings.TrimSpace(d.DeviceFamily)
+		meta.Transport = strings.ToLower(strings.TrimSpace(d.Transport))
+		meta.TransportPriority = d.TransportPriority
+		if meta.TransportPriority == 0 {
+			meta.TransportPriority = driver.DefaultTransportPriority(meta.Transport)
+		}
+		meta.ControlUnit = strings.ToLower(strings.TrimSpace(d.ControlUnit))
+		meta.TelemetryUnit = strings.ToLower(strings.TrimSpace(d.TelemetryUnit))
+		if d.HostControlsSpeed != nil {
+			meta.HostControlsSpeed = *d.HostControlsSpeed
+		}
+		meta.SupportsZeroTarget = d.SupportsZeroTarget
+		meta.MinActiveTarget = d.MinActiveTarget
+		meta.MaxTarget = d.MaxTarget
+		if d.KeepaliveIntervalMs > 0 {
+			meta.KeepaliveInterval = time.Duration(d.KeepaliveIntervalMs) * time.Millisecond
+		}
+		if d.TelemetryPollMs > 0 {
+			meta.TelemetryPoll = time.Duration(d.TelemetryPollMs) * time.Millisecond
+		}
+		if d.StallDetectDurationMs > 0 {
+			meta.StallDetectDuration = time.Duration(d.StallDetectDurationMs) * time.Millisecond
+		}
+		meta.HardwareMatch = d.HardwareMatch.ToDriverSpec()
+	}
+	return meta
+}
+
+// ToDriverSettingsSchema converts plugin manifest setting fields to driver.SettingField.
+func (m Manifest) ToDriverSettingsSchema() []driver.SettingField {
+	if len(m.Settings) == 0 {
+		return nil
+	}
+	out := make([]driver.SettingField, len(m.Settings))
+	for i, f := range m.Settings {
+		cp := driver.SettingField{
+			Key:         f.Key,
+			Title:       f.Title,
+			Description: f.Description,
+			Type:        f.Type,
+			Default:     f.Default,
+		}
+		if len(f.TitleI18n) > 0 {
+			cp.TitleI18n = make(map[string]string, len(f.TitleI18n))
+			for k, v := range f.TitleI18n {
+				cp.TitleI18n[k] = v
+			}
+		}
+		if len(f.DescriptionI18n) > 0 {
+			cp.DescriptionI18n = make(map[string]string, len(f.DescriptionI18n))
+			for k, v := range f.DescriptionI18n {
+				cp.DescriptionI18n[k] = v
+			}
+		}
+		if len(f.Options) > 0 {
+			cp.Options = make([]driver.SettingOption, len(f.Options))
+			for j, opt := range f.Options {
+				optCopy := driver.SettingOption{Label: opt.Label, Value: opt.Value}
+				if len(opt.LabelI18n) > 0 {
+					optCopy.LabelI18n = make(map[string]string, len(opt.LabelI18n))
+					for k, v := range opt.LabelI18n {
+						optCopy.LabelI18n[k] = v
+					}
+				}
+				cp.Options[j] = optCopy
+			}
+		}
+		if f.Min != nil {
+			v := *f.Min
+			cp.Min = &v
+		}
+		if f.Max != nil {
+			v := *f.Max
+			cp.Max = &v
+		}
+		if f.Step != nil {
+			v := *f.Step
+			cp.Step = &v
+		}
+		out[i] = cp
+	}
+	return out
+}
 
 var (
 	pluginIDPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
@@ -29,19 +291,22 @@ type Manifest struct {
 	Version         string         `json:"version"`
 	Platform        string         `json:"platform"`
 	MinCoreVersion  string         `json:"minCoreVersion,omitempty"`
-	ProtocolVersion int            `json:"protocolVersion"`
-	Runtime         string         `json:"runtime,omitempty"` // inproc-dll | sidecar | frontend-only
-	UISlot          string         `json:"uiSlot,omitempty"`  // sidebar-page | settings-panel | none
-	Backend         string         `json:"backend,omitempty"`
-	Frontend        string         `json:"frontend,omitempty"`
-	Style           string         `json:"style,omitempty"`
-	Icon            string         `json:"icon,omitempty"`
-	Author          string         `json:"author,omitempty"`
-	Homepage        string         `json:"homepage,omitempty"`
-	HostAPIVersion  int            `json:"hostApiVersion,omitempty"`
-	Capabilities    []string       `json:"capabilities,omitempty"`
-	Description     string         `json:"description,omitempty"`
-	Settings        []SettingField `json:"settings,omitempty"`
+	ProtocolVersion int                 `json:"protocolVersion"`
+	Runtime         string              `json:"runtime,omitempty"` // inproc-dll | sidecar | frontend-only | lua-driver
+	Role            string              `json:"role,omitempty"`    // primary-cooler | auxiliary-controller
+	UISlot          string              `json:"uiSlot,omitempty"`  // sidebar-page | settings-panel | none
+	Entry           string              `json:"entry,omitempty"`   // lua-driver script entry (e.g. driver.lua)
+	Backend         string              `json:"backend,omitempty"`
+	Frontend        string              `json:"frontend,omitempty"`
+	Style           string              `json:"style,omitempty"`
+	Icon            string              `json:"icon,omitempty"`
+	Author          string              `json:"author,omitempty"`
+	Homepage        string              `json:"homepage,omitempty"`
+	HostAPIVersion  int                 `json:"hostApiVersion,omitempty"`
+	Capabilities    []string            `json:"capabilities,omitempty"`
+	Description     string              `json:"description,omitempty"`
+	Driver          *DriverManifestSpec `json:"driver,omitempty"`
+	Settings        []SettingField      `json:"settings,omitempty"`
 }
 
 func CurrentPlatform() string {
@@ -229,7 +494,9 @@ func inspectExternalPluginDir(resolvedRoot, pluginDir, dirName, manifestPath, cu
 	manifest.Platform = strings.TrimSpace(manifest.Platform)
 	manifest.MinCoreVersion = strings.TrimSpace(manifest.MinCoreVersion)
 	manifest.Runtime = strings.ToLower(strings.TrimSpace(manifest.Runtime))
+	manifest.Role = strings.ToLower(strings.TrimSpace(manifest.Role))
 	manifest.UISlot = strings.ToLower(strings.TrimSpace(manifest.UISlot))
+	manifest.Entry = strings.TrimSpace(manifest.Entry)
 	manifest.Backend = strings.TrimSpace(manifest.Backend)
 	manifest.Frontend = strings.TrimSpace(manifest.Frontend)
 	manifest.Style = strings.TrimSpace(manifest.Style)
@@ -263,15 +530,11 @@ func inspectExternalPluginDir(resolvedRoot, pluginDir, dirName, manifestPath, cu
 		baseInfo.Reason = "缺少插件名称或版本号"
 		return baseInfo, manifest
 	}
-	if manifest.Platform != currentPlatform {
-		baseInfo.Reason = fmt.Sprintf("平台不匹配（需要 %s，当前 %s）", manifest.Platform, currentPlatform)
-		return baseInfo, manifest
-	}
 	if manifest.ProtocolVersion != SupportedProtocolVersion {
 		baseInfo.Reason = fmt.Sprintf("协议版本不兼容（需要 %d）", manifest.ProtocolVersion)
 		return baseInfo, manifest
 	}
-	if manifest.HostAPIVersion != 0 && manifest.HostAPIVersion != SupportedHostAPIVersion {
+	if manifest.HostAPIVersion != 0 && (manifest.HostAPIVersion < SupportedHostAPIVersion || manifest.HostAPIVersion > MaxSupportedHostAPIVersion) {
 		baseInfo.Reason = fmt.Sprintf("宿主接口版本不兼容（v%d）", manifest.HostAPIVersion)
 		return baseInfo, manifest
 	}
@@ -280,19 +543,46 @@ func inspectExternalPluginDir(resolvedRoot, pluginDir, dirName, manifestPath, cu
 		return baseInfo, manifest
 	}
 
-	if manifest.Backend == "" && manifest.Frontend == "" {
-		baseInfo.Reason = "清单未声明可运行的后端或前端入口"
+	if manifest.Backend == "" && manifest.Frontend == "" && manifest.Entry == "" {
+		baseInfo.Reason = "清单未声明可运行的后端、驱动脚本或前端入口"
 		return baseInfo, manifest
 	}
 
-	resolvedRuntime, err := normalizeAndValidateRuntime(manifest.Runtime, manifest.Backend)
+	resolvedRuntime, err := normalizeAndValidateRuntime(manifest.Runtime, manifest.Backend, manifest.Entry)
 	if err != nil {
 		baseInfo.Reason = err.Error()
 		return baseInfo, manifest
 	}
 	manifest.Runtime = resolvedRuntime
 	baseInfo.Runtime = resolvedRuntime
+	baseInfo.Entry = manifest.Entry
 	baseInfo.RestartRequired = resolvedRuntime == RuntimeInprocDLL
+
+	allowAnyPlatform := resolvedRuntime == RuntimeFrontendOnly || resolvedRuntime == RuntimeLuaDriver
+	if manifest.Platform != currentPlatform && !(allowAnyPlatform && strings.EqualFold(manifest.Platform, PlatformAny)) {
+		baseInfo.Reason = fmt.Sprintf("平台不匹配（需要 %s，当前 %s）", manifest.Platform, currentPlatform)
+		return baseInfo, manifest
+	}
+
+	if resolvedRuntime == RuntimeLuaDriver && manifest.Driver == nil {
+		baseInfo.Reason = "lua-driver 驱动包必须声明 driver 元数据"
+		return baseInfo, manifest
+	}
+
+	if manifest.Driver != nil {
+		if strings.TrimSpace(manifest.Driver.DeviceFamily) == "" || strings.TrimSpace(manifest.Driver.Transport) == "" {
+			baseInfo.Reason = "设备驱动包必须声明 driver.deviceFamily 与 driver.transport"
+			return baseInfo, manifest
+		}
+		if manifest.Role == "" {
+			manifest.Role = driver.RolePrimaryCooler
+		}
+		baseInfo.Category = CategoryDeviceDriver
+		baseInfo.Role = manifest.Role
+		baseInfo.Driver = manifest.Driver
+	} else if manifest.Role != "" {
+		baseInfo.Role = manifest.Role
+	}
 
 	resolvedSlot, err := normalizeAndValidateUISlot(manifest.UISlot, manifest.Frontend)
 	if err != nil {
@@ -302,7 +592,7 @@ func inspectExternalPluginDir(resolvedRoot, pluginDir, dirName, manifestPath, cu
 	manifest.UISlot = resolvedSlot
 	baseInfo.UISlot = resolvedSlot
 
-	for _, entryRel := range []string{manifest.Backend, manifest.Frontend, manifest.Style} {
+	for _, entryRel := range []string{manifest.Backend, manifest.Entry, manifest.Frontend, manifest.Style} {
 		if entryRel == "" {
 			continue
 		}
@@ -331,9 +621,11 @@ func inspectExternalPluginDir(resolvedRoot, pluginDir, dirName, manifestPath, cu
 	return baseInfo, manifest
 }
 
-func normalizeAndValidateRuntime(runtimeName, backend string) (string, error) {
+func normalizeAndValidateRuntime(runtimeName, backend, entry string) (string, error) {
 	if runtimeName == "" {
 		switch {
+		case strings.HasSuffix(strings.ToLower(entry), ".lua"):
+			return RuntimeLuaDriver, nil
 		case strings.HasSuffix(strings.ToLower(backend), ".dll"):
 			return RuntimeInprocDLL, nil
 		case backend != "":
@@ -344,6 +636,14 @@ func normalizeAndValidateRuntime(runtimeName, backend string) (string, error) {
 	}
 
 	switch runtimeName {
+	case RuntimeLuaDriver:
+		if entry == "" || !strings.HasSuffix(strings.ToLower(entry), ".lua") {
+			return "", fmt.Errorf("lua-driver 插件必须声明 .lua 驱动脚本入口")
+		}
+		if backend != "" {
+			return "", fmt.Errorf("lua-driver 插件不能同时声明二进制后端入口")
+		}
+		return RuntimeLuaDriver, nil
 	case RuntimeInprocDLL:
 		if backend == "" || !strings.HasSuffix(strings.ToLower(backend), ".dll") {
 			return "", fmt.Errorf("inproc-dll 插件必须声明 .dll 后端入口")
@@ -355,12 +655,12 @@ func normalizeAndValidateRuntime(runtimeName, backend string) (string, error) {
 		}
 		return RuntimeSidecar, nil
 	case RuntimeFrontendOnly:
-		if backend != "" {
+		if backend != "" || entry != "" {
 			return "", fmt.Errorf("frontend-only 插件不能声明后端入口")
 		}
 		return RuntimeFrontendOnly, nil
 	default:
-		return "", fmt.Errorf("不支持的插件运行模式: %s", runtimeName)
+		return "", fmt.Errorf("不支持的运行模式: %s", runtimeName)
 	}
 }
 
@@ -423,8 +723,33 @@ func cloneSettingFields(input []SettingField) []SettingField {
 	}
 	out := make([]SettingField, len(input))
 	for i, field := range input {
+		if len(field.TitleI18n) > 0 {
+			cp := make(map[string]string, len(field.TitleI18n))
+			for k, v := range field.TitleI18n {
+				cp[k] = v
+			}
+			field.TitleI18n = cp
+		}
+		if len(field.DescriptionI18n) > 0 {
+			cp := make(map[string]string, len(field.DescriptionI18n))
+			for k, v := range field.DescriptionI18n {
+				cp[k] = v
+			}
+			field.DescriptionI18n = cp
+		}
 		if len(field.Options) > 0 {
-			field.Options = append([]SettingOption(nil), field.Options...)
+			opts := make([]SettingOption, len(field.Options))
+			for j, opt := range field.Options {
+				if len(opt.LabelI18n) > 0 {
+					cp := make(map[string]string, len(opt.LabelI18n))
+					for k, v := range opt.LabelI18n {
+						cp[k] = v
+					}
+					opt.LabelI18n = cp
+				}
+				opts[j] = opt
+			}
+			field.Options = opts
 		}
 		if field.Min != nil {
 			v := *field.Min

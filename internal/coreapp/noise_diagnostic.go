@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
 	"github.com/Eureka-o/FanControlPortable/internal/smartcontrol"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 )
@@ -27,6 +28,7 @@ type noiseDiagnosticLease struct {
 	originalConfig types.AppConfig
 	expiresAt      time.Time
 	done           chan struct{}
+	arbiterLease   driver.LeaseHandle
 }
 
 func newNoiseDiagnosticSessionID() string {
@@ -79,6 +81,15 @@ func (a *CoreApp) BeginNoiseDiagnostic(request types.NoiseDiagnosticBeginRequest
 		return types.NoiseDiagnosticSession{}, err
 	}
 	_, revision := a.configManager.GetWithRevision()
+	arbLease, leaseErr := a.arbiterWrite().AcquireLease(
+		a.syncWriteArbiterGenerationIfOpen(),
+		"noise-diagnostic",
+		driver.NoiseDiagnosticLeaseScope(),
+		noiseDiagnosticLeaseDuration,
+	)
+	if leaseErr != nil {
+		return types.NoiseDiagnosticSession{}, fmt.Errorf("当前存在设备独占任务，无法开始噪声诊断: %w", leaseErr)
+	}
 	lease := &noiseDiagnosticLease{
 		sessionID:      newNoiseDiagnosticSessionID(),
 		deviceKey:      deviceKey,
@@ -87,11 +98,15 @@ func (a *CoreApp) BeginNoiseDiagnostic(request types.NoiseDiagnosticBeginRequest
 		originalConfig: cfg,
 		expiresAt:      time.Now().Add(noiseDiagnosticLeaseDuration),
 		done:           make(chan struct{}),
+		arbiterLease:   arbLease,
 	}
 
 	a.noiseDiagnosticMu.Lock()
 	if current := a.noiseDiagnosticLease; current != nil && time.Now().Before(current.expiresAt) {
 		a.noiseDiagnosticMu.Unlock()
+		if arbLease.Release != nil {
+			arbLease.Release()
+		}
 		return types.NoiseDiagnosticSession{}, fmt.Errorf("已有噪声诊断正在进行")
 	}
 	if current := a.noiseDiagnosticLease; current != nil {
@@ -341,8 +356,14 @@ func (a *CoreApp) finishNoiseDiagnostic(sessionID, reason string) error {
 	a.noiseDiagnosticLease = nil
 	close(lease.done)
 	a.noiseDiagnosticMu.Unlock()
+	if lease.arbiterLease.Release != nil {
+		lease.arbiterLease.Release()
+	}
 	defer a.wakeSceneLoop()
 
+	if a.arbiterWrite().IsPowerSealed() {
+		return nil
+	}
 	if err := a.restoreNoiseDiagnosticState(lease); err != nil {
 		a.logError("噪声诊断结束后恢复控制状态失败 (%s): %v", reason, err)
 		return err

@@ -16,7 +16,7 @@ import { apiService } from '../services/api';
 import { types } from '../../../wailsjs/go/models';
 import { toast } from 'sonner';
 import { useLocale } from '../lib/i18n';
-import { selectFanData, selectTemperature, useAppStore } from '../store/app-store';
+import { selectFanData, selectFanStallAlert, selectTemperature, useAppStore } from '../store/app-store';
 import { applyPowerSpoofToTemperature } from '../lib/power-spoof';
 import {
   clampFanSpeedToRange,
@@ -25,6 +25,7 @@ import {
   getFanSpeedRange,
   getFanSpeedUnit,
   readCurrentFanSpeed,
+  readTelemetryFanSpeed,
 } from '../lib/fan-speed';
 import { BlackSharkPanel, ScenePanel, ScreenPanel } from './BlackSharkPanels';
 import DeviceDebugPanelBase from './DeviceDebugPanel';
@@ -42,7 +43,9 @@ import DeviceLightingControls from './settings/DeviceLightingControls';
 import DeviceImageTransferControls from './settings/DeviceImageTransferControls';
 import { Section } from './settings/SettingLayout';
 import DeviceConnectionSection from './settings/DeviceConnectionSection';
+import PluginDeclarativeSettings from './settings/PluginDeclarativeSettings';
 import PluginsSection from './settings/PluginsSection';
+import type { ActiveDeviceDriverState } from '../types/app';
 import SystemSettingsSectionBase from './settings/SystemSettingsSection';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
@@ -132,6 +135,21 @@ function formatOverviewPower(value?: number, unavailable = false) {
 }
 
 // 设置页里几块不随遥测变化的大子树 memo 化：父级因 loading/tab 切换重渲时整块跳过。
+const DeviceStallAlertBanner = memo(function DeviceStallAlertBanner() {
+  const { t } = useTranslation();
+  const stallAlert = useAppStore(selectFanStallAlert);
+  if (!stallAlert) return null;
+  return (
+    <div className="mx-5 my-3 flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300">
+      <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+      <div className="space-y-0.5">
+        <div className="font-semibold">{t('controlPanel.device.stallAlertTitle')}</div>
+        <div className="text-muted-foreground">{t('controlPanel.device.stallAlertDescription')}</div>
+      </div>
+    </div>
+  );
+});
+
 const DeviceFeaturePanel = memo(DeviceFeaturePanelBase);
 const SystemSettingsSection = memo(SystemSettingsSectionBase);
 const DeviceDebugPanel = memo(DeviceDebugPanelBase);
@@ -207,8 +225,12 @@ const ControlPanelTelemetryOverview = memo(function ControlPanelTelemetryOvervie
     () => clampFanSpeedToRange((config as any).customSpeedRPM, overviewSpeedRange, defaultCustomSpeed) ?? defaultCustomSpeed,
     [config, defaultCustomSpeed, overviewSpeedRange],
   );
-  const overviewFanSpeed = clampFanSpeedToRange(readCurrentFanSpeed(fanData, overviewSpeedUnit, config as any, overviewRuntimeProfile as any), overviewSpeedRange)
-    ?? ((config as any).customSpeedEnabled ? configuredCustomSpeedValue : undefined);
+  const overviewTelemetrySpeed = readTelemetryFanSpeed(fanData, overviewSpeedUnit, config as any, overviewRuntimeProfile as any);
+  const overviewTelemetryLabel = fanSpeedUnitLabel(overviewTelemetrySpeed.unit);
+  const overviewFanSpeed = overviewTelemetrySpeed.isSplitDomain
+    ? overviewTelemetrySpeed.value
+    : clampFanSpeedToRange(overviewTelemetrySpeed.value, overviewSpeedRange)
+      ?? ((config as any).customSpeedEnabled ? configuredCustomSpeedValue : undefined);
   const gpuReadState = (((temperature as any)?.gpuReadState as string) || 'unknown');
   const gpuNotPolled = gpuReadState === 'notPolled';
   const overviewThermals = [
@@ -299,7 +321,7 @@ const ControlPanelTelemetryOverview = memo(function ControlPanelTelemetryOvervie
           <div className="grid grid-cols-2 items-center gap-4 py-2.5">
             <div className="min-w-0">
               <div className="text-[11px] text-muted-foreground">{t('controlPanel.overview.currentRpm')}</div>
-              <div className="mt-0.5 truncate text-base font-semibold tabular-nums text-foreground">{overviewFanSpeed ?? '--'}{overviewSpeedLabel}</div>
+              <div className="mt-0.5 truncate text-base font-semibold tabular-nums text-foreground">{overviewFanSpeed ?? '--'}{overviewTelemetryLabel}</div>
             </div>
             <div className="min-w-0">
               <div className="text-[11px] text-muted-foreground">{t('controlPanel.overview.controlModeMetric')}</div>
@@ -565,6 +587,26 @@ export default function ControlPanel({
     return () => window.clearTimeout(timer);
   }, [isConnected, runtimeDeviceContextKey]);
 
+  const [activeDeviceDriver, setActiveDeviceDriver] = useState<ActiveDeviceDriverState | null>(null);
+  useEffect(() => {
+    let active = true;
+    if (!isConnected) {
+      setActiveDeviceDriver(null);
+      return;
+    }
+    void apiService
+      .getActiveDeviceDriver()
+      .then((res) => {
+        if (active) setActiveDeviceDriver(res?.active ? res : null);
+      })
+      .catch(() => {
+        if (active) setActiveDeviceDriver(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isConnected, runtimeDeviceContextKey]);
+
   // 重设置区的 JSX 元素用 useMemo 稳住：ControlPanel 因 tab 切换/loading 翻转重渲时，
   // memo 化的 DeviceFeaturePanel / SystemSettingsSection / DeviceDebugPanel 依 props 浅比较整块跳过。
   const deviceFeaturePanelElement = useMemo(() => (
@@ -606,10 +648,36 @@ export default function ControlPanel({
         loadDeviceProfiles={loadDeviceProfiles}
         refreshConnectedDeviceContext={refreshConnectedDeviceContext}
       />
+      <DeviceStallAlertBanner />
+      {activeDeviceDriver?.active && activeDeviceDriver.driverId && (activeDeviceDriver.settingsSchema?.length ?? 0) > 0 && (
+        <div className="border-t border-border/60 px-5 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-medium text-foreground">
+              {t('controlPanel.device.pluginDriverSettingsTitle', {
+                device: activeDeviceDriver.displayName || activeDeviceDriver.driverId,
+              })}
+            </div>
+            {activeDeviceDriver.firmwareVersion && (
+              <span className="rounded-md bg-muted/70 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                {activeDeviceDriver.firmwareVersion}
+              </span>
+            )}
+          </div>
+          <PluginDeclarativeSettings
+            pluginId={activeDeviceDriver.driverId}
+            scope="driver"
+            endpoint={activeDeviceDriver.endpoint}
+            instanceVersion={activeDeviceDriver.instanceVersion}
+            fields={activeDeviceDriver.settingsSchema!}
+            initialValues={activeDeviceDriver.savedSettings}
+          />
+        </div>
+      )}
     </DeviceFeaturePanel>
   ), [
     activeDeviceProfileId,
     activeDeviceProfileIdsByTransport,
+    activeDeviceDriver,
     availableDeviceProfiles,
     config,
     connectedDeviceProfile,
@@ -633,6 +701,7 @@ export default function ControlPanel({
     refreshConnectedDeviceContext,
     refreshDeviceConfig,
     setActiveDeviceProfileId,
+    t,
     smartStartStopOptions,
     wifiSmartStartStopStandbySpeedOptions,
   ]);

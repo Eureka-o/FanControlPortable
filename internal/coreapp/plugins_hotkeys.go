@@ -361,9 +361,13 @@ func (a *CoreApp) InvokePlugin(pluginID, method string, payload json.RawMessage)
 	if a == nil || a.pluginManager == nil {
 		return nil, fmt.Errorf("插件管理器未初始化")
 	}
+	trimmedMethod := strings.TrimSpace(method)
+	if strings.HasPrefix(strings.ToLower(trimmedMethod), "driver.") {
+		return nil, fmt.Errorf("禁止直接调用设备驱动控制方法 (%s)，请通过宿主仲裁接口操作", trimmedMethod)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	return a.pluginManager.Invoke(ctx, strings.TrimSpace(pluginID), strings.TrimSpace(method), payload)
+	return a.pluginManager.Invoke(ctx, strings.TrimSpace(pluginID), trimmedMethod, payload)
 }
 
 func (a *CoreApp) RestartPlugin(pluginID string) ([]plugins.PluginInfo, error) {

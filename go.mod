@@ -11,6 +11,7 @@ require (
 	github.com/shirou/gopsutil/v4 v4.26.4
 	github.com/sstallion/go-hid v0.15.0
 	github.com/wailsapp/wails/v2 v2.12.0
+	github.com/yuin/gopher-lua v1.1.2
 	go.uber.org/zap v1.28.0
 	golang.design/x/hotkey v0.4.1
 	golang.org/x/sys v0.45.0

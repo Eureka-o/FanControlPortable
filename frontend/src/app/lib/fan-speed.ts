@@ -323,3 +323,71 @@ export function readTargetFanSpeed(
 export function fanSpeedUnitLabel(unit: FanSpeedUnit) {
   return unit === FAN_SPEED_UNIT_PERCENT ? '%' : 'RPM';
 }
+
+export function isSplitDomainFanData(fanData: unknown, controlUnit: FanSpeedUnit = FAN_SPEED_UNIT_PERCENT): boolean {
+  const data = (fanData ?? {}) as Record<string, unknown>;
+  const rawTelemetry = typeof data.telemetryUnit === 'string' ? data.telemetryUnit.trim().toLowerCase() : '';
+  const hasPhysical = Boolean(data.physicalRpmValid);
+  return controlUnit === FAN_SPEED_UNIT_PERCENT && (rawTelemetry === FAN_SPEED_UNIT_RPM || hasPhysical);
+}
+
+export function getFanTelemetryUnit(fanData: unknown, controlUnit: FanSpeedUnit = FAN_SPEED_UNIT_PERCENT): FanSpeedUnit {
+  return isSplitDomainFanData(fanData, controlUnit) ? FAN_SPEED_UNIT_RPM : controlUnit;
+}
+
+export function readTelemetryFanSpeed(
+  fanData: unknown,
+  controlUnit: FanSpeedUnit = FAN_SPEED_UNIT_PERCENT,
+  config?: ConfigCarrier,
+  runtimeProfile?: DeviceProfileCarrier | null,
+): { value: number | undefined; unit: FanSpeedUnit; isSplitDomain: boolean } {
+  const data = (fanData ?? {}) as Record<string, unknown>;
+  const split = isSplitDomainFanData(data, controlUnit);
+  if (split) {
+    const rawPhysical = data.physicalRpmValid
+      ? firstFiniteNumber(data.physicalRpm, data.currentRpm, data.currentRPM, data.CurrentRPM)
+      : firstFiniteNumber(data.currentRpm, data.currentRPM, data.CurrentRPM);
+    return {
+      value: sanitizeFanSpeed(rawPhysical, FAN_SPEED_UNIT_RPM),
+      unit: FAN_SPEED_UNIT_RPM,
+      isSplitDomain: true,
+    };
+  }
+  return {
+    value: readCurrentFanSpeed(fanData, controlUnit, config, runtimeProfile),
+    unit: controlUnit,
+    isSplitDomain: false,
+  };
+}
+
+export function readPreciseTargetFanSpeed(
+  fanData: unknown,
+  controlUnit: FanSpeedUnit = FAN_SPEED_UNIT_PERCENT,
+  config?: ConfigCarrier,
+  runtimeProfile?: DeviceProfileCarrier | null,
+): number | undefined {
+  const data = (fanData ?? {}) as Record<string, unknown>;
+  if (controlUnit === FAN_SPEED_UNIT_PERCENT && data.controlUnit === 'percent_1000') {
+    const ticks = firstFiniteNumber(data.targetPercentTicks);
+    if (typeof ticks === 'number' && ticks >= 0 && ticks <= 1000) {
+      const pct = Math.round(ticks) / 10;
+      return pct;
+    }
+  }
+  return readTargetFanSpeed(fanData, controlUnit, config, runtimeProfile);
+}
+
+export function getDriverMinActivePercent(fanData: unknown): number {
+  const data = (fanData ?? {}) as Record<string, unknown>;
+  const minActive = firstFiniteNumber(data.minActiveTarget);
+  if (typeof minActive !== 'number' || minActive <= 0) {
+    return 0;
+  }
+  if (data.controlUnit === 'percent_1000') {
+    return Math.round(minActive / 10);
+  }
+  if (data.controlUnit === 'percent') {
+    return Math.round(minActive);
+  }
+  return 0;
+}

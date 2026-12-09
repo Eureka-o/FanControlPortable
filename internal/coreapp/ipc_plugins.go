@@ -2,6 +2,7 @@ package coreapp
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
 )
@@ -92,6 +93,32 @@ func (a *CoreApp) handlePluginIPCRequest(req ipc.Request) (ipc.Response, bool) {
 			return a.errorResponse("解析重启标记参数失败: " + err.Error()), true
 		}
 		return a.dataResponse(a.MarkPluginPendingRestart(params.PluginID)), true
+
+	case ipc.ReqPreparePluginHotReload:
+		var params ipc.PluginIDParams
+		if err := json.Unmarshal(req.Data, &params); err != nil {
+			return a.errorResponse("解析插件热重载准备参数失败: " + err.Error()), true
+		}
+		id := strings.TrimSpace(params.PluginID)
+		if id != "" && a.pluginManager != nil {
+			_, _ = a.pluginManager.SetExternalEnabled(id, false)
+		}
+		return a.successResponse(true), true
+
+	case ipc.ReqFinishPluginHotReload:
+		var params ipc.FinishPluginHotReloadParams
+		if err := json.Unmarshal(req.Data, &params); err != nil {
+			return a.errorResponse("解析插件热重载完成参数失败: " + err.Error()), true
+		}
+		id := strings.TrimSpace(params.PluginID)
+		if a.pluginManager != nil {
+			if id != "" {
+				_ = a.pluginManager.ReloadExternalPlugin(id, nil, nil)
+			} else {
+				a.pluginManager.RefreshExternal()
+			}
+		}
+		return a.dataResponse(a.GetPlugins()), true
 
 	default:
 		return ipc.Response{}, false

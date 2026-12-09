@@ -26,7 +26,13 @@ func deviceCurveScopeKeyForProfile(profile types.DeviceProfile) string {
 }
 
 func (a *CoreApp) connectedRuntimeDeviceProfile() (types.DeviceProfile, bool) {
-	if a == nil || a.deviceManager == nil || !a.deviceManager.IsConnected() {
+	if a == nil {
+		return types.DeviceProfile{}, false
+	}
+	if st := a.activePluginSession(); st != nil {
+		return buildPluginDriverProfile(st), true
+	}
+	if a.deviceManager == nil || !a.deviceManager.IsConnected() {
 		return types.DeviceProfile{}, false
 	}
 	profile := types.NormalizeDeviceProfile(a.deviceManager.ActiveProfile(), "")

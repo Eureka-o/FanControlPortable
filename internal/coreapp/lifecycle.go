@@ -10,6 +10,7 @@ import (
 	"github.com/Eureka-o/FanControlPortable/internal/autostart"
 	"github.com/Eureka-o/FanControlPortable/internal/config"
 	"github.com/Eureka-o/FanControlPortable/internal/curveprofiles"
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
 	"github.com/Eureka-o/FanControlPortable/internal/plugins"
 	"github.com/Eureka-o/FanControlPortable/internal/powernotify"
@@ -141,9 +142,20 @@ func (a *CoreApp) Start() error {
 	a.applyStartupBatteryMonitorOnly(cfg.MonitorOnly, cfg.BatteryMonitorOnlyMode, powernotify.IsOnBatteryPower())
 	startupMonitorOnly := cfg.MonitorOnly || a.sessionMonitorOnly.Load()
 
+	if a.driverManager != nil {
+		driversDir := filepath.Join(config.GetInstallDir(), "drivers")
+		configDir := a.pluginConfigDir(cfg)
+		a.driverManager.SetOnlyDeviceDrivers(true)
+		a.driverManager.SetPluginsDir(driversDir, version.Get())
+		a.driverManager.SetConfigDir(configDir)
+		if !startupMonitorOnly {
+			a.driverManager.RefreshExternal()
+		}
+	}
 	if a.pluginManager != nil {
 		pluginsDir := filepath.Join(config.GetInstallDir(), "plugins")
 		configDir := a.pluginConfigDir(cfg)
+		a.pluginManager.SetExcludeDeviceDrivers(true)
 		a.pluginManager.SetPluginsDir(pluginsDir, version.Get())
 		a.pluginManager.SetConfigDir(configDir)
 		a.pluginManager.SetDevPluginDirs(cfg.PluginDevPaths)
@@ -238,27 +250,18 @@ func (a *CoreApp) Start() error {
 		a.powerSourceNotifyStop = stop
 		a.logInfo("已注册交流/电池供电切换实时通知")
 	}
-	if stop, err := powernotify.RegisterSessionEndNotifications(a.onSystemEndSession); err != nil {
+	if stop, err := powernotify.RegisterSessionEndNotificationsWithReason(a.onSystemEndSessionWithReason); err != nil {
 		a.logError("注册系统关机通知失败: %v", err)
 	} else {
 		a.sessionEndStop = stop
 		a.logInfo("已注册系统关机/注销通知")
 	}
 	if !a.monitorOnlyActive() {
-		if stop, err := powernotify.RegisterHIDInterfaceArrivalNotifications(
-			types.FlyDigiHIDVendorID,
-			[]uint16{
-				types.FlyDigiBS2ProductID,
-				types.FlyDigiBS2PROProductID,
-				types.FlyDigiBS3ProductID,
-				types.FlyDigiBS3PROProductID,
-			},
-			a.onSupportedHIDArrival,
-		); err != nil {
-			a.logDebug("注册飞智 HID 到达通知失败，将继续使用分阶段重连: %v", err)
+		if stop, err := powernotify.RegisterAllHIDInterfaceArrivalNotifications(a.onAnyHIDArrival); err != nil {
+			a.logDebug("注册通用 HID 到达通知失败，将继续使用分阶段重连: %v", err)
 		} else {
 			a.hidNotifyStop = stop
-			a.logInfo("已注册飞智 HID 接口到达通知")
+			a.logInfo("已注册通用 HID 接口到达通知（覆盖内置与扩展设备驱动）")
 		}
 		if stop, err := powernotify.RegisterBluetoothLEInterfaceArrivalNotifications(a.onSupportedBLEArrival); err != nil {
 			a.logDebug("Bluetooth LE interface arrival notifications unavailable; using reconnect backoff: %v", err)
@@ -403,6 +406,7 @@ func (a *CoreApp) Stop() {
 			a.logError("等待温度监控停止超时，继续退出")
 		}
 	}
+	a.sealAndDispatchPowerEvent(driver.PowerEventAppExit)
 	a.returnFlyDigiToFirmwareOnStop()
 	if a.tempHistory != nil {
 		if err := a.tempHistory.Flush(); err != nil {
@@ -411,6 +415,9 @@ func (a *CoreApp) Stop() {
 	}
 	if a.hotkeyManager != nil {
 		a.hotkeyManager.Stop()
+	}
+	if a.driverManager != nil {
+		a.driverManager.StopAll()
 	}
 	if a.pluginManager != nil {
 		a.pluginManager.StopAll()
@@ -462,7 +469,12 @@ func shouldReturnFlyDigiToFirmwareOnStop(cfg types.AppConfig, profile types.Devi
 }
 
 func (a *CoreApp) onSystemEndSession() {
-	a.logInfo("收到 Windows 会话结束通知")
+	a.onSystemEndSessionWithReason(powernotify.SessionEndReasonShutdown)
+}
+
+func (a *CoreApp) onSystemEndSessionWithReason(reason powernotify.SessionEndReason) {
+	a.logInfo("收到 Windows 会话结束通知 (%s)", reason)
+	a.sealAndDispatchPowerEvent(powerEventForSessionEndReason(reason))
 	select {
 	case a.quitChan <- true:
 	default:
@@ -492,23 +504,30 @@ func (a *CoreApp) initSystemTray() {
 			return a.trayCurveOptionsSnapshot()
 		},
 		func() tray.Status {
+			pluginSt := a.activePluginSession()
 			a.mutex.RLock()
 			defer a.mutex.RUnlock()
 			cfg := a.trayConfigSnapshot()
-			fanData := a.deviceManager.GetCurrentFanData()
-			var currentRPM uint16
-			speedUnit := a.activeDeviceSpeedUnit(&cfg)
-			if fanData != nil {
-				currentRPM = fanData.CurrentRPM
-				if strings.TrimSpace(fanData.SpeedUnit) != "" {
-					speedUnit = fanData.SpeedUnit
+			var fanData *types.FanData
+			if pluginSt != nil && pluginSt.lastFanData != nil {
+				fanData = pluginSt.lastFanData
+			} else if a.deviceManager != nil {
+				fanData = a.deviceManager.GetCurrentFanData()
+			}
+			currentRPM, speedUnit := trayFanDisplayFromData(fanData, a.activeDeviceSpeedUnit(&cfg))
+			deviceName := ""
+			if pluginSt != nil {
+				deviceName = strings.TrimSpace(pluginSt.displayName)
+				if deviceName == "" {
+					deviceName = strings.TrimSpace(pluginSt.meta.DisplayName)
 				}
 			}
-			speedUnit = types.NormalizeFanSpeedUnit(speedUnit)
-			activeProfile := a.deviceManager.ActiveProfile()
-			deviceName := strings.TrimSpace(activeProfile.DisplayName)
-			if deviceName == "" {
-				deviceName = strings.TrimSpace(activeProfile.Model)
+			if deviceName == "" && a.deviceManager != nil {
+				activeProfile := a.deviceManager.ActiveProfile()
+				deviceName = strings.TrimSpace(activeProfile.DisplayName)
+				if deviceName == "" {
+					deviceName = strings.TrimSpace(activeProfile.Model)
+				}
 			}
 			if deviceName == "" {
 				configProfile := types.ActiveDeviceProfile(&cfg)
@@ -545,6 +564,24 @@ func (a *CoreApp) initSystemTray() {
 	// 自启动场景下延时注册托盘：等待任务栏通知区域稳定后再注册，避免开机快速启动时图标丢失。
 	a.trayManager.SetAutoStartLaunch(a.isAutoStartLaunch)
 	a.trayManager.Init()
+}
+
+func trayFanDisplayFromData(fanData *types.FanData, fallbackUnit string) (uint16, string) {
+	speedUnit := types.NormalizeFanSpeedUnit(fallbackUnit)
+	if fanData == nil {
+		return 0, speedUnit
+	}
+	if strings.EqualFold(strings.TrimSpace(fanData.TelemetryUnit), types.FanSpeedUnitRPM) || fanData.PhysicalRPMValid {
+		rpm := fanData.CurrentRPM
+		if fanData.PhysicalRPMValid && fanData.PhysicalRPM >= 0 {
+			rpm = uint16(fanData.PhysicalRPM)
+		}
+		return rpm, types.FanSpeedUnitRPM
+	}
+	if strings.TrimSpace(fanData.SpeedUnit) != "" {
+		speedUnit = types.NormalizeFanSpeedUnit(fanData.SpeedUnit)
+	}
+	return fanData.CurrentRPM, speedUnit
 }
 
 // cleanup 清理资源

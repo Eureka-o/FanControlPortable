@@ -2,6 +2,7 @@ package guiapp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -22,7 +23,11 @@ const marketplaceProgressEvent = "marketplace-progress"
 func (a *App) marketplaceHTTPClientFactory(timeout time.Duration) marketplace.HTTPClientFactory {
 	return func(bypassProxy bool) *http.Client {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.ResponseHeaderTimeout = 20 * time.Second
+		headerTimeout := 15 * time.Second
+		if timeout > 0 && timeout <= 25*time.Second {
+			headerTimeout = 10 * time.Second
+		}
+		transport.ResponseHeaderTimeout = headerTimeout
 		if bypassProxy {
 			transport.Proxy = nil
 		} else {
@@ -48,9 +53,10 @@ func (a *App) emitMarketplaceProgress(evt marketplace.ProgressEvent) {
 	a.emit(marketplaceProgressEvent, evt)
 }
 
-func (a *App) resolveMarketplaceDirs() (pluginsDir, themesDir, configDir string) {
+func (a *App) resolveMarketplaceDirs() (pluginsDir, driversDir, themesDir, configDir string) {
 	installDir := config.GetInstallDir()
 	pluginsDir = filepath.Join(installDir, "plugins")
+	driversDir = filepath.Join(installDir, "drivers")
 	themesDir = filepath.Join(installDir, "themes")
 	if a.themeManager != nil {
 		if resolved := strings.TrimSpace(a.themeManager.ResolveDir()); resolved != "" {
@@ -61,7 +67,7 @@ func (a *App) resolveMarketplaceDirs() (pluginsDir, themesDir, configDir string)
 	if cfg, err := a.GetConfig(); err == nil && strings.TrimSpace(cfg.ConfigPath) != "" {
 		configDir = filepath.Dir(cfg.ConfigPath)
 	}
-	return pluginsDir, themesDir, configDir
+	return pluginsDir, driversDir, themesDir, configDir
 }
 
 // FetchMarketplaceCatalog downloads and evaluates catalog.json from the official GitHub repo or custom URL/path.
@@ -82,6 +88,23 @@ func (a *App) FetchMarketplaceCatalog(catalogURL string) (*marketplace.CatalogVi
 			installedPlugins[item.ID] = item
 		}
 	}
+	if drivers, err := a.GetDeviceDrivers(); err == nil {
+		for _, item := range drivers {
+			if item.Source != "external-driver" {
+				continue
+			}
+			installedPlugins[item.ID] = plugins.PluginInfo{
+				ID:        item.ID,
+				Name:      item.Name,
+				Kind:      plugins.KindExternal,
+				Category:  plugins.CategoryDeviceDriver,
+				Runtime:   item.Runtime,
+				Version:   item.Version,
+				Enabled:   item.Enabled,
+				Supported: item.Supported,
+			}
+		}
+	}
 
 	installedThemes := map[string]marketplace.InstalledThemeMeta{}
 	for _, t := range a.ListThemes() {
@@ -94,7 +117,7 @@ func (a *App) FetchMarketplaceCatalog(catalogURL string) (*marketplace.CatalogVi
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	return marketplace.FetchCatalog(
+	view, err := marketplace.FetchCatalog(
 		ctx,
 		resolvedURL,
 		plugins.CurrentPlatform(),
@@ -103,11 +126,19 @@ func (a *App) FetchMarketplaceCatalog(catalogURL string) (*marketplace.CatalogVi
 		installedThemes,
 		a.marketplaceHTTPClientFactory(20*time.Second),
 	)
+	if err == nil && view != nil {
+		if fps := marketplace.ExtractHardwareFingerprints(view); len(fps) > 0 {
+			if raw, mErr := json.Marshal(fps); mErr == nil {
+				_, _ = a.sendRequest(ipc.ReqSyncHardwareFingerprints, ipc.SyncHardwareFingerprintsParams{Entries: raw})
+			}
+		}
+	}
+	return view, err
 }
 
 // InstallMarketplacePlugin downloads, verifies SHA256, and installs or stages a plugin package.
 func (a *App) InstallMarketplacePlugin(pluginID, downloadURL, expectedSHA256 string) (*marketplace.InstallResult, error) {
-	pluginsDir, _, _ := a.resolveMarketplaceDirs()
+	pluginsDir, _, _, _ := a.resolveMarketplaceDirs()
 
 	isRunningSidecar := false
 	isLoadedInproc := false
@@ -178,6 +209,7 @@ func (a *App) InstallMarketplacePlugin(pluginID, downloadURL, expectedSHA256 str
 	if isRunningSidecar {
 		_, _ = a.SetPluginEnabled(pluginID, false)
 	}
+	_, _ = a.sendRequest(ipc.ReqPreparePluginHotReload, ipc.PluginIDParams{PluginID: pluginID})
 
 	result, err := marketplace.InstallPluginFromZip(
 		zipPath,
@@ -198,7 +230,9 @@ func (a *App) InstallMarketplacePlugin(pluginID, downloadURL, expectedSHA256 str
 		return nil, err
 	}
 
-	_, _ = a.RefreshPlugins()
+	_, _ = a.sendRequest(ipc.ReqFinishPluginHotReload, ipc.FinishPluginHotReloadParams{
+		PluginID: result.ID,
+	})
 	if result.RestartRequired {
 		_, _ = a.sendRequest(ipc.ReqMarkPluginPendingRestart, ipc.PluginIDParams{PluginID: result.ID})
 	} else if isRunningSidecar && wasEnabled {
@@ -217,7 +251,7 @@ func (a *App) InstallMarketplacePlugin(pluginID, downloadURL, expectedSHA256 str
 
 // UninstallPlugin removes a sidecar/frontend plugin or schedules an inproc DLL for removal on Core restart.
 func (a *App) UninstallPlugin(pluginID string, removeData bool) (*marketplace.InstallResult, error) {
-	pluginsDir, _, configDir := a.resolveMarketplaceDirs()
+	pluginsDir, _, _, configDir := a.resolveMarketplaceDirs()
 
 	isLoadedInproc := false
 	isSidecar := false
@@ -233,6 +267,7 @@ func (a *App) UninstallPlugin(pluginID string, removeData bool) (*marketplace.In
 	if isSidecar {
 		_, _ = a.SetPluginEnabled(pluginID, false)
 	}
+	_, _ = a.sendRequest(ipc.ReqPreparePluginHotReload, ipc.PluginIDParams{PluginID: pluginID})
 
 	result, err := marketplace.UninstallPlugin(pluginsDir, configDir, pluginID, isLoadedInproc, removeData)
 	if err != nil {
@@ -241,14 +276,14 @@ func (a *App) UninstallPlugin(pluginID string, removeData bool) (*marketplace.In
 	if result.RestartRequired {
 		_, _ = a.sendRequest(ipc.ReqMarkPluginPendingRestart, ipc.PluginIDParams{PluginID: pluginID})
 	} else {
-		_, _ = a.RefreshPlugins()
+		_, _ = a.sendRequest(ipc.ReqFinishPluginHotReload, ipc.FinishPluginHotReloadParams{PluginID: pluginID})
 	}
 	return result, nil
 }
 
 // InstallMarketplaceTheme downloads, verifies SHA256, and hot-installs a theme package without restart.
 func (a *App) InstallMarketplaceTheme(themeID, downloadURL, expectedSHA256 string) (*marketplace.InstallResult, error) {
-	_, themesDir, _ := a.resolveMarketplaceDirs()
+	_, _, themesDir, _ := a.resolveMarketplaceDirs()
 	a.emitMarketplaceProgress(marketplace.ProgressEvent{
 		Kind:    "theme",
 		ID:      themeID,
@@ -316,12 +351,12 @@ func (a *App) UninstallTheme(themeID string) error {
 	if a.themeManager != nil && a.themeManager.IsBuiltin(themeID) {
 		return fmt.Errorf("内置基础主题不支持卸载: %s", themeID)
 	}
-	_, themesDir, _ := a.resolveMarketplaceDirs()
+	_, _, themesDir, _ := a.resolveMarketplaceDirs()
 	return marketplace.UninstallTheme(themesDir, themeID)
 }
 
 // ImportMarketplacePackage opens a local .zip file dialog (or uses zipPath directly when provided)
-// and installs either a plugin or theme package cleanly.
+// and installs a plugin, device driver, or theme package into its dedicated directory.
 func (a *App) ImportMarketplacePackage(zipPath string) (*marketplace.InstallResult, error) {
 	selected := strings.TrimSpace(zipPath)
 	if selected == "" {
@@ -348,16 +383,21 @@ func (a *App) ImportMarketplacePackage(zipPath string) (*marketplace.InstallResu
 		return nil, err
 	}
 	if kind == "theme" {
-		_, themesDir, _ := a.resolveMarketplaceDirs()
+		_, _, themesDir, _ := a.resolveMarketplaceDirs()
 		return marketplace.InstallThemeFromZip(selected, themesDir, "")
 	}
+	if kind == "device-driver" {
+		return a.ImportDeviceDriverPackage(selected)
+	}
 
-	pluginsDir, _, _ := a.resolveMarketplaceDirs()
+	pluginsDir, _, _, _ := a.resolveMarketplaceDirs()
 	res, err := marketplace.InstallPluginFromZip(selected, pluginsDir, "", plugins.CurrentPlatform(), version.Get(), false)
 	if err != nil {
 		return nil, err
 	}
-	_, _ = a.RefreshPlugins()
+	_, _ = a.sendRequest(ipc.ReqFinishPluginHotReload, ipc.FinishPluginHotReloadParams{
+		PluginID: res.ID,
+	})
 	if res.RestartRequired {
 		_, _ = a.sendRequest(ipc.ReqMarkPluginPendingRestart, ipc.PluginIDParams{PluginID: res.ID})
 	}

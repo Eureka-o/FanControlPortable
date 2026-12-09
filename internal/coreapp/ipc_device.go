@@ -1,9 +1,12 @@
 package coreapp
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/Eureka-o/FanControlPortable/internal/deviceprofileexec"
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 )
@@ -120,6 +123,111 @@ func (a *CoreApp) handleDeviceIPCRequest(req ipc.Request) (ipc.Response, bool) {
 			return a.errorResponse(err.Error()), true
 		}
 		return a.dataResponse(ports), true
+
+	case ipc.ReqGetDeviceDrivers:
+		if a.driverManager != nil {
+			a.driverManager.RefreshExternal()
+		}
+		return a.dataResponse(a.GetDeviceDrivers()), true
+
+	case ipc.ReqSetDeviceDriverEnabled:
+		var params ipc.SetDeviceDriverEnabledParams
+		if err := json.Unmarshal(req.Data, &params); err != nil {
+			return a.errorResponse("解析设备驱动开关参数失败: " + err.Error()), true
+		}
+		updated, err := a.SetDeviceDriverEnabled(params.DriverID, params.Enabled)
+		if err != nil {
+			return a.errorResponse(err.Error()), true
+		}
+		return a.dataResponse(updated), true
+
+	case ipc.ReqGetActiveDeviceDriver:
+		return a.dataResponse(a.ActiveDeviceDriverContext()), true
+
+	case ipc.ReqSaveDeviceDriverSettings:
+		var params ipc.SaveDeviceDriverSettingsParams
+		if err := json.Unmarshal(req.Data, &params); err != nil {
+			return a.errorResponse("解析设备驱动设置参数失败: " + err.Error()), true
+		}
+		applied, err := a.SaveDeviceDriverSettings(params.DriverID, params.Endpoint, params.InstanceVersion, params.Settings)
+		if err != nil {
+			return a.errorResponse(err.Error()), true
+		}
+		return a.dataResponse(ipc.SaveDeviceDriverSettingsResult{
+			Saved:                 true,
+			AppliedToActiveDevice: applied,
+		}), true
+
+	case ipc.ReqGetHardwareRecommendations:
+		return a.dataResponse(a.GetHardwareRecommendations()), true
+
+	case ipc.ReqSyncHardwareFingerprints:
+		var params ipc.SyncHardwareFingerprintsParams
+		if err := json.Unmarshal(req.Data, &params); err != nil {
+			return a.errorResponse("解析硬件指纹同步参数失败: " + err.Error()), true
+		}
+		var entries []driver.HardwareFingerprintEntry
+		if len(params.Entries) > 0 {
+			if err := json.Unmarshal(params.Entries, &entries); err != nil {
+				return a.errorResponse("解析硬件指纹列表失败: " + err.Error()), true
+			}
+		}
+		a.UpdateHardwareFingerprintCatalog(entries)
+		return a.dataResponse(a.GetHardwareRecommendations()), true
+
+	case ipc.ReqPrepareDeviceDriverHotReload:
+		var params ipc.DeviceDriverIDParams
+		if err := json.Unmarshal(req.Data, &params); err != nil {
+			return a.errorResponse("解析设备驱动热重载准备参数失败: " + err.Error()), true
+		}
+		id := strings.TrimSpace(params.DriverID)
+		if id != "" {
+			a.RevokePluginDriver(id, "driver-hot-reload-prepare")
+			if a.driverManager != nil {
+				_, _ = a.driverManager.SetExternalEnabled(id, false)
+			}
+		}
+		return a.successResponse(true), true
+
+	case ipc.ReqFinishDeviceDriverHotReload:
+		var params ipc.FinishDeviceDriverHotReloadParams
+		if err := json.Unmarshal(req.Data, &params); err != nil {
+			return a.errorResponse("解析设备驱动热重载完成参数失败: " + err.Error()), true
+		}
+		id := strings.TrimSpace(params.DriverID)
+		if a.driverManager != nil {
+			if id != "" {
+				_ = a.driverManager.ReloadExternalPlugin(id, func(did string) {
+					a.RevokePluginDriver(did, "driver-hot-reload-commit")
+				}, nil)
+			} else {
+				a.driverManager.RefreshExternal()
+			}
+		}
+		if id != "" && params.AutoEnable {
+			_, _ = a.setDeviceDriverEnabledWithOptions(id, true, params.PreemptIfBusy)
+		} else if id != "" && a.configManager != nil && !a.monitorOnlyActive() {
+			cfg := a.configManager.Get()
+			if a.isDeviceDriverEnabled(cfg, id) && (params.PreemptIfBusy || !a.isAnyCoolerConnected()) {
+				a.safeGo("hot-reload-driver-connect", func() {
+					if ok, _ := a.TryConnectDeviceDriver(context.Background(), "", true); ok {
+						a.startTemperatureMonitoring()
+					}
+				})
+			}
+		}
+		return a.dataResponse(a.GetDeviceDrivers()), true
+
+	case ipc.ReqConnectDeviceDriver:
+		var params ipc.DeviceDriverIDParams
+		if err := json.Unmarshal(req.Data, &params); err != nil {
+			return a.errorResponse("解析连接设备驱动参数失败: " + err.Error()), true
+		}
+		ok, err := a.ConnectDeviceDriver(context.Background(), params.DriverID)
+		if err != nil {
+			return a.errorResponse(err.Error()), true
+		}
+		return a.successResponse(ok), true
 
 	default:
 		return ipc.Response{}, false

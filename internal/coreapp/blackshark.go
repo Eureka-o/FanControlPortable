@@ -25,6 +25,7 @@ import (
 	"github.com/Eureka-o/FanControlPortable/internal/curveprofiles"
 	"github.com/Eureka-o/FanControlPortable/internal/device"
 	"github.com/Eureka-o/FanControlPortable/internal/deviceproto"
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
 	"github.com/Eureka-o/FanControlPortable/internal/scene"
 	"github.com/Eureka-o/FanControlPortable/internal/screenimg"
@@ -1721,10 +1722,26 @@ func (a *CoreApp) beginBlackSharkImageTransfer(parent context.Context) (context.
 	budget, _ := a.blackSharkImageTransferBudget()
 	ctx, cancel := context.WithTimeout(parent, budget)
 
+	arbLease, leaseErr := a.arbiterWrite().AcquireLease(
+		a.syncWriteArbiterGenerationIfOpen(),
+		"blackshark-image-transfer",
+		driver.WireExclusiveLeaseScope(),
+		budget,
+	)
+	if leaseErr != nil {
+		cancel()
+		return nil, func() {}, fmt.Errorf("当前存在其他设备独占任务，无法开始屏幕图片传输: %w", leaseErr)
+	}
+	stopLeaseCancelLink := context.AfterFunc(arbLease.Ctx, cancel)
+
 	a.blackSharkImageTransferMu.Lock()
 	if len(a.blackSharkImageTransfers) > 0 {
 		inFlight := len(a.blackSharkImageTransfers)
 		a.blackSharkImageTransferMu.Unlock()
+		stopLeaseCancelLink()
+		if arbLease.Release != nil {
+			arbLease.Release()
+		}
 		cancel()
 		return nil, func() {}, fmt.Errorf("已有 %d 个屏幕图片传输在进行，等它结束再试", inFlight)
 	}
@@ -1740,10 +1757,14 @@ func (a *CoreApp) beginBlackSharkImageTransfer(parent context.Context) (context.
 	a.pauseBlackSharkHostInfoForBulkOp()
 
 	done := func() {
+		stopLeaseCancelLink()
 		cancel()
 		a.blackSharkImageTransferMu.Lock()
 		delete(a.blackSharkImageTransfers, id)
 		a.blackSharkImageTransferMu.Unlock()
+		if arbLease.Release != nil {
+			arbLease.Release()
+		}
 		// 恢复推送必须做：不恢复的话 LCD 参数页会停在最后一帧不动。
 		a.resumeBlackSharkHostInfoAfterBulkOp()
 		// 结束时刻留痕：监控循环靠它把"这一段的停摆"归因到本机，而不是误判成系统睡眠。

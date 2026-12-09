@@ -447,7 +447,10 @@ export default function PluginsSection({ config, onConfigChange }: PluginsSectio
   }, [config, legionConfig, onConfigChange, t]);
 
   const fnqPlugin = useMemo(() => plugins.find((item) => item.id === LEGION_FNQ_PLUGIN_ID), [plugins]);
-  const externalPlugins = useMemo(() => plugins.filter((item) => item.kind === 'external'), [plugins]);
+  const externalPlugins = useMemo(
+    () => plugins.filter((item) => item.kind === 'external' && item.category !== 'device-driver'),
+    [plugins],
+  );
   const runningExternalCount = useMemo(
     () => externalPlugins.filter((item) => item.running || item.state === 'ready').length,
     [externalPlugins],
@@ -890,7 +893,11 @@ export default function PluginsSection({ config, onConfigChange }: PluginsSectio
                         >
                           <div className="flow-root">
                             {hasDeclarativeSettings && (
-                              <PluginDeclarativeSettings pluginId={plugin.id} fields={plugin.settings!} />
+                              <PluginDeclarativeSettings
+                                pluginId={plugin.id}
+                                instanceVersion={plugin.instanceVersion}
+                                fields={plugin.settings!}
+                              />
                             )}
 
                             {hasCustomSettings && (

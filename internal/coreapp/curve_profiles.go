@@ -44,7 +44,9 @@ func (a *CoreApp) applyConnectedRuntimeCurveState() (types.AppConfig, bool, erro
 		return cfg, false, nil
 	}
 
-	changed := loadDeviceFanCurveStateForProfile(&cfg, profile, unit, runtimeCurveUseCurrentIfMissing(&cfg, unit, true))
+	isPluginDriver := strings.HasPrefix(strings.TrimSpace(profile.ID), "driver.")
+	useCurrentIfMissing := !isPluginDriver && runtimeCurveUseCurrentIfMissing(&cfg, unit, true)
+	changed := loadDeviceFanCurveStateForProfile(&cfg, profile, unit, useCurrentIfMissing)
 	if curveprofiles.NormalizeConfigForUnit(&cfg, unit) {
 		changed = true
 	}
@@ -64,7 +66,11 @@ func (a *CoreApp) applyConnectedRuntimeCurveState() (types.AppConfig, bool, erro
 	if isBlackSharkCurveScopeKey(runtimeDeviceKey) && upgradeBlackSharkManualGearRPM(&cfg, unit) {
 		changed = true
 	}
-	if syncSmartControlOffsetsForDeviceKey(&cfg, runtimeDeviceKey) {
+	if isPluginDriver {
+		if syncSmartControlOffsetsForDeviceKeyIsolated(&cfg, runtimeDeviceKey) {
+			changed = true
+		}
+	} else if syncSmartControlOffsetsForDeviceKey(&cfg, runtimeDeviceKey) {
 		changed = true
 	}
 	if storeDeviceFanCurveStateForKeyAndUnit(&cfg, runtimeDeviceKey, cfg, unit) {
@@ -73,8 +79,7 @@ func (a *CoreApp) applyConnectedRuntimeCurveState() (types.AppConfig, bool, erro
 	if !changed {
 		// 前端 config.fanCurve 只由 EventConfigUpdate 更新、连接后不主动拉 config；若这里因"没变"而不
 		// 广播，前端手里可能仍是上一个设备的曲线，曲线页会在连接瞬间先画错。
-		// 必须带黑鲨作用域判据：本函数是所有设备共享的连接路径，无条件广播就是对非黑鲨设备的行为改变。
-		if isBlackSharkCurveScopeKey(runtimeDeviceKey) && a.ipcServer != nil {
+		if (isBlackSharkCurveScopeKey(runtimeDeviceKey) || isPluginDriver) && a.ipcServer != nil {
 			a.ipcServer.BroadcastEvent(ipc.EventConfigUpdate, cfg)
 		}
 		return cfg, false, nil

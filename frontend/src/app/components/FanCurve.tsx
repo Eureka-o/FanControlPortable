@@ -38,7 +38,7 @@ import { apiService } from '../services/api';
 import { useTemperatureHistory } from '../hooks/useTemperatureHistory';
 import { HISTORY_SERIES_ORDER, HISTORY_TIMELINE_EVENT_ORDER, useHistoryDisplayPreferences } from '../hooks/useHistoryDisplayPreferences';
 import { useLocale } from '../lib/i18n';
-import { getFanSpeedUnit, getFanSpeedRange, getFanSpeedTicks, fanSpeedUnitLabel } from '../lib/fan-speed';
+import { getFanSpeedUnit, getFanSpeedRange, getFanSpeedTicks, fanSpeedUnitLabel, getDriverMinActivePercent, type FanSpeedUnit } from '../lib/fan-speed';
 import { downsampleHistoryPoints, HISTORY_RETENTION_HOUR_OPTIONS, type HistorySeriesKey, type TemperatureHistoryPoint } from '../lib/temperature-history';
 import {
   cancelCurveEditorSwitch,
@@ -771,7 +771,11 @@ const HistoryPowerChart = dynamic(() => import('./fan-curve-charts').then((mod) 
 const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, fanData, temperature: temperatureProp, runtimeDeviceProfile, runtimeDeviceCapabilities, deviceModel, focusTarget, onFocusHandled, historyOnly = false }: FanCurveProps) {
   const storeFanTransport = useAppStore((state) => state.fanData?.transport ?? '');
   const storeFanSpeedUnit = useAppStore((state) => state.fanData?.speedUnit ?? '');
+  const storeFanTelemetryUnit = useAppStore((state) => state.fanData?.telemetryUnit ?? '');
+  const storeFanPhysicalValid = useAppStore((state) => Boolean(state.fanData?.physicalRpmValid));
   const storeFlyDigiCapability = useAppStore((state) => state.fanData?.flyDigiCapability ?? null);
+  const storeDriverMinActivePercent = useAppStore((state) => getDriverMinActivePercent(state.fanData));
+  const driverMinActivePercent = fanData ? getDriverMinActivePercent(fanData) : storeDriverMinActivePercent;
   const fanTransport = fanData?.transport || storeFanTransport;
   const fanSpeedUnit = fanData?.speedUnit || storeFanSpeedUnit;
   const fanCapabilitiesMeta = useMemo(
@@ -940,6 +944,13 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
   }, [fanSpeedUnit, fanTransport, isConnected, runtimeDeviceCapabilities, runtimeDeviceProfile]);
   const speedUnit = useMemo(() => getFanSpeedUnit(fanCapabilitiesMeta as any, config as any, runtimeProfileForSpeed as any), [config, fanCapabilitiesMeta, runtimeProfileForSpeed]);
   const speedUnitSuffix = fanSpeedUnitLabel(speedUnit);
+  const isSplitDomainHistoryTelemetry = useMemo(() => {
+    if (speedUnit !== 'percent') return false;
+    const rawTelemetry = (fanData?.telemetryUnit || storeFanTelemetryUnit).trim().toLowerCase();
+    return rawTelemetry === 'rpm' || Boolean(fanData?.physicalRpmValid) || storeFanPhysicalValid;
+  }, [fanData?.physicalRpmValid, fanData?.telemetryUnit, speedUnit, storeFanPhysicalValid, storeFanTelemetryUnit]);
+  const historyFanUnit: FanSpeedUnit = isSplitDomainHistoryTelemetry ? 'rpm' : speedUnit;
+  const historyFanUnitSuffix = fanSpeedUnitLabel(historyFanUnit);
   const configuredSpeedRange = useMemo(() => getFanSpeedRange(config as any, speedUnit, runtimeProfileForSpeed as any), [config, runtimeProfileForSpeed, speedUnit]);
   const speedRange = useMemo(() => ({
     min: configuredSpeedRange.min,
@@ -979,6 +990,25 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
 	    retentionHours: historyRetentionHours,
 	    setRetentionHours: setHistoryRetentionHours,
 	  } = useTemperatureHistory();
+
+  const historyFanSpeedRange = useMemo(() => {
+    if (!isSplitDomainHistoryTelemetry) {
+      return speedRange;
+    }
+    let maxObserved = 0;
+    for (const pt of temperatureHistory) {
+      const val = Number(pt.fanRpm || 0);
+      if (Number.isFinite(val) && val > maxObserved) {
+        maxObserved = val;
+      }
+    }
+    const maxRpm = Math.max(4000, Math.ceil(maxObserved / 500) * 500);
+    return {
+      min: 0,
+      max: maxRpm,
+      ticks: getFanSpeedTicks(0, maxRpm),
+    };
+  }, [isSplitDomainHistoryTelemetry, speedRange, temperatureHistory]);
 
   useEffect(() => {
     setHistoryZoomSelect(null);
@@ -1355,7 +1385,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
       }
       const rawFan = Number(point.fanRpm || 0);
       if (rawFan > 0) {
-        const fan = normalizeSpeedValue(rawFan, speedRange.min, speedRange.max);
+        const fan = normalizeSpeedValue(rawFan, historyFanSpeedRange.min, historyFanSpeedRange.max);
         fanPeak = Math.max(fanPeak, fan);
         fanSum += fan;
         fanCount += 1;
@@ -1391,7 +1421,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
       gpuPowerPeak,
       gpuPowerAverage: average(gpuPowerSum, gpuPowerCount),
     };
-  }, [historySummaryPoints, locale, speedRange.max, speedRange.min, t]);
+  }, [historyFanSpeedRange.max, historyFanSpeedRange.min, historySummaryPoints, locale, t]);
 
   // 缩放窗口先作用在原始点（时间戳与取值映射无关），再降采样，最后才做逐点取值映射与统计，
   // 让每个刷新周期（约 5s 一点）的重活都落在 ≤601 点的显示切片上；与首页详图保持一致，显著减轻 SVG DOM 与重绘开销。
@@ -1430,7 +1460,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
         ...point,
         cpuTemp: point.cpuTemp > 0 ? point.cpuTemp : undefined,
         gpuTemp: point.gpuTemp > 0 ? point.gpuTemp : undefined,
-        fanRpm: rawFanRpm > 0 ? normalizeSpeedValue(rawFanRpm, speedRange.min, speedRange.max) : undefined,
+        fanRpm: rawFanRpm > 0 ? normalizeSpeedValue(rawFanRpm, historyFanSpeedRange.min, historyFanSpeedRange.max) : undefined,
         cpuPowerWatts: cpuPowerWatts >= MIN_VALID_POWER_WATTS ? Math.round(cpuPowerWatts * 10) / 10 : undefined,
         gpuPowerWatts: gpuPowerWatts >= MIN_VALID_POWER_WATTS ? Math.round(gpuPowerWatts * 10) / 10 : undefined,
         totalPowerWatts,
@@ -1444,7 +1474,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
       powerMax,
       hasPower: maxPower > 0,
     };
-  }, [historyDisplayPoints, historySeriesVisibility.cpuPower, historySeriesVisibility.gpuPower, historySeriesVisibility.totalPower, speedRange.max, speedRange.min]);
+  }, [historyDisplayPoints, historyFanSpeedRange.max, historyFanSpeedRange.min, historySeriesVisibility.cpuPower, historySeriesVisibility.gpuPower, historySeriesVisibility.totalPower]);
   // 降采样提前后，“缩放窗口的图表数据 / 图表显示数据 / 统计输入”收敛为同一份切片。
   const zoomedHistoryChartData = historyChartStats.data;
   const historyDisplayData = zoomedHistoryChartData;
@@ -1684,7 +1714,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
         return [];
       }
       const value = series.key === 'fan'
-        ? `${formatSpeedValue(numericValue)}${speedUnitSuffix}`
+        ? `${formatSpeedValue(numericValue)}${historyFanUnitSuffix}`
         : series.axisId === 'power'
           ? `${formatPowerValue(numericValue)} W`
           : `${numericValue} °C`;
@@ -1716,7 +1746,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
         </div>
       </div>
     );
-  }, [historySeriesMeta, historySeriesVisibility, historySplitTooltipByChart, locale, speedUnitSuffix]);
+  }, [historyFanUnitSuffix, historySeriesMeta, historySeriesVisibility, historySplitTooltipByChart, locale]);
 
   const renderThermalHistoryTooltip = useCallback(
     (props: any) => renderHistoryTooltip(props, 'thermal'),
@@ -3601,6 +3631,11 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
               </div>
               <div className="flex items-center gap-1.5">
                 <span>{t('fanCurve.hints.dragPoint')} ({speedUnitSuffix})</span>
+                {speedUnit === 'percent' && driverMinActivePercent > 0 && (
+                  <span className="rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+                    {t('fanCurve.hints.driverStartupFloor', { minActive: driverMinActivePercent })}
+                  </span>
+                )}
                 {supportsLowRpmGuidance && (
                   <button
                     type="button"
@@ -3914,7 +3949,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
                   [t('fanCurve.history.summary.cpuPeak'), historySummary.cpuPeak ? `${historySummary.cpuPeak}°C` : '--', historySummary.cpuAverage ? t('fanCurve.history.summary.averageTemperature', { value: historySummary.cpuAverage }) : t('fanCurve.history.summary.noCpuTemperature')],
                   [t('fanCurve.history.summary.gpuPeak'), historySummary.gpuPeak ? `${historySummary.gpuPeak}°C` : '--', historySummary.gpuAverage ? t('fanCurve.history.summary.averageTemperature', { value: historySummary.gpuAverage }) : t('fanCurve.history.summary.noGpuTemperature')],
                   ...(!monitorOnlyActive
-                    ? [[t('fanCurve.history.summary.fanPeak'), historySummary.fanPeak ? `${formatSpeedValue(historySummary.fanPeak)}${speedUnitSuffix}` : '--', historySummary.fanAverage ? t('fanCurve.history.summary.averageFan', { value: formatSpeedValue(historySummary.fanAverage), unit: speedUnitSuffix }) : t('fanCurve.history.summary.noFanData')]]
+                    ? [[t('fanCurve.history.summary.fanPeak'), historySummary.fanPeak ? `${formatSpeedValue(historySummary.fanPeak)}${historyFanUnitSuffix}` : '--', historySummary.fanAverage ? t('fanCurve.history.summary.averageFan', { value: formatSpeedValue(historySummary.fanAverage), unit: historyFanUnitSuffix }) : t('fanCurve.history.summary.noFanData')]]
                     : []),
                   [t('fanCurve.history.summary.cpuPowerPeak'), historySummary.cpuPowerPeak ? `${formatPowerValue(historySummary.cpuPowerPeak)} W` : '-- W', historySummary.cpuPowerAverage ? t('fanCurve.history.summary.averagePower', { value: formatPowerValue(historySummary.cpuPowerAverage) }) : t('fanCurve.history.summary.noPowerData')],
                   [t('fanCurve.history.summary.gpuPowerPeak'), historySummary.gpuPowerPeak ? `${formatPowerValue(historySummary.gpuPowerPeak)} W` : '-- W', historySummary.gpuPowerAverage ? t('fanCurve.history.summary.averagePower', { value: formatPowerValue(historySummary.gpuPowerAverage) }) : t('fanCurve.history.summary.noPowerData')],
@@ -3980,7 +4015,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
                         data={historyDisplayData}
                         timeDomain={historyTimeDomain}
                         monitorOnlyActive={monitorOnlyActive}
-                        speedRange={speedRange}
+                        speedRange={historyFanSpeedRange}
                         temperatureRange={temperatureRange}
                         temperatureTicks={historyTempTicks}
                         visibleThermalSeries={visibleThermalSeries}
@@ -3990,7 +4025,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
                         renderStatistics={renderHistoryStatistics}
                         zoomSelectionBounds={historyZoomSelectionBounds}
                         tooltipContent={renderThermalHistoryTooltip}
-                        speedUnitSuffix={speedUnitSuffix}
+                        speedUnitSuffix={historyFanUnitSuffix}
                         onMouseDown={handleHistoryZoomMouseDown}
                         onMouseMove={handleHistoryZoomMouseMove}
                         onMouseUp={handleHistoryZoomMouseUp}

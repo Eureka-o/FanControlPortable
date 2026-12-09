@@ -1,9 +1,11 @@
 package coreapp
 
 import (
+	"context"
 	"sync"
 	"time"
 
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 )
 
@@ -126,6 +128,35 @@ func (a *CoreApp) setTargetSpeed(value int, unit string) bool {
 //   - 主机侧调速：主机按目标转速向设备发 form=0 固定值帧（上游同款，见设备层
 //     `setBlackSharkHIDTargetSpeedLocked`），偏差由闸门日志的实测转速持续观测。
 func (a *CoreApp) setTargetSpeedWithMode(value int, unit string, blackSharkInverter bool) bool {
+	if st := a.activePluginSession(); st != nil {
+		sendUnit := st.controlUnit
+		sendVal := normalizePluginDriverTarget(st, value, unit)
+		done := make(chan bool, 1)
+		a.arbiterWrite().Submit(driver.WriteTask{
+			Priority:          driver.PriorityManualOrSettings,
+			Generation:        st.generation,
+			ControlEpoch:      a.arbiterWrite().ControlEpoch(),
+			Intent:            "manual-speed",
+			HasTarget:         true,
+			TargetValue:       sendVal,
+			TargetUnit:        sendUnit,
+			KeepaliveInterval: st.meta.KeepaliveInterval,
+			Execute: func(ctx context.Context) (driver.WriteOutcome, error) {
+				if err := st.driver.SetTargetSpeed(ctx, sendVal, sendUnit); err != nil {
+					return driver.OutcomeFailed, err
+				}
+				return driver.OutcomeWritten, nil
+			},
+			OnDone: func(r driver.WriteResult) {
+				done <- (r.Outcome == driver.OutcomeWritten)
+			},
+		})
+		ok := <-done
+		if ok {
+			a.connectionFlights.markSuccessfulWrite()
+		}
+		return ok
+	}
 	// 黑鲨（RPM 域）：变频/固定两条路都在这里分流。
 	if a.deviceManager != nil && types.IsBlackSharkDeviceProfileID(a.deviceManager.ActiveProfile().ID) &&
 		types.IsRPMSpeedUnit(unit) {

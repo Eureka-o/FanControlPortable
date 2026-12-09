@@ -1,6 +1,9 @@
 package marketplace
 
-import "github.com/Eureka-o/FanControlPortable/internal/plugins"
+import (
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
+	"github.com/Eureka-o/FanControlPortable/internal/plugins"
+)
 
 const (
 	DefaultCatalogURL = "https://raw.githubusercontent.com/Eureka-o/FanControl-Plugins/main/catalog.json"
@@ -16,6 +19,7 @@ type Catalog struct {
 	SchemaVersion int           `json:"schemaVersion"`
 	UpdatedAt     string        `json:"updatedAt"`
 	Plugins       []PluginEntry `json:"plugins"`
+	Drivers       []PluginEntry `json:"drivers,omitempty"`
 	Themes        []ThemeEntry  `json:"themes"`
 }
 
@@ -26,15 +30,19 @@ type PluginEntry struct {
 	Version         string   `json:"version"`
 	Description     string   `json:"description"`
 	Author          string   `json:"author"`
-	Category        string   `json:"category"`
-	Runtime         string   `json:"runtime"` // inproc-dll | sidecar | frontend-only
-	UISlot          string   `json:"uiSlot"`  // sidebar-page | settings-panel | none
-	Platform        string   `json:"platform"`
-	MinCoreVersion  string   `json:"minCoreVersion,omitempty"`
-	ProtocolVersion int      `json:"protocolVersion"`
-	HostAPIVersion  int      `json:"hostApiVersion,omitempty"`
-	Capabilities    []string `json:"capabilities,omitempty"`
-	RestartRequired bool     `json:"restartRequired"`
+	Category        string                         `json:"category"`
+	Runtime         string                         `json:"runtime"` // inproc-dll | sidecar | frontend-only | lua-driver
+	Role            string                         `json:"role,omitempty"`
+	DeviceFamily    string                         `json:"deviceFamily,omitempty"`
+	Transport       string                         `json:"transport,omitempty"`
+	UISlot          string                         `json:"uiSlot"` // sidebar-page | settings-panel | none
+	Platform        string                         `json:"platform"`
+	MinCoreVersion  string                         `json:"minCoreVersion,omitempty"`
+	ProtocolVersion int                            `json:"protocolVersion"`
+	HostAPIVersion  int                            `json:"hostApiVersion,omitempty"`
+	Capabilities    []string                       `json:"capabilities,omitempty"`
+	HardwareMatch   *plugins.HardwareMatchManifest `json:"hardwareMatch,omitempty"`
+	RestartRequired bool                           `json:"restartRequired"`
 	DownloadURL     string   `json:"downloadUrl"`
 	SHA256          string   `json:"sha256"`
 	Size            int64    `json:"size"`
@@ -86,18 +94,21 @@ type CatalogView struct {
 	LatencyMs      int64               `json:"latencyMs,omitempty"`
 	UpdatedAt      string              `json:"updatedAt"`
 	Plugins        []CatalogPluginView `json:"plugins"`
+	Drivers        []CatalogPluginView `json:"drivers"`
 	Themes         []CatalogThemeView  `json:"themes"`
 }
 
 // InstallResult describes the outcome of a plugin/theme install, uninstall, or local zip import.
 type InstallResult struct {
-	Kind            string `json:"kind"` // plugin | theme
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Version         string `json:"version"`
-	Runtime         string `json:"runtime,omitempty"`
-	RestartRequired bool   `json:"restartRequired"`
-	Message         string `json:"message,omitempty"`
+	Kind                 string `json:"kind"` // plugin | theme | driver
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	Version              string `json:"version"`
+	Runtime              string `json:"runtime,omitempty"`
+	RestartRequired      bool   `json:"restartRequired"`
+	ActiveDeviceBusy     bool   `json:"activeDeviceBusy,omitempty"`
+	ConnectedImmediately bool   `json:"connectedImmediately,omitempty"`
+	Message              string `json:"message,omitempty"`
 }
 
 // ProgressEvent is emitted over Wails events during marketplace downloads.
@@ -121,3 +132,42 @@ type InstalledThemeMeta struct {
 }
 
 type InstalledPluginMap = map[string]plugins.PluginInfo
+
+// ExtractHardwareFingerprints builds live hardware recommendation entries from a fetched catalog.
+func ExtractHardwareFingerprints(view *CatalogView) []driver.HardwareFingerprintEntry {
+	if view == nil {
+		return nil
+	}
+	out := make([]driver.HardwareFingerprintEntry, 0)
+	seen := make(map[string]bool)
+	appendEntries := func(items []CatalogPluginView) {
+		for _, entry := range items {
+			if entry.HardwareMatch == nil || seen[entry.ID] {
+				continue
+			}
+			if len(entry.HardwareMatch.HID) == 0 && len(entry.HardwareMatch.BLE) == 0 &&
+				len(entry.HardwareMatch.USB) == 0 && len(entry.HardwareMatch.Serial) == 0 &&
+				len(entry.HardwareMatch.MDNS) == 0 {
+				continue
+			}
+			seen[entry.ID] = true
+			role := entry.Role
+			if role == "" {
+				role = driver.RolePrimaryCooler
+			}
+			out = append(out, driver.HardwareFingerprintEntry{
+				PluginID:      entry.ID,
+				Name:          entry.Name,
+				DeviceFamily:  entry.DeviceFamily,
+				Transport:     entry.Transport,
+				Role:          role,
+				Version:       entry.Version,
+				DownloadSize:  entry.Size,
+				HardwareMatch: entry.HardwareMatch.ToDriverSpec(),
+			})
+		}
+	}
+	appendEntries(view.Drivers)
+	appendEntries(view.Plugins)
+	return out
+}

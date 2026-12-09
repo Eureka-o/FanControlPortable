@@ -48,6 +48,12 @@ export interface FanData {
   workMode: string;
   transport?: string;
   speedUnit?: string;
+  controlUnit?: string;
+  telemetryUnit?: string;
+  physicalRpm?: number;
+  physicalRpmValid?: boolean;
+  operationalState?: string;
+  stallAlert?: boolean;
   flyDigiCapability?: FlyDigiRuntimeCapability;
 }
 
@@ -115,14 +121,17 @@ export interface RTSSLayoutStatus {
 
 export interface PluginSettingOption {
   label: string;
+  labelI18n?: Record<string, string>;
   value: string;
 }
 
 export interface PluginSettingField {
   key: string;
   title: string;
+  titleI18n?: Record<string, string>;
   description?: string;
-  type: 'boolean' | 'string' | 'number' | 'select' | string;
+  descriptionI18n?: Record<string, string>;
+  type: 'boolean' | 'string' | 'number' | 'select' | 'slider' | string;
   default?: unknown;
   options?: PluginSettingOption[];
   min?: number;
@@ -134,10 +143,13 @@ export interface PluginInfo {
   id: string;
   name: string;
   kind: 'builtin' | 'external' | string;
-  runtime?: 'builtin' | 'inproc-dll' | 'sidecar' | 'frontend-only' | string;
+  runtime?: 'builtin' | 'inproc-dll' | 'sidecar' | 'frontend-only' | 'script-driver' | string;
+  role?: 'primary-cooler' | 'auxiliary-controller' | string;
+  entry?: string;
   uiSlot?: 'sidebar-page' | 'settings-panel' | 'none' | string;
   category?: string;
   version?: string;
+  instanceVersion?: number;
   description?: string;
   capabilities?: string[];
   frontend?: string;
@@ -168,6 +180,66 @@ export interface PluginInfo {
   settings?: PluginSettingField[];
 }
 
+export interface SaveDeviceDriverSettingsResult {
+  saved: boolean;
+  appliedToActiveDevice: boolean;
+}
+
+export interface ManagedDeviceDriverInfo {
+  id: string;
+  name: string;
+  vendor?: string;
+  deviceFamily?: string;
+  transport?: string;
+  source: 'builtin-driver' | 'external-driver' | string;
+  runtime?: string;
+  version?: string;
+  description?: string;
+  controlUnit?: string;
+  telemetryUnit?: string;
+  capabilities?: string[];
+  enabled: boolean;
+  canDisable: boolean;
+  canUninstall: boolean;
+  connected: boolean;
+  endpoint?: string;
+  firmwareVersion?: string;
+  instanceVersion?: number;
+  supported: boolean;
+  reason?: string;
+  settingsSchema?: PluginSettingField[];
+}
+
+export interface ActiveDeviceDriverState {
+  active: boolean;
+  driverId?: string;
+  displayName?: string;
+  firmwareVersion?: string;
+  endpoint?: string;
+  instanceVersion?: number;
+  controlUnit?: string;
+  telemetryUnit?: string;
+  minActiveTarget?: number;
+  maxTarget?: number;
+  supportsZeroTarget?: boolean;
+  settingsSchema?: PluginSettingField[];
+  savedSettings?: Record<string, unknown>;
+}
+
+export interface HardwareRecommendation {
+  pluginId: string;
+  name: string;
+  deviceFamily: string;
+  transport: string;
+  endpointId: string;
+  vid?: number;
+  pid?: number;
+  usagePage?: number;
+  usage?: number;
+  downloadSize?: number;
+  source: 'builtin-index' | 'catalog' | string;
+}
+
 export interface MarketplaceCatalogPlugin {
   id: string;
   name: string;
@@ -175,7 +247,10 @@ export interface MarketplaceCatalogPlugin {
   description: string;
   author: string;
   category: string;
-  runtime: 'inproc-dll' | 'sidecar' | 'frontend-only' | string;
+  runtime: 'inproc-dll' | 'sidecar' | 'frontend-only' | 'lua-driver' | string;
+  role?: string;
+  deviceFamily?: string;
+  transport?: string;
   uiSlot: 'sidebar-page' | 'settings-panel' | 'none' | string;
   platform: string;
   minCoreVersion?: string;
@@ -222,16 +297,19 @@ export interface MarketplaceCatalogView {
   latencyMs?: number;
   updatedAt: string;
   plugins: MarketplaceCatalogPlugin[];
+  drivers?: MarketplaceCatalogPlugin[];
   themes: MarketplaceCatalogTheme[];
 }
 
 export interface MarketplaceInstallResult {
-  kind: 'plugin' | 'theme' | string;
+  kind: 'plugin' | 'theme' | 'driver' | string;
   id: string;
   name: string;
   version: string;
   runtime?: string;
   restartRequired: boolean;
+  activeDeviceBusy?: boolean;
+  connectedImmediately?: boolean;
   message?: string;
 }
 

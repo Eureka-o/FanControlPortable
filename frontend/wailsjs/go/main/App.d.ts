@@ -4,6 +4,7 @@ import {types} from '../models';
 import {guiapp} from '../models';
 import {marketplace} from '../models';
 import {deviceproto} from '../models';
+import {driver} from '../models';
 import {plugins} from '../models';
 import {theme} from '../models';
 import {context} from '../models';
@@ -30,6 +31,8 @@ export function CheckWindowsAutoStart():Promise<boolean>;
 export function ConnectDevice():Promise<boolean>;
 
 export function ConnectDeviceCandidate(arg1:types.DeviceConnectRequest):Promise<boolean>;
+
+export function ConnectDeviceDriver(arg1:string):Promise<boolean>;
 
 export function ConnectNativeDevice(arg1:string):Promise<boolean>;
 
@@ -60,6 +63,8 @@ export function ExportFanCurveProfiles(arg1:Array<string>):Promise<string>;
 export function ExportFanCurveProfilesToFile(arg1:Array<string>):Promise<string>;
 
 export function FetchMarketplaceCatalog(arg1:string):Promise<marketplace.CatalogView>;
+
+export function GetActiveDeviceDriver():Promise<guiapp.ActiveDeviceDriverState>;
 
 export function GetAppVersion():Promise<string>;
 
@@ -95,6 +100,8 @@ export function GetDebugInfo():Promise<Record<string, any>>;
 
 export function GetDeviceDebugFrames():Promise<Array<types.DeviceDebugFrame>>;
 
+export function GetDeviceDrivers():Promise<Array<guiapp.ManagedDeviceDriverState>>;
+
 export function GetDeviceProfiles():Promise<types.DeviceProfilesPayload>;
 
 export function GetDeviceStatus():Promise<Record<string, any>>;
@@ -102,6 +109,8 @@ export function GetDeviceStatus():Promise<Record<string, any>>;
 export function GetFanCurve():Promise<Array<types.FanCurvePoint>>;
 
 export function GetFanCurveProfiles():Promise<types.FanCurveProfilesPayload>;
+
+export function GetHardwareRecommendations():Promise<Array<driver.HardwareRecommendation>>;
 
 export function GetPluginLogs(arg1:string):Promise<Array<string>>;
 
@@ -127,6 +136,8 @@ export function GetUserDeviceProfiles():Promise<Array<types.DeviceProfile>>;
 
 export function HideWindow():Promise<void>;
 
+export function ImportDeviceDriverPackage(arg1:string):Promise<marketplace.InstallResult>;
+
 export function ImportDeviceProfiles(arg1:string):Promise<void>;
 
 export function ImportFanCurveProfiles(arg1:string):Promise<void>;
@@ -134,6 +145,8 @@ export function ImportFanCurveProfiles(arg1:string):Promise<void>;
 export function ImportMarketplacePackage(arg1:string):Promise<marketplace.InstallResult>;
 
 export function InitSystemTray():Promise<void>;
+
+export function InstallMarketplaceDriver(arg1:string,arg2:string,arg3:string):Promise<marketplace.InstallResult>;
 
 export function InstallMarketplacePlugin(arg1:string,arg2:string,arg3:string):Promise<marketplace.InstallResult>;
 
@@ -158,6 +171,8 @@ export function ListThemes():Promise<Array<theme.Meta>>;
 export function ManualSetFanSpeed(arg1:number):Promise<boolean>;
 
 export function OnWindowClosing(arg1:context.Context):Promise<boolean>;
+
+export function OpenDriversFolder():Promise<void>;
 
 export function OpenPluginsFolder():Promise<void>;
 
@@ -204,6 +219,8 @@ export function RestoreBlackSharkConfigFromFile():Promise<types.BlackSharkConfig
 export function ResumeUpdateDownload():Promise<boolean>;
 
 export function SaveAxisNoiseProfile(arg1:types.AxisNoiseProfile):Promise<types.AxisNoiseProfile>;
+
+export function SaveDeviceDriverSettings(arg1:string,arg2:string,arg3:number,arg4:Record<string, any>):Promise<ipc.SaveDeviceDriverSettingsResult>;
 
 export function SaveDeviceProfile(arg1:types.DeviceProfile,arg2:boolean):Promise<types.DeviceProfile>;
 
@@ -253,6 +270,8 @@ export function SetCustomSpeed(arg1:boolean,arg2:number):Promise<void>;
 
 export function SetDebugMode(arg1:boolean):Promise<void>;
 
+export function SetDeviceDriverEnabled(arg1:string,arg2:boolean):Promise<Array<guiapp.ManagedDeviceDriverState>>;
+
 export function SetFanCurve(arg1:Array<types.FanCurvePoint>):Promise<void>;
 
 export function SetGearLight(arg1:boolean):Promise<boolean>;
@@ -298,6 +317,8 @@ export function TestDeviceProfile(arg1:types.DeviceProfileTestParams):Promise<ty
 export function TestTemperatureReading():Promise<types.TemperatureData>;
 
 export function TransferDeviceImage(arg1:ipc.TransferDeviceImageParams):Promise<void>;
+
+export function UninstallDeviceDriver(arg1:string,arg2:boolean):Promise<marketplace.InstallResult>;
 
 export function UninstallPlugin(arg1:string,arg2:boolean):Promise<marketplace.InstallResult>;
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/deviceprofiles"
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 )
@@ -883,10 +884,13 @@ func (a *CoreApp) maybeRecoverFromSystemResume(source string, gap, expectedInter
 
 // onSystemSuspend 收到系统挂起（睡眠/休眠）通知时调用。
 func (a *CoreApp) onSystemSuspend() {
-	a.cancelNoiseDiagnosticLease("系统挂起")
 	if !a.systemSuspended.CompareAndSwap(false, true) {
 		return
 	}
+	// 入口即刻进入 PowerSealing（600ms 统一绝对截止时间），先封锁 P1/P2/P3 与噪声诊断自动恢复，
+	// 仅放行本次电源事务帧，避免 BlockWrites 误伤电源帧或噪声诊断恢复覆盖挂起命令。
+	a.sealAndDispatchPowerEvent(driver.PowerEventSuspend)
+	a.cancelNoiseDiagnosticLease("系统挂起")
 	generation := a.suspendGeneration.Add(1)
 	a.connectionFlights.record(connectionFlightEvent{
 		Stage:  connectionFlightStageSuspended,
@@ -927,6 +931,7 @@ func (a *CoreApp) onSystemSuspend() {
 		}
 
 		a.safeRun("suspend-device-disconnect", func() {
+			a.DisconnectPluginDriver(0, "system-suspend")
 			a.deviceManager.DisconnectSilently()
 		})
 		if !a.isCurrentSuspendGeneration(generation) {
@@ -1136,6 +1141,7 @@ func (a *CoreApp) handleSystemResume(source string, gap time.Duration, forceReco
 	}
 
 	if !wasConnected && !forceReconnect {
+		a.arbiterWrite().ClearPowerSeal()
 		if !a.monitorOnlyActive() && a.deviceManager != nil {
 			a.deviceManager.UnblockWrites()
 		}
@@ -1144,9 +1150,11 @@ func (a *CoreApp) handleSystemResume(source string, gap time.Duration, forceReco
 	}
 
 	a.safeRun("resume-device-disconnect", func() {
+		a.DisconnectPluginDriver(0, "system-resume")
 		a.deviceManager.DisconnectForRecovery()
 	})
 	newDeviceConnectionFlow(a).setRuntimeDisconnected("system-resume")
+	a.arbiterWrite().ClearPowerSeal()
 	if !a.monitorOnlyActive() && a.deviceManager != nil {
 		a.deviceManager.UnblockWrites()
 	}
@@ -1316,6 +1324,7 @@ func (a *CoreApp) DisconnectDevice() {
 
 	newDeviceConnectionFlow(a).setRuntimeDisconnected("manual")
 
+	a.DisconnectPluginDriver(0, "manual")
 	a.deviceManager.DisconnectSilently()
 
 	if a.ipcServer != nil {

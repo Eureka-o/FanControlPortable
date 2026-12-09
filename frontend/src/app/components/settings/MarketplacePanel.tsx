@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, m } from 'framer-motion';
 import { BrowserOpenURL } from '../../../../wailsjs/runtime/runtime';
 import {
@@ -34,10 +34,10 @@ import { Section } from './SettingLayout';
 export type ThemeMarketFilter = 'all' | 'updates' | 'available' | 'installed';
 
 interface MarketplacePanelProps {
-  mode: 'plugins' | 'themes';
+  mode: 'plugins' | 'themes' | 'drivers';
   config: types.AppConfig;
   onConfigChange: (config: types.AppConfig) => void;
-  onPluginsChanged?: () => void;
+  onPluginsChanged?: () => void | Promise<void>;
   onThemesChanged?: () => void;
   onCatalogLoaded?: (view: MarketplaceCatalogView) => void;
   onManageInstalled?: (pluginId: string) => void;
@@ -81,7 +81,7 @@ export default function MarketplacePanel({
   );
   const [showSourceInput, setShowSourceInput] = useState(false);
   const [catalog, setCatalog] = useState<MarketplaceCatalogView | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [batchUpdating, setBatchUpdating] = useState(false);
@@ -89,6 +89,20 @@ export default function MarketplacePanel({
   const [searchQuery, setSearchQuery] = useState('');
   const [themeFilter, setThemeFilter] = useState<ThemeMarketFilter>(initialThemeFilter);
   const [progressMap, setProgressMap] = useState<Record<string, MarketplaceProgressEvent>>({});
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const onCatalogLoadedRef = useRef(onCatalogLoaded);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    onCatalogLoadedRef.current = onCatalogLoaded;
+  }, [onCatalogLoaded]);
 
   useEffect(() => {
     setSearchQuery('');
@@ -99,20 +113,27 @@ export default function MarketplacePanel({
   }, [initialThemeFilter]);
 
   const loadCatalog = useCallback(async (overrideUrl?: string) => {
+    const reqSeq = ++requestSeqRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const view = await apiService.fetchMarketplaceCatalog(overrideUrl ?? catalogUrlInput);
-      setCatalog(view);
-      if (view) {
-        onCatalogLoaded?.(view);
+      if (!mountedRef.current || reqSeq !== requestSeqRef.current) return;
+      if (!view) {
+        setLoadError(t('controlPanel.plugins.marketplace.loadFailed'));
+        return;
       }
+      setCatalog(view);
+      onCatalogLoadedRef.current?.(view);
     } catch (error) {
+      if (!mountedRef.current || reqSeq !== requestSeqRef.current) return;
       setLoadError(error instanceof Error ? error.message : String(error));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqSeq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [catalogUrlInput, onCatalogLoaded]);
+  }, [catalogUrlInput, t]);
 
   useEffect(() => {
     void loadCatalog();
@@ -128,13 +149,48 @@ export default function MarketplacePanel({
   const handleInstallPlugin = useCallback(async (item: MarketplaceCatalogPlugin) => {
     setBusyId(item.id);
     try {
-      const res = await apiService.installMarketplacePlugin(item.id, item.downloadUrl, item.sha256);
+      const res = mode === 'drivers'
+        ? await apiService.installMarketplaceDriver(item.id, item.downloadUrl, item.sha256)
+        : await apiService.installMarketplacePlugin(item.id, item.downloadUrl, item.sha256);
       if (res?.restartRequired) {
         toast.info(t('controlPanel.plugins.marketplace.restartNeededToast', { name: item.name }));
+      } else if (mode === 'drivers' && res?.activeDeviceBusy) {
+        toast.info(t('advancedDevices.toast.driverInstalledBusy', { name: item.name }), {
+          action: {
+            label: t('advancedDevices.actions.switchNow'),
+            onClick: () => {
+              void apiService.connectDeviceDriver(res.id)
+                .then(() => toast.success(t('advancedDevices.toast.driverConnected')))
+                .catch((err) => toast.error(t('advancedDevices.toast.driverConnectFailed', {
+                  error: err instanceof Error ? err.message : String(err),
+                })));
+            },
+          },
+        });
       } else {
-        toast.success(t('controlPanel.plugins.marketplace.installSuccessToast', { name: item.name }));
+        toast.success(
+          mode === 'drivers'
+            ? t('advancedDevices.toast.driverInstalled', { name: item.name })
+            : t('controlPanel.plugins.marketplace.installSuccessToast', { name: item.name }),
+        );
       }
-      onPluginsChanged?.();
+      if (mode === 'drivers') {
+        setCatalog((prev) => {
+          if (!prev) return prev;
+          const markInstalled = (list?: MarketplaceCatalogPlugin[]) =>
+            (list || []).map((entry) =>
+              entry.id === item.id
+                ? { ...entry, installedVersion: item.version, installStatus: 'installed' }
+                : entry,
+            );
+          return {
+            ...prev,
+            drivers: markInstalled(prev.drivers),
+            plugins: markInstalled(prev.plugins),
+          };
+        });
+      }
+      await onPluginsChanged?.();
       await loadCatalog();
     } catch (error) {
       toast.error(t('controlPanel.plugins.marketplace.installFailedToast', {
@@ -143,7 +199,7 @@ export default function MarketplacePanel({
     } finally {
       setBusyId(null);
     }
-  }, [loadCatalog, onPluginsChanged, t]);
+  }, [loadCatalog, mode, onPluginsChanged, t]);
 
   const handleInstallTheme = useCallback(async (item: MarketplaceCatalogTheme) => {
     setBusyId(item.id);
@@ -236,7 +292,9 @@ export default function MarketplacePanel({
   const handleImportLocalZip = useCallback(async () => {
     setImportingZip(true);
     try {
-      const res = await apiService.importMarketplacePackage('');
+      const res = mode === 'drivers'
+        ? await apiService.importDeviceDriverPackage('')
+        : await apiService.importMarketplacePackage('');
       if (!res) return;
       if (res.kind === 'theme') {
         window.dispatchEvent(new CustomEvent('fancontrol:themes-updated'));
@@ -245,9 +303,27 @@ export default function MarketplacePanel({
       } else if (res.restartRequired) {
         toast.info(t('controlPanel.plugins.marketplace.restartNeededToast', { name: res.name }));
         onPluginsChanged?.();
-      } else {
-        toast.success(t('controlPanel.plugins.marketplace.installSuccessToast', { name: res.name }));
+      } else if (mode === 'drivers' && res.activeDeviceBusy) {
+        toast.info(t('advancedDevices.toast.driverInstalledBusy', { name: res.name }), {
+          action: {
+            label: t('advancedDevices.actions.switchNow'),
+            onClick: () => {
+              void apiService.connectDeviceDriver(res.id)
+                .then(() => toast.success(t('advancedDevices.toast.driverConnected')))
+                .catch((err) => toast.error(t('advancedDevices.toast.driverConnectFailed', {
+                  error: err instanceof Error ? err.message : String(err),
+                })));
+            },
+          },
+        });
         onPluginsChanged?.();
+      } else {
+        toast.success(
+          mode === 'drivers'
+            ? t('advancedDevices.toast.driverInstalled', { name: res.name })
+            : t('controlPanel.plugins.marketplace.installSuccessToast', { name: res.name }),
+        );
+        await onPluginsChanged?.();
       }
       await loadCatalog();
     } catch (error) {
@@ -257,7 +333,7 @@ export default function MarketplacePanel({
     } finally {
       setImportingZip(false);
     }
-  }, [loadCatalog, onPluginsChanged, onThemesChanged, t]);
+  }, [loadCatalog, mode, onPluginsChanged, onThemesChanged, t]);
 
   const saveCatalogSource = useCallback(async (overrideUrl?: string) => {
     const targetUrl = (overrideUrl !== undefined ? overrideUrl : catalogUrlInput).trim();
@@ -276,18 +352,40 @@ export default function MarketplacePanel({
     }
   }, [catalogUrlInput, config, loadCatalog, onConfigChange, t]);
 
+  const scopedPluginItems = useMemo(() => {
+    const isDriverEntry = (item: MarketplaceCatalogPlugin) =>
+      item.category === 'device-driver' || item.runtime === 'lua-driver' || item.role === 'primary-cooler';
+    if (mode === 'drivers') {
+      const seen = new Set<string>();
+      const out: MarketplaceCatalogPlugin[] = [];
+      for (const item of catalog?.drivers || []) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          out.push(item);
+        }
+      }
+      for (const item of catalog?.plugins || []) {
+        if (isDriverEntry(item) && !seen.has(item.id)) {
+          seen.add(item.id);
+          out.push(item);
+        }
+      }
+      return out;
+    }
+    return (catalog?.plugins || []).filter((item) => !isDriverEntry(item));
+  }, [catalog, mode]);
+
   const filteredPlugins = useMemo(() => {
-    const list = catalog?.plugins || [];
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((item) =>
+    if (!q) return scopedPluginItems;
+    return scopedPluginItems.filter((item) =>
       [item.name, item.id, item.description, item.category, ...(item.capabilities || [])]
         .filter(Boolean)
         .join(' ')
         .toLowerCase()
         .includes(q),
     );
-  }, [catalog, searchQuery]);
+  }, [scopedPluginItems, searchQuery]);
 
   const filteredThemes = useMemo(() => {
     let list = catalog?.themes || [];
@@ -309,18 +407,22 @@ export default function MarketplacePanel({
     );
   }, [catalog, searchQuery, themeFilter]);
 
-  const totalCount = mode === 'plugins' ? (catalog?.plugins?.length || 0) : (catalog?.themes?.length || 0);
-  const filteredCount = mode === 'plugins' ? filteredPlugins.length : filteredThemes.length;
+  const totalCount = mode === 'themes' ? (catalog?.themes?.length || 0) : scopedPluginItems.length;
+  const filteredCount = mode === 'themes' ? filteredThemes.length : filteredPlugins.length;
 
-  const sectionIcon = mode === 'plugins' ? Download : Palette;
+  const sectionIcon = mode === 'themes' ? Palette : Download;
   const sectionTitle =
-    mode === 'plugins'
-      ? t('controlPanel.plugins.marketplace.pluginMarketTitle')
-      : t('controlPanel.plugins.marketplace.themeMarketTitle');
+    mode === 'drivers'
+      ? t('advancedDevices.driversStore.title')
+      : mode === 'plugins'
+        ? t('controlPanel.plugins.marketplace.pluginMarketTitle')
+        : t('controlPanel.plugins.marketplace.themeMarketTitle');
   const sectionDesc =
-    mode === 'plugins'
-      ? t('controlPanel.plugins.marketplace.pluginMarketDesc')
-      : t('controlPanel.plugins.marketplace.themeMarketDesc');
+    mode === 'drivers'
+      ? t('advancedDevices.driversStore.description')
+      : mode === 'plugins'
+        ? t('controlPanel.plugins.marketplace.pluginMarketDesc')
+        : t('controlPanel.plugins.marketplace.themeMarketDesc');
 
   const toolbarButtons = (
     <div className="flex flex-wrap items-center gap-2">
@@ -351,7 +453,9 @@ export default function MarketplacePanel({
         items={[
           {
             id: 'import-zip',
-            label: t('controlPanel.plugins.marketplace.importZip'),
+            label: mode === 'drivers'
+              ? t('advancedDevices.actions.importDriverZip')
+              : t('controlPanel.plugins.marketplace.importZip'),
             icon: <FolderArchive className="h-3.5 w-3.5" />,
             loading: importingZip,
             onSelect: () => { void handleImportLocalZip(); },
@@ -388,7 +492,11 @@ export default function MarketplacePanel({
         type="text"
         value={searchQuery}
         onChange={(e) => setSearchQuery(e.target.value)}
-        placeholder={t('controlPanel.plugins.marketplace.searchPlaceholder')}
+        placeholder={
+          mode === 'drivers'
+            ? t('advancedDevices.driversStore.searchPlaceholder')
+            : t('controlPanel.plugins.marketplace.searchPlaceholder')
+        }
         className="h-8 w-full rounded-lg border border-border bg-card pl-8 pr-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
       />
     </div>
@@ -482,7 +590,7 @@ export default function MarketplacePanel({
           </div>
           <div className="mt-1 text-xs text-muted-foreground">{loadError}</div>
         </div>
-      ) : loading && !catalog ? (
+      ) : !catalog ? (
         <div className="px-5 py-8 text-center text-sm text-muted-foreground">
           {t('controlPanel.plugins.marketplace.loading')}
         </div>
@@ -490,18 +598,20 @@ export default function MarketplacePanel({
         <div className="px-5 py-8 text-center">
           <Sparkles className="mx-auto mb-2 h-5 w-5 text-muted-foreground/70" />
           <div className="text-sm text-muted-foreground">
-            {mode === 'plugins'
-              ? t('controlPanel.plugins.marketplace.emptyPlugins')
-              : t('controlPanel.plugins.marketplace.emptyThemes')}
+            {mode === 'drivers'
+              ? t('advancedDevices.driversStore.empty')
+              : mode === 'plugins'
+                ? t('controlPanel.plugins.marketplace.emptyPlugins')
+                : t('controlPanel.plugins.marketplace.emptyThemes')}
           </div>
         </div>
       ) : filteredCount === 0 ? (
         <div className="px-5 py-8 text-center text-sm text-muted-foreground">
           {t('controlPanel.plugins.noFilterMatches')}
         </div>
-      ) : mode === 'plugins' ? (
+      ) : mode !== 'themes' ? (
         filteredPlugins.map((item) => {
-          const progress = progressMap[`plugin:${item.id}`];
+          const progress = progressMap[`${mode === 'drivers' ? 'driver' : 'plugin'}:${item.id}`];
           const isBusy = busyId === item.id;
           const isManagedInstalled =
             item.installStatus === 'installed' || item.installStatus === 'update_available';
@@ -545,7 +655,9 @@ export default function MarketplacePanel({
                       icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
                       onClick={() => onManageInstalled(item.id)}
                     >
-                      {t('controlPanel.plugins.actions.manage')}
+                      {mode === 'drivers'
+                        ? t('advancedDevices.actions.manageDriver')
+                        : t('controlPanel.plugins.actions.manage')}
                     </Button>
                   )}
                   {item.installStatus === 'installed' ? (
@@ -577,7 +689,9 @@ export default function MarketplacePanel({
                       icon={<Trash2 className="h-3.5 w-3.5" />}
                       onClick={() => onRequestUninstall(item.id)}
                     >
-                      {t('controlPanel.plugins.actions.uninstall')}
+                      {mode === 'drivers'
+                        ? t('advancedDevices.actions.uninstallDriver')
+                        : t('controlPanel.plugins.actions.uninstall')}
                     </Button>
                   )}
                 </div>

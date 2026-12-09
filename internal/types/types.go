@@ -69,6 +69,7 @@ const (
 	DeviceTransportBLE                  = "ble"
 	DeviceTransportSerial               = "serial"
 	FanSpeedUnitPercent                 = "percent"
+	FanSpeedUnitPercent1000             = "percent_1000"
 	FanSpeedUnitRPM                     = "rpm"
 	DefaultFanDeviceIP                  = "192.168.137.2"
 	WiFiSmartStartStopStandbyMinPercent = 1
@@ -418,6 +419,15 @@ type FanData struct {
 	WorkMode          string                    `json:"workMode"`
 	Transport         string                    `json:"transport,omitempty"`
 	SpeedUnit         string                    `json:"speedUnit,omitempty"`
+	ControlUnit       string                    `json:"controlUnit,omitempty"`
+	TelemetryUnit     string                    `json:"telemetryUnit,omitempty"`
+	PhysicalRPM        int                       `json:"physicalRpm,omitempty"`
+	PhysicalRPMValid   bool                      `json:"physicalRpmValid,omitempty"`
+	TargetPercentTicks int                       `json:"targetPercentTicks,omitempty"`
+	MinActiveTarget    int                       `json:"minActiveTarget,omitempty"`
+	SupportsZeroTarget bool                      `json:"supportsZeroTarget,omitempty"`
+	OperationalState   string                    `json:"operationalState,omitempty"`
+	StallAlert        bool                      `json:"stallAlert,omitempty"`
 	FlyDigiCapability *FlyDigiRuntimeCapability `json:"flyDigiCapability,omitempty"`
 }
 
@@ -717,6 +727,7 @@ type AppConfig struct {
 	LegionFnQSupport LegionFnQSupportCache `json:"legionFnQSupport"`
 	RTSS             RTSSConfig            `json:"rtss"`
 	Plugins          map[string]bool       `json:"plugins,omitempty"`
+	DeviceDrivers    map[string]bool       `json:"deviceDrivers,omitempty"`
 	PluginDevPaths   []string              `json:"pluginDevPaths,omitempty"`
 	PluginCatalogURL string                `json:"pluginCatalogUrl,omitempty"`
 	// NativeAutoBLEScanUnix 是上一次自动连接真的做过 BLE 扫描的 Unix 秒，0 表示没记录。
