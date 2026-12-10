@@ -62,7 +62,7 @@ func (m *Manager) SetExcludeDeviceDrivers(exclude bool) {
 	m.mutex.Unlock()
 }
 
-// SetOnlyDeviceDrivers configures this manager to only load device-driver packages (used for drivers/).
+// SetOnlyDeviceDrivers configures this manager to only load device-driver packages.
 func (m *Manager) SetOnlyDeviceDrivers(only bool) {
 	if m == nil {
 		return

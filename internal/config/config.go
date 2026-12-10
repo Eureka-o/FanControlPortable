@@ -1353,6 +1353,10 @@ func GetInstallDir() string {
 	return filepath.Dir(exePath)
 }
 
+func DeviceDriversDir(installDir string) string {
+	return filepath.Join(installDir, "device-drivers")
+}
+
 // GetCurrentWorkingDir 获取当前工作目录
 func GetCurrentWorkingDir() string {
 	dir, err := os.Getwd()

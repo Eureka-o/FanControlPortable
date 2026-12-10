@@ -3,6 +3,7 @@ package plugins
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,18 +51,25 @@ func StagePluginDir(pluginsDir, pluginID, sourceDir string) error {
 // MarkPluginPendingDelete schedules an in-process plugin directory for deletion on next Core startup.
 func MarkPluginPendingDelete(pluginsDir, pluginID string, removeData bool) error {
 	id := strings.TrimSpace(pluginID)
-	if !pluginIDPattern.MatchString(id) {
+	if !IsValidPluginID(id) {
 		return fmt.Errorf("无效的插件 ID: %s", pluginID)
 	}
 	if strings.TrimSpace(pluginsDir) == "" {
 		return fmt.Errorf("插件目录未配置")
 	}
-	deleteRoot := filepath.Join(pluginsDir, PendingDeleteDirName)
-	if err := os.MkdirAll(deleteRoot, 0o755); err != nil {
+	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
+		return fmt.Errorf("创建待卸载目录失败: %w", err)
+	}
+	root, err := os.OpenRoot(pluginsDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.MkdirAll(PendingDeleteDirName, 0o755); err != nil {
 		return fmt.Errorf("创建待卸载目录失败: %w", err)
 	}
 	// Remove any staged update for the plugin that is about to be deleted.
-	_ = os.RemoveAll(filepath.Join(pluginsDir, StagingDirName, id))
+	_ = root.RemoveAll(filepath.Join(StagingDirName, id))
 
 	markerBytes, err := json.Marshal(pendingDeleteMarker{
 		PluginID:   id,
@@ -70,8 +78,8 @@ func MarkPluginPendingDelete(pluginsDir, pluginID string, removeData bool) error
 	if err != nil {
 		return err
 	}
-	markerPath := filepath.Join(deleteRoot, id+".json")
-	return os.WriteFile(markerPath, markerBytes, 0o644)
+	markerPath := filepath.Join(PendingDeleteDirName, id+".json")
+	return root.WriteFile(markerPath, markerBytes, 0o644)
 }
 
 // HasPendingStaging reports whether a plugin has a staged update or delete waiting for Core restart.
@@ -93,26 +101,32 @@ func ApplyPendingStagedOps(pluginsDir, configDir string, logger types.Logger) er
 	if strings.TrimSpace(pluginsDir) == "" {
 		return nil
 	}
+	root, err := os.OpenRoot(pluginsDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
 	var firstErr error
-	pendingDeleteRoot := filepath.Join(pluginsDir, PendingDeleteDirName)
-	if entries, err := os.ReadDir(pendingDeleteRoot); err == nil {
+	if entries, err := fs.ReadDir(root.FS(), PendingDeleteDirName); err == nil {
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
 				continue
 			}
-			markerPath := filepath.Join(pendingDeleteRoot, entry.Name())
-			raw, readErr := os.ReadFile(markerPath)
+			markerPath := filepath.Join(PendingDeleteDirName, entry.Name())
+			raw, readErr := root.ReadFile(markerPath)
 			if readErr != nil {
 				continue
 			}
 			var marker pendingDeleteMarker
-			if err := json.Unmarshal(raw, &marker); err != nil || !pluginIDPattern.MatchString(marker.PluginID) {
-				_ = os.Remove(markerPath)
+			if err := json.Unmarshal(raw, &marker); err != nil || !IsValidPluginID(marker.PluginID) {
+				_ = root.Remove(markerPath)
 				continue
 			}
-			targetDir := filepath.Join(pluginsDir, marker.PluginID)
-			if err := os.RemoveAll(targetDir); err != nil {
+			if err := root.RemoveAll(marker.PluginID); err != nil {
 				if logger != nil {
 					logger.Error("应用待卸载插件失败 (%s): %v", marker.PluginID, err)
 				}
@@ -122,11 +136,9 @@ func ApplyPendingStagedOps(pluginsDir, configDir string, logger types.Logger) er
 				continue
 			}
 			if marker.RemoveData && strings.TrimSpace(configDir) != "" {
-				if dataDir, err := PluginDataDir(configDir, marker.PluginID); err == nil {
-					_ = os.RemoveAll(dataDir)
-				}
+				_ = RemovePluginData(configDir, marker.PluginID)
 			}
-			_ = os.Remove(markerPath)
+			_ = root.Remove(markerPath)
 			if logger != nil {
 				logger.Info("已卸载待重启清理的插件: %s", marker.PluginID)
 			}

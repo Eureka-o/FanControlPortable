@@ -2,6 +2,7 @@ package coreapp
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,7 +22,11 @@ type fakePluginDriver struct {
 	connected      bool
 	disconnected   bool
 	setCalls       []int
+	setUnit        string
 	keepaliveCalls []int
+	keepaliveUnits []string
+	keepaliveAt    []time.Time
+	keepaliveError error
 	powerEvents    []driver.PowerEventKind
 	appliedSetting map[string]any
 	pollRPM        atomic.Int32
@@ -60,18 +65,21 @@ func (f *fakePluginDriver) Disconnect(_ context.Context) error {
 	return nil
 }
 
-func (f *fakePluginDriver) SetTargetSpeed(_ context.Context, value int, _ string) error {
+func (f *fakePluginDriver) SetTargetSpeed(_ context.Context, value int, unit string) error {
 	f.mu.Lock()
 	f.setCalls = append(f.setCalls, value)
+	f.setUnit = unit
 	f.mu.Unlock()
 	return nil
 }
 
-func (f *fakePluginDriver) SendKeepalive(_ context.Context, currentTarget int, _ string) error {
+func (f *fakePluginDriver) SendKeepalive(_ context.Context, currentTarget int, unit string) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.keepaliveCalls = append(f.keepaliveCalls, currentTarget)
-	f.mu.Unlock()
-	return nil
+	f.keepaliveUnits = append(f.keepaliveUnits, unit)
+	f.keepaliveAt = append(f.keepaliveAt, time.Now())
+	return f.keepaliveError
 }
 
 func (f *fakePluginDriver) PollTelemetry(_ context.Context) (*driver.TelemetryFrame, error) {
@@ -229,4 +237,66 @@ func TestConnectPluginDriverBlockedByMonitorOnly(t *testing.T) {
 	if _, err := app.ConnectPluginDriver(context.Background(), drv, driver.DiscoveredEndpoint{ID: "hid://1"}, nil, "driver-hkc-f50pro", 1, false, false); err == nil {
 		t.Fatal("expected ConnectPluginDriver to fail in monitor-only mode")
 	}
+}
+
+func TestPluginAutomaticTargetAndFailedKeepaliveUseConfirmedWireUnit(t *testing.T) {
+	app := newTestCoreAppForArbitration(t)
+	interval := 150 * time.Millisecond
+	d := &fakePluginDriver{
+		meta: driver.DriverMetadata{
+			ID:                "driver-test-percent",
+			Transport:         "hid",
+			ControlUnit:       driver.ControlUnitPercent1000,
+			TelemetryUnit:     driver.TelemetryUnitNone,
+			KeepaliveInterval: interval,
+		},
+		keepaliveError: errors.New("HID write failed"),
+	}
+	if _, err := app.ConnectPluginDriver(context.Background(), d, driver.DiscoveredEndpoint{ID: "test-hid"}, nil, d.meta.ID, 1, false, false); err != nil {
+		t.Fatal(err)
+	}
+	defer app.DisconnectPluginDriver(0, "test-cleanup")
+
+	arbiter := app.arbiterWrite()
+	task := pluginTargetWriteTask(app.activePluginSession(), 804, types.FanSpeedUnitPercent)
+	task.Priority = driver.PrioritySmartControl
+	task.ControlEpoch = arbiter.ControlEpoch()
+	done := make(chan driver.WriteResult, 1)
+	task.OnDone = func(res driver.WriteResult) { done <- res }
+	arbiter.Submit(task)
+	select {
+	case res := <-done:
+		if res.Outcome != driver.OutcomeWritten {
+			t.Fatalf("automatic target failed: %+v", res)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("automatic write was not dispatched")
+	}
+	confirmed := arbiter.ConfirmedTarget()
+	if !confirmed.Valid || confirmed.Value != 804 || confirmed.Unit != driver.ControlUnitPercent1000 {
+		t.Fatalf("unexpected confirmed target: %+v", confirmed)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		if len(d.keepaliveAt) >= 2 {
+			value, unit, gap := d.keepaliveCalls[1], d.keepaliveUnits[1], d.keepaliveAt[1].Sub(d.keepaliveAt[0])
+			setValue, setUnit := d.setCalls[0], d.setUnit
+			d.mu.Unlock()
+			if value != setValue || unit != setUnit {
+				t.Fatalf("keepalive (%d %s) differs from initial write (%d %s)", value, unit, setValue, setUnit)
+			}
+			if gap < interval {
+				t.Fatalf("keepalive retried after %s, before interval %s", gap, interval)
+			}
+			after := arbiter.ConfirmedTarget()
+			if after.ConfirmedAt != confirmed.ConfirmedAt {
+				t.Fatal("failed keepalive changed the last successful write timestamp")
+			}
+			return
+		}
+		d.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("keepalive did not retry")
 }

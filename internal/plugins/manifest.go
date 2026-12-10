@@ -284,6 +284,11 @@ var (
 	settingKeyPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 )
 
+// IsValidPluginID reports whether id can address one plugin package directory.
+func IsValidPluginID(id string) bool {
+	return pluginIDPattern.MatchString(id) && filepath.IsLocal(id)
+}
+
 // Manifest describes an external plugin package stored under <install-dir>/plugins/<id>/plugin.json.
 type Manifest struct {
 	ID              string         `json:"id"`
@@ -518,7 +523,7 @@ func inspectExternalPluginDir(resolvedRoot, pluginDir, dirName, manifestPath, cu
 		baseInfo.Capabilities = append([]string(nil), manifest.Capabilities...)
 	}
 
-	if !pluginIDPattern.MatchString(manifest.ID) {
+	if !IsValidPluginID(manifest.ID) {
 		baseInfo.Reason = "无效的插件 ID"
 		return baseInfo, manifest
 	}

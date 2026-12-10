@@ -1,9 +1,12 @@
 package coreapp
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,21 +23,23 @@ type fakeCoreHIDDevice struct {
 	mu          sync.Mutex
 	info        hidwin.DeviceInfo
 	writes      [][]byte
+	outputErr   error
 	inputReport []byte
 	closed      bool
 }
 
 func (f *fakeCoreHIDDevice) Info() hidwin.DeviceInfo { return f.info }
-func (f *fakeCoreHIDDevice) WriteInterrupt(report []byte, _ time.Time) (hidwin.WriteOutcome, error) {
-	f.mu.Lock()
-	f.writes = append(f.writes, append([]byte(nil), report...))
-	f.mu.Unlock()
+func (f *fakeCoreHIDDevice) WriteInterrupt(_ []byte, _ time.Time) (hidwin.WriteOutcome, error) {
+	// Simulate Windows accepting an interrupt write without changing the HKC target.
 	return hidwin.WriteSucceeded, nil
 }
 func (f *fakeCoreHIDDevice) SetOutputReport(report []byte, _ time.Time) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.outputErr != nil {
+		return f.outputErr
+	}
 	f.writes = append(f.writes, append([]byte(nil), report...))
-	f.mu.Unlock()
 	return nil
 }
 func (f *fakeCoreHIDDevice) WriteWithFallback(report []byte, deadline time.Time) error {
@@ -97,14 +102,18 @@ func (p *fakeCoreHIDProvider) OpenPath(path string) (hidwin.Device, error) {
 
 func installTestHKCLuaDriver(t *testing.T, driversDir string) {
 	t.Helper()
-	srcDir := filepath.Clean(filepath.Join("..", "..", "..", "FanControl-Plugins", "drivers", "driver-hkc-f50pro"))
+	// Set this to the plugin source directory to run the same assertions against a package under development.
+	srcDir := os.Getenv("FANCONTROL_TEST_HKC_DRIVER_DIR")
+	if srcDir == "" {
+		srcDir = filepath.Join("testdata", "driver-hkc-f50pro")
+	}
 	manifestBytes, err := os.ReadFile(filepath.Join(srcDir, "plugin.json"))
 	if err != nil {
-		t.Fatalf("read HKC plugin.json from FanControl-Plugins: %v", err)
+		t.Fatalf("read HKC plugin.json: %v", err)
 	}
 	luaBytes, err := os.ReadFile(filepath.Join(srcDir, "driver.lua"))
 	if err != nil {
-		t.Fatalf("read HKC driver.lua from FanControl-Plugins: %v", err)
+		t.Fatalf("read HKC driver.lua: %v", err)
 	}
 	dstDir := filepath.Join(driversDir, "driver-hkc-f50pro")
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
@@ -120,7 +129,7 @@ func installTestHKCLuaDriver(t *testing.T, driversDir string) {
 
 func TestExternalHKCLuaDriverLifecycleLearningIsolationAndProtocol(t *testing.T) {
 	installDir := t.TempDir()
-	driversDir := filepath.Join(installDir, "drivers")
+	driversDir := config.DeviceDriversDir(installDir)
 	cfgMgr := config.NewManager(installDir, nil)
 	_ = cfgMgr.Load(false)
 
@@ -182,7 +191,7 @@ func TestExternalHKCLuaDriverLifecycleLearningIsolationAndProtocol(t *testing.T)
 		t.Fatalf("expected offline HKC recommendation before install, got %+v", recs)
 	}
 
-	// 2. Install HKC Lua driver into <installDir>/drivers/ and refresh.
+	// 2. Install HKC Lua driver into <installDir>/device-drivers/ and refresh.
 	installTestHKCLuaDriver(t, driversDir)
 	drvMgr.RefreshExternal()
 
@@ -197,12 +206,22 @@ func TestExternalHKCLuaDriverLifecycleLearningIsolationAndProtocol(t *testing.T)
 		t.Fatalf("installed HKC driver must not appear in unmatched recommendations: %+v", recsAfter)
 	}
 
-	// 3. Connect via DeviceOwnershipArbiter + LuaDriver.
-	connected, meta := app.TryConnectDeviceDriver(context.Background(), "", false)
-	if !connected || meta["driverId"] != "driver-hkc-f50pro" {
-		t.Fatalf("expected HKC Lua driver connection, got ok=%v meta=%+v", connected, meta)
+	// 3. Connect the explicitly selected external Lua driver.
+	app.monitoringDone = make(chan struct{})
+	app.reloadingDeviceDrivers = map[string]bool{"driver-hkc-f50pro": true}
+	if endpoints, _ := app.DiscoverDeviceDriverEndpoints(); len(endpoints) != 0 {
+		t.Fatalf("reloading driver exposed reconnect candidates: %+v", endpoints)
+	}
+	delete(app.reloadingDeviceDrivers, "driver-hkc-f50pro")
+	connected, err := app.ConnectDeviceDriver(context.Background(), "driver-hkc-f50pro")
+	if !connected || err != nil {
+		t.Fatalf("expected HKC Lua driver connection, got ok=%v err=%v", connected, err)
 	}
 	defer app.DisconnectPluginDriver(0, "test-cleanup")
+	if owner := app.arbiterOwnership().Active(); owner == nil || !owner.UserPinned ||
+		owner.Endpoint.Source != driver.EndpointSourceExternalPlugin {
+		t.Fatalf("expected pinned external Lua driver ownership, got %+v", owner)
+	}
 
 	// Verify active driver view + split-domain telemetry.
 	active := app.ActiveDeviceDriverContext()
@@ -212,6 +231,12 @@ func TestExternalHKCLuaDriverLifecycleLearningIsolationAndProtocol(t *testing.T)
 	st := app.activePluginSession()
 	if st == nil || st.lastFanData == nil || !st.lastFanData.PhysicalRPMValid || st.lastFanData.PhysicalRPM != 2000 {
 		t.Fatalf("expected initial 2000 RPM physical telemetry, got %+v", st)
+	}
+	if err := st.driver.OnPowerEvent(context.Background(), driver.PowerEventResume); err != nil {
+		t.Fatalf("resume without a confirmed target failed: %v", err)
+	}
+	if frame := hkcDev.lastWrite(); len(frame) != 0 {
+		t.Fatalf("resume without a confirmed target must not write a frame, got %x", frame)
 	}
 
 	// Verify learning & curve isolation: HKC must get percent curve (<=100) and zeroed isolated learning offsets.
@@ -238,7 +263,10 @@ func TestExternalHKCLuaDriverLifecycleLearningIsolationAndProtocol(t *testing.T)
 	}
 	f0 := hkcDev.lastWrite()
 	if len(f0) != 64 || f0[0] != 0x01 || f0[1] != 0x00 || f0[2] != 0x00 || f0[3] != 0x5A || f0[4] != 0x01 || f0[7] != 0xA5 {
-		t.Fatalf("unexpected 0%% stop frame: %x", f0[:10])
+		t.Fatalf("unexpected 0%% stop frame: %x", f0)
+	}
+	if f0[6] != 0x5B || f0[9] != 0x5B {
+		t.Fatalf("0%% stop checksums = (%02x,%02x), want (5b,5b)", f0[6], f0[9])
 	}
 
 	if !app.setTargetSpeedWithMode(100, types.FanSpeedUnitPercent, false) {
@@ -257,14 +285,39 @@ func TestExternalHKCLuaDriverLifecycleLearningIsolationAndProtocol(t *testing.T)
 		t.Fatalf("expected exact 455 ticks (45.5%%), got %d", gotPWM)
 	}
 	var wantSum1, wantSum2 byte
-	for i := 0; i <= 5; i++ {
+	for i := 1; i <= 5; i++ {
 		wantSum1 += f455[i]
 	}
-	for i := 0; i <= 8; i++ {
+	for i := 1; i <= 8; i++ {
 		wantSum2 += f455[i]
 	}
 	if f455[6] != wantSum1 || f455[9] != wantSum2 {
 		t.Fatalf("checksum mismatch: got (%02x,%02x) want (%02x,%02x)", f455[6], f455[9], wantSum1, wantSum2)
+	}
+	if !app.setTargetSpeedWithMode(740, types.FanSpeedUnitPercent, false) {
+		t.Fatal("expected 74.0%% known checksum vector write to succeed")
+	}
+	wantKnownFrame := [64]byte{0x01, 0xE4, 0x02, 0x5A, 0x01, 0x00, 0x41, 0xA5, 0x00, 0x27}
+	if got := hkcDev.lastWrite(); !bytes.Equal(got, wantKnownFrame[:]) {
+		t.Fatalf("74.0%% known control frame = %x, want %x", got, wantKnownFrame)
+	}
+	if !app.setTargetSpeedWithMode(455, types.FanSpeedUnitPercent, false) {
+		t.Fatal("expected 45.5%% target restore to succeed")
+	}
+	if err := st.driver.OnPowerEvent(context.Background(), driver.PowerEventResume); err != nil {
+		t.Fatalf("resume with a confirmed target failed: %v", err)
+	}
+	wantResume := [64]byte{0x01, 0xC7, 0x01, 0x5A, 0x01, 0x03, 0x26, 0xA5, 0x00, 0xF1}
+	if got := hkcDev.lastWrite(); !bytes.Equal(got, wantResume[:]) {
+		t.Fatalf("resume frame = %x, want %x", got, wantResume)
+	}
+
+	if err := st.driver.SendKeepalive(context.Background(), 950, driver.ControlUnitPercent1000); err != nil {
+		t.Fatalf("SendKeepalive failed: %v", err)
+	}
+	wantKeepalive := [64]byte{0x01, 0xB6, 0x03, 0x5A, 0x01, 0x00, 0x14, 0xA5, 0x00, 0xCD}
+	if got := hkcDev.lastWrite(); !bytes.Equal(got, wantKeepalive[:]) {
+		t.Fatalf("95%% keepalive frame = %x, want %x", got, wantKeepalive)
 	}
 
 	// 5. Verify settings persistence + independent shutdown bit1=1 when smartStartStop=false.
@@ -283,6 +336,25 @@ func TestExternalHKCLuaDriverLifecycleLearningIsolationAndProtocol(t *testing.T)
 		t.Fatalf("expected independent shutdown delay frame (flags=0x02, event=1, gear=1), got flags=%02x event=%02x gear=%02x", fShut[4], fShut[5], fShut[8])
 	}
 
+	hkcDev.mu.Lock()
+	hkcDev.outputErr = errors.New("test output transfer failed")
+	hkcDev.mu.Unlock()
+	if err := st.driver.SetTargetSpeed(context.Background(), 800, driver.ControlUnitPercent1000); err == nil || !strings.Contains(err.Error(), "test output transfer failed") {
+		t.Fatalf("expected the output transfer error, got %v", err)
+	}
+	hkcDev.mu.Lock()
+	hkcDev.outputErr = nil
+	hkcDev.mu.Unlock()
+	if err := st.driver.ApplySettings(context.Background(), map[string]any{
+		"smartStartStop": false,
+		"delayOffSec":    "30",
+	}); err != nil {
+		t.Fatalf("ApplySettings after a failed target write: %v", err)
+	}
+	if frame := hkcDev.lastWrite(); len(frame) != 64 || int(frame[1])|int(frame[2])<<8 != 950 {
+		t.Fatalf("settings must resend the last accepted target of 950 ticks, got %x", frame)
+	}
+
 	// 6. Verify disabling driver revokes session & closes HID handle cleanly.
 	updated, err := app.SetDeviceDriverEnabled("driver-hkc-f50pro", false)
 	if err != nil {
@@ -293,6 +365,99 @@ func TestExternalHKCLuaDriverLifecycleLearningIsolationAndProtocol(t *testing.T)
 	}
 	if !hkcDev.closed {
 		t.Fatal("expected HID handle closed on driver disable")
+	}
+
+	if _, err := app.setDeviceDriverEnabledWithOptions("driver-hkc-f50pro", true, false); err != nil {
+		t.Fatalf("re-enable driver for reconnect: %v", err)
+	}
+	result := app.reconnectDevice(context.Background())
+	if !result.connected || result.pluginGeneration == 0 || app.deviceManager.IsConnected() {
+		t.Fatalf("reconnect should produce a plugin session, got %+v", result)
+	}
+	app.reconnectMutex.Lock()
+	reconnectGeneration := app.reconnectGeneration
+	app.reconnectMutex.Unlock()
+	if current, connected := app.completeReconnectAttempt(context.Background(), reconnectGeneration, result, "driver-reconnect"); !current || !connected {
+		t.Fatalf("plugin reconnect completion = (%v, %v), want (true, true)", current, connected)
+	}
+	reconnected := app.activePluginSession()
+	if reconnected == nil || reconnected.generation != result.pluginGeneration || reconnected.settings == nil {
+		t.Fatalf("plugin reconnect did not retain runtime settings: %+v", reconnected)
+	}
+	if connected, err := app.ConnectDeviceDriver(context.Background(), "driver-hkc-f50pro"); !connected || err != nil {
+		t.Fatalf("select connected driver = (%v, %v), want (true, nil)", connected, err)
+	}
+	if owner := app.arbiterOwnership().Active(); owner == nil || owner.Generation != result.pluginGeneration || !owner.UserPinned {
+		t.Fatalf("expected explicit selection to pin the open session, got %+v", owner)
+	}
+}
+
+func TestReconnectRetriesLastExternalDriverEndpoint(t *testing.T) {
+	installDir := t.TempDir()
+	cfgMgr := config.NewManager(installDir, nil)
+	cfgMgr.Load(false)
+	cfg := cfgMgr.Get()
+	cfg.DeviceDrivers = map[string]bool{"driver-hkc-f50pro": true}
+	if err := cfgMgr.Update(cfg); err != nil {
+		t.Fatal(err)
+	}
+	driversDir := config.DeviceDriversDir(installDir)
+	installTestHKCLuaDriver(t, driversDir)
+	drvMgr := plugins.NewManager(nil)
+	drvMgr.SetOnlyDeviceDrivers(true)
+	drvMgr.SetPluginsDir(driversDir, "3.1.0")
+	drvMgr.RefreshExternal()
+
+	makeDevice := func(path string, serial byte) *fakeCoreHIDDevice {
+		return &fakeCoreHIDDevice{
+			info: hidwin.DeviceInfo{
+				Path: path, NormalizedID: hidwin.NormalizePath(path),
+				VID: 0x4348, PID: 0xF500, UsagePage: 0xFF00, Usage: 1,
+				InputReportByteLen: 64, OutputReportByteLen: 64,
+			},
+			inputReport: []byte{0x02, 0xD0, 0x07, 0x02, 0x01, 0x04, serial},
+		}
+	}
+	first := makeDevice(`\\?\hid#vid_4348&pid_f500#a`, 1)
+	second := makeDevice(`\\?\hid#vid_4348&pid_f500#b`, 2)
+	provider := &fakeCoreHIDProvider{
+		devices: []hidwin.DeviceInfo{first.info, second.info},
+		devByID: map[string]*fakeCoreHIDDevice{
+			first.info.NormalizedID:  first,
+			second.info.NormalizedID: second,
+		},
+	}
+	app := &CoreApp{
+		configManager:     cfgMgr,
+		driverManager:     drvMgr,
+		deviceManager:     device.NewManager(nil),
+		customHIDProvider: provider,
+		monitoringDone:    make(chan struct{}),
+	}
+
+	if ok, err := app.ConnectDeviceDriver(context.Background(), "driver-hkc-f50pro"); err != nil || !ok {
+		t.Fatalf("initial driver connection failed: connected=%v err=%v", ok, err)
+	}
+	previous := app.activePluginSession()
+	if previous == nil {
+		t.Fatal("driver session was not established")
+	}
+	previousEndpoint := previous.endpoint.ID
+	if !app.DisconnectPluginDriver(previous.generation, "test-reconnect") {
+		t.Fatal("failed to disconnect driver before reconnect")
+	}
+
+	result, handled := app.reconnectLastSuccessfulPluginDriver(context.Background(), cfgMgr.Get())
+	if !handled || !result.connected || result.pluginGeneration == 0 {
+		t.Fatalf("recent driver reconnect = %+v, handled=%v", result, handled)
+	}
+	defer app.DisconnectPluginDriver(0, "test-cleanup")
+	active := app.activePluginSession()
+	if active == nil {
+		t.Fatal("reconnect did not establish an active driver session")
+	}
+	if active.endpoint.ID != previousEndpoint {
+		t.Fatalf("reconnect selected endpoint %q, want prior endpoint %q", active.endpoint.ID, previousEndpoint)
 	}
 }
 

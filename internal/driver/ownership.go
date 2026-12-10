@@ -89,6 +89,16 @@ func (a *DeviceOwnershipArbiter) Active() *ActiveSession {
 	return &cp
 }
 
+func (a *DeviceOwnershipArbiter) PinActiveIfGeneration(generation uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active == nil || a.active.Generation != generation {
+		return false
+	}
+	a.active.UserPinned = true
+	return true
+}
+
 func (a *DeviceOwnershipArbiter) IsMonitorOnly() bool {
 	a.mu.Lock()
 	fn := a.monitorOnly
@@ -136,10 +146,12 @@ func (a *DeviceOwnershipArbiter) IsEndpointCoolingDown(endpointID string) bool {
 
 // EvaluateCandidates deterministically ranks discovered physical endpoints.
 // Priority order:
-//  1. User pinned endpoint (or WiFi when wifiPriorityActive is set and endpoint is wifi)
-//  2. Enabled external driver plugin
-//  3. Built-in driver
-//  4. Compatibility profile
+//  1. User pinned endpoint
+//  2. WiFi when wifiPriorityActive is set
+//  3. Enabled external driver plugin
+//  4. Built-in driver
+//  5. Compatibility profile
+//
 // Within the same source tier, higher TransportPriority wins (USB > HID > Sidecar > BLE > Serial > WiFi).
 // If multiple distinct physical endpoints tie at the winning tier/priority without a pin, returns DecisionNeedsSelection.
 func (a *DeviceOwnershipArbiter) EvaluateCandidates(
@@ -152,6 +164,28 @@ func (a *DeviceOwnershipArbiter) EvaluateCandidates(
 	}
 
 	pinnedNorm := NormalizeEndpointID(pinnedEndpointID)
+	const (
+		defaultPriority = iota
+		wifiPriority
+		pinnedPriority
+	)
+	selectionPriority := func(ep DiscoveredEndpoint) int {
+		switch {
+		case pinnedNorm != "" && ep.ID == pinnedNorm:
+			return pinnedPriority
+		case wifiPriorityActive && strings.EqualFold(ep.Transport, "wifi"):
+			return wifiPriority
+		default:
+			return defaultPriority
+		}
+	}
+	better := func(left, right DiscoveredEndpoint) bool {
+		leftPriority, rightPriority := selectionPriority(left), selectionPriority(right)
+		if leftPriority != rightPriority {
+			return leftPriority > rightPriority
+		}
+		return endpointBetter(left, right)
+	}
 	now := a.now()
 
 	// Deduplicate by stable physical endpoint ID, retaining highest-ranked entry per endpoint.
@@ -165,18 +199,11 @@ func (a *DeviceOwnershipArbiter) EvaluateCandidates(
 		if ep.TransportPriority == 0 {
 			ep.TransportPriority = DefaultTransportPriority(ep.Transport)
 		}
-		if pinnedNorm != "" && normID == pinnedNorm {
-			ep.Source = EndpointSourceUserPinned
-		} else if wifiPriorityActive && strings.EqualFold(ep.Transport, "wifi") {
-			ep.Source = EndpointSourceUserPinned
-		}
-
-		// Skip endpoints currently in per-endpoint failure cooldown unless explicitly pinned.
-		if ep.Source != EndpointSourceUserPinned && a.isCoolingDownLockedCheck(normID, now) {
+		if selectionPriority(ep) == defaultPriority && a.isCoolingDownLockedCheck(normID, now) {
 			continue
 		}
 
-		if existing, exists := byID[normID]; !exists || endpointBetter(ep, existing) {
+		if existing, exists := byID[normID]; !exists || better(ep, existing) {
 			byID[normID] = ep
 		}
 	}
@@ -190,17 +217,21 @@ func (a *DeviceOwnershipArbiter) EvaluateCandidates(
 		candidates = append(candidates, ep)
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		return endpointBetter(candidates[i], candidates[j])
+		return better(candidates[i], candidates[j])
 	})
 
 	best := candidates[0]
-	if best.Source == EndpointSourceUserPinned {
+	if priority := selectionPriority(best); priority != defaultPriority {
+		reason := "wifi-priority"
+		if priority == pinnedPriority {
+			reason = "user-pinned"
+		}
 		selected := best
 		return OwnershipDecision{
 			Kind:       DecisionConnect,
 			Selected:   &selected,
 			Candidates: candidates,
-			Reason:     "user-pinned",
+			Reason:     reason,
 		}
 	}
 

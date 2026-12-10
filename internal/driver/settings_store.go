@@ -109,7 +109,20 @@ func DeleteDriverSettings(configDir, driverID string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(settingsPath); err != nil && !os.IsNotExist(err) {
+	base := strings.TrimSpace(configDir)
+	rel, err := filepath.Rel(base, settingsPath)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(base)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(rel); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

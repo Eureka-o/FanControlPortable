@@ -134,18 +134,13 @@ func (a *CoreApp) rememberConnectedDeviceProfile(profileID, transport string) {
 	a.logInfo("已记住本次连接的设备档案 %s（%s）—— 下次启动将优先尝试它", profileID, transport)
 }
 
-// autoConnectNativeWithBLECooldown 是自动连接原生设备的唯一入口（上层都走这里）。
-// 它只做一件事但很关键：把 device 层那个 15 分钟 BLE 冷却状态在进程之间接起来。
+// autoConnectNativeWithBLECooldown preserves the legacy native manager's BLE scan cooldown across Core restarts.
 func (a *CoreApp) autoConnectNativeWithBLECooldown(ctx context.Context, profiles []types.DeviceProfile) (bool, map[string]string) {
 	if a == nil || a.deviceManager == nil {
 		return false, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	// Fast local HID driver probe (built-in native drivers + installed external drivers) runs before slow 10s BLE scan.
-	if ok, info := a.TryConnectDeviceDriver(ctx, "", false); ok {
-		return true, info
 	}
 	a.seedNativeBLEAutoScanCooldown()
 	success, info := a.deviceManager.AutoConnectNativeProfilesContext(ctx, profiles)

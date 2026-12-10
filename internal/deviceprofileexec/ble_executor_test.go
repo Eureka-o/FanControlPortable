@@ -475,12 +475,14 @@ func TestBLEDiscoveryAttemptsFor(t *testing.T) {
 		t.Fatalf("黑鲨 USB 档案不该走 BLE 重试, got %d", got)
 	}
 	for _, profile := range []types.DeviceProfile{
-		types.FlyDigiBS1Profile(),
 		{ID: "some.other.ble.profile", Transport: types.DeviceTransportBLE},
 	} {
 		if got := bleDiscoveryAttemptsFor(profile); got != 1 {
 			t.Fatalf("非黑鲨档案 %q 应保持上游的一次枚举, got %d", profile.ID, got)
 		}
+	}
+	if got := bleDiscoveryAttemptsFor(types.FlyDigiBS1Profile()); got != bs1DiscoveryRetryAttempts {
+		t.Fatalf("BS1 BLE should retry a transient GATT service discovery failure %d times, got %d", bs1DiscoveryRetryAttempts, got)
 	}
 }
 

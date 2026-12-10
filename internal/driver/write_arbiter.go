@@ -134,12 +134,12 @@ type ConfirmedTargetSnapshot struct {
 //   - The worker NEVER blocks waiting on an ExclusiveLease release while holding mu.
 //   - Power sealing seals P1/P2/P3 immediately and bounds the entire power transaction by one absolute deadline.
 type ControlWriteArbiter struct {
-	mu               sync.Mutex
-	generation       uint64
-	controlEpoch     uint64
-	nextLeaseID      uint64
-	lease            *activeLease
-	nowFn            func() time.Time
+	mu           sync.Mutex
+	generation   uint64
+	controlEpoch uint64
+	nextLeaseID  uint64
+	lease        *activeLease
+	nowFn        func() time.Time
 
 	powerSealed       bool
 	powerSealGen      uint64
@@ -149,11 +149,11 @@ type ControlWriteArbiter struct {
 	powerFrameSent    bool
 	powerTxActive     bool
 
-	queues          [4][]*WriteTask
-	workerRunning   bool
-	inFlightActive  bool
-	inFlightCancel  context.CancelFunc
-	inFlightDoneCh  chan struct{}
+	queues         [4][]*WriteTask
+	workerRunning  bool
+	inFlightActive bool
+	inFlightCancel context.CancelFunc
+	inFlightDoneCh chan struct{}
 
 	confirmed ConfirmedTargetSnapshot
 }
@@ -783,6 +783,8 @@ func (a *ControlWriteArbiter) workerLoop() {
 		finalOutcome := outcome
 		if !genMatches {
 			finalOutcome = OutcomeCancelled
+		} else if outcome == OutcomeFailed && task.Intent == "keepalive" && a.confirmed.Valid && !a.powerSealed {
+			a.confirmed.NextKeepaliveAt = doneAt.Add(a.confirmed.KeepaliveInterval)
 		} else if outcome == OutcomeWritten && task.HasTarget && epochMatches && !a.powerSealed {
 			interval := task.KeepaliveInterval
 			if interval <= 0 {

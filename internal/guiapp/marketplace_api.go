@@ -56,7 +56,7 @@ func (a *App) emitMarketplaceProgress(evt marketplace.ProgressEvent) {
 func (a *App) resolveMarketplaceDirs() (pluginsDir, driversDir, themesDir, configDir string) {
 	installDir := config.GetInstallDir()
 	pluginsDir = filepath.Join(installDir, "plugins")
-	driversDir = filepath.Join(installDir, "drivers")
+	driversDir = config.DeviceDriversDir(installDir)
 	themesDir = filepath.Join(installDir, "themes")
 	if a.themeManager != nil {
 		if resolved := strings.TrimSpace(a.themeManager.ResolveDir()); resolved != "" {
@@ -251,6 +251,9 @@ func (a *App) InstallMarketplacePlugin(pluginID, downloadURL, expectedSHA256 str
 
 // UninstallPlugin removes a sidecar/frontend plugin or schedules an inproc DLL for removal on Core restart.
 func (a *App) UninstallPlugin(pluginID string, removeData bool) (*marketplace.InstallResult, error) {
+	if !plugins.IsValidPluginID(pluginID) {
+		return nil, fmt.Errorf("无效的插件 ID: %q", pluginID)
+	}
 	pluginsDir, _, _, configDir := a.resolveMarketplaceDirs()
 
 	isLoadedInproc := false

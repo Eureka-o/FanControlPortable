@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/device"
+	"github.com/Eureka-o/FanControlPortable/internal/driver"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 )
 
@@ -868,6 +869,34 @@ func TestCompleteReconnectAttemptRejectsWhenMonitorOnlyActive(t *testing.T) {
 	}
 	if !disconnected {
 		t.Fatal("expected connection created while entering monitor-only to be disconnected")
+	}
+}
+
+func TestStalePluginReconnectReleasesOnlyItsSession(t *testing.T) {
+	app := newTestCoreAppForArbitration(t)
+	ctx := context.Background()
+	connect := func(id string) uint64 {
+		t.Helper()
+		drv := &fakePluginDriver{meta: driver.DriverMetadata{ID: id, Transport: "hid"}}
+		gen, err := app.ConnectPluginDriver(ctx, drv, driver.DiscoveredEndpoint{ID: id}, nil, id, 1, false, false)
+		if err != nil {
+			t.Fatalf("connect fake driver %s: %v", id, err)
+		}
+		t.Cleanup(func() { app.DisconnectPluginDriver(gen, "test-cleanup") })
+		return gen
+	}
+
+	oldGen := connect("old")
+	app.reconnectGeneration = 2
+	oldResult := reconnectAttemptResult{connected: true, pluginGeneration: oldGen}
+	if current, connected := app.completeReconnectAttempt(ctx, 1, oldResult, "stale"); current || connected || app.hasActivePluginDriver() {
+		t.Fatalf("stale plugin session survived cleanup: current=%v, connected=%v", current, connected)
+	}
+
+	newGen := connect("new")
+	app.completeReconnectAttempt(ctx, 1, oldResult, "stale")
+	if active := app.activePluginSession(); active == nil || active.generation != newGen || !app.deviceRuntimeSnapshot().Connected {
+		t.Fatalf("stale cleanup disturbed newer session generation %d: %+v", newGen, active)
 	}
 }
 

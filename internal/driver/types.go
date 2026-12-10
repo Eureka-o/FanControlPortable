@@ -49,7 +49,6 @@ const (
 	EndpointSourceCompatProfile  EndpointSource = 1
 	EndpointSourceBuiltinDriver  EndpointSource = 2
 	EndpointSourceExternalPlugin EndpointSource = 3
-	EndpointSourceUserPinned     EndpointSource = 4
 )
 
 // HIDMatchRule defines exact hardware matching criteria for HID endpoints.

@@ -49,21 +49,43 @@ type LuaDriver struct {
 
 // LoadFile reads and compiles a Lua device driver from disk into a sandboxed VM.
 func LoadFile(path string, opts Options) (*LuaDriver, error) {
-	info, err := os.Stat(path)
+	source, err := readDriverSource(path)
 	if err != nil {
-		return nil, fmt.Errorf("stat lua driver %s: %w", path, err)
-	}
-	if info.Size() > maxScriptSourceBytes {
-		return nil, fmt.Errorf("lua driver %s exceeds max size (%d bytes)", path, maxScriptSourceBytes)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read lua driver %s: %w", path, err)
+		return nil, err
 	}
 	if strings.TrimSpace(opts.ScriptName) == "" {
 		opts.ScriptName = path
 	}
-	return LoadSource(string(raw), opts)
+	return LoadSource(source, opts)
+}
+
+// ValidateFile compiles a driver entry without running its module initialization.
+func ValidateFile(path string) error {
+	source, err := readDriverSource(path)
+	if err != nil {
+		return err
+	}
+	L := lua.NewState(lua.Options{SkipOpenLibs: true})
+	defer L.Close()
+	if _, err := L.LoadString(source); err != nil {
+		return fmt.Errorf("compile lua driver %s: %w", path, err)
+	}
+	return nil
+}
+
+func readDriverSource(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("stat lua driver %s: %w", path, err)
+	}
+	if info.Size() > maxScriptSourceBytes {
+		return "", fmt.Errorf("lua driver %s exceeds max size (%d bytes)", path, maxScriptSourceBytes)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read lua driver %s: %w", path, err)
+	}
+	return string(raw), nil
 }
 
 // LoadSource compiles and evaluates a Lua device driver script in a strict sandbox.

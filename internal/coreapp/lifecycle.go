@@ -143,7 +143,11 @@ func (a *CoreApp) Start() error {
 	startupMonitorOnly := cfg.MonitorOnly || a.sessionMonitorOnly.Load()
 
 	if a.driverManager != nil {
-		driversDir := filepath.Join(config.GetInstallDir(), "drivers")
+		installDir := config.GetInstallDir()
+		driversDir := config.DeviceDriversDir(installDir)
+		if err := plugins.MigrateLegacyDeviceDrivers(filepath.Join(installDir, "drivers"), driversDir, version.Get()); err != nil {
+			a.logError("迁移旧设备驱动失败: %v", err)
+		}
 		configDir := a.pluginConfigDir(cfg)
 		a.driverManager.SetOnlyDeviceDrivers(true)
 		a.driverManager.SetPluginsDir(driversDir, version.Get())

@@ -71,7 +71,7 @@ type builtinNativeDriverEntry struct {
 
 func builtinNativeDrivers() []builtinNativeDriverEntry {
 	// All new device drivers (starting with HKC F50 Pro) are distributed as pluggable,
-	// removable external driver packages under <installDir>/drivers/.
+	// removable external driver packages under <installDir>/device-drivers/.
 	return nil
 }
 
@@ -216,10 +216,15 @@ func (a *CoreApp) GetDeviceDrivers() []ManagedDeviceDriverInfo {
 
 // SetDeviceDriverEnabled toggles a built-in native driver or installed external device driver.
 func (a *CoreApp) SetDeviceDriverEnabled(driverID string, enabled bool) ([]ManagedDeviceDriverInfo, error) {
+	if a == nil {
+		return nil, fmt.Errorf("核心配置尚未就绪")
+	}
+	a.deviceDriverConnectMu.Lock()
+	defer a.deviceDriverConnectMu.Unlock()
 	return a.setDeviceDriverEnabledWithOptions(driverID, enabled, true)
 }
 
-func (a *CoreApp) setDeviceDriverEnabledWithOptions(driverID string, enabled bool, connectIfBusy bool) ([]ManagedDeviceDriverInfo, error) {
+func (a *CoreApp) setDeviceDriverEnabledWithOptions(driverID string, enabled bool, probe bool) ([]ManagedDeviceDriverInfo, error) {
 	if a == nil || a.configManager == nil {
 		return nil, fmt.Errorf("核心配置尚未就绪")
 	}
@@ -258,12 +263,9 @@ func (a *CoreApp) setDeviceDriverEnabledWithOptions(driverID string, enabled boo
 			}
 			return
 		}
-		if !a.monitorOnlyActive() {
-			if !connectIfBusy && a.isAnyCoolerConnected() {
-				return
-			}
+		if probe && !a.monitorOnlyActive() {
 			a.safeGo("enable-device-driver-probe", func() {
-				if ok, _ := a.TryConnectDeviceDriver(context.Background(), "", true); ok {
+				if a.tryConnectOnlyDeviceDriver(context.Background(), id, true) {
 					a.startTemperatureMonitoring()
 				}
 			})
@@ -278,6 +280,15 @@ func (a *CoreApp) setDeviceDriverEnabledWithOptions(driverID string, enabled boo
 // DiscoverDeviceDriverEndpoints scans present HID interfaces against enabled built-in native drivers
 // and installed external sidecar drivers, while detecting unmatched known hardware for recommendations.
 func (a *CoreApp) DiscoverDeviceDriverEndpoints() ([]driver.DiscoveredEndpoint, []driver.HardwareRecommendation) {
+	if a == nil {
+		return nil, nil
+	}
+	a.deviceDriverConnectMu.Lock()
+	defer a.deviceDriverConnectMu.Unlock()
+	return a.discoverDeviceDriverEndpointsLocked("")
+}
+
+func (a *CoreApp) discoverDeviceDriverEndpointsLocked(targetDriverID string) ([]driver.DiscoveredEndpoint, []driver.HardwareRecommendation) {
 	if a == nil || a.configManager == nil {
 		return nil, nil
 	}
@@ -310,7 +321,8 @@ func (a *CoreApp) DiscoverDeviceDriverEndpoints() ([]driver.DiscoveredEndpoint, 
 
 		// 1) Check enabled external sidecar drivers first (allows external override over built-ins if same family).
 		for _, rec := range externalRecords {
-			if !rec.Info.Supported || !a.isDeviceDriverEnabled(cfg, rec.Info.ID) {
+			if (targetDriverID != "" && rec.Info.ID != targetDriverID) || !rec.Info.Supported ||
+				!a.isDeviceDriverEnabled(cfg, rec.Info.ID) || a.reloadingDeviceDrivers[rec.Info.ID] {
 				continue
 			}
 			meta := rec.Manifest.ToDriverMetadata()
@@ -349,7 +361,7 @@ func (a *CoreApp) DiscoverDeviceDriverEndpoints() ([]driver.DiscoveredEndpoint, 
 		// 2) Check enabled built-in native Go drivers (e.g., HKC F50 Pro).
 		if !matched {
 			for _, b := range builtins {
-				if !a.isDeviceDriverEnabled(cfg, b.meta.ID) {
+				if (targetDriverID != "" && b.meta.ID != targetDriverID) || !a.isDeviceDriverEnabled(cfg, b.meta.ID) {
 					continue
 				}
 				if b.meta.Role != "" && b.meta.Role != driver.RolePrimaryCooler {
@@ -386,7 +398,7 @@ func (a *CoreApp) DiscoverDeviceDriverEndpoints() ([]driver.DiscoveredEndpoint, 
 		}
 
 		// 3) Check unknown-hardware recommendation index (built-in & installed drivers excluded).
-		if !matched {
+		if !matched && targetDriverID == "" {
 			if rec, ok := a.fingerprintIndex().MatchHID(dev.Path, dev.VID, dev.PID, dev.UsagePage, dev.Usage, knownDriverIDs); ok {
 				if !seenRec[rec.PluginID] {
 					seenRec[rec.PluginID] = true
@@ -396,9 +408,11 @@ func (a *CoreApp) DiscoverDeviceDriverEndpoints() ([]driver.DiscoveredEndpoint, 
 		}
 	}
 
-	a.hardwareRecsMu.Lock()
-	a.hardwareRecs = recs
-	a.hardwareRecsMu.Unlock()
+	if targetDriverID == "" {
+		a.hardwareRecsMu.Lock()
+		a.hardwareRecs = recs
+		a.hardwareRecsMu.Unlock()
+	}
 
 	return endpoints, recs
 }
@@ -491,32 +505,85 @@ func (a *CoreApp) SaveDeviceDriverSettings(driverID, endpoint string, instanceVe
 // TryConnectDeviceDriver evaluates discovered native/external driver endpoints via DeviceOwnershipArbiter
 // and connects the selected driver if present.
 func (a *CoreApp) TryConnectDeviceDriver(ctx context.Context, preferredEndpointID string, preemptionCheck bool) (bool, map[string]string) {
-	if a == nil || a.configManager == nil || a.monitorOnlyActive() {
+	if a == nil {
 		return false, nil
+	}
+	a.connectMutex.Lock()
+	defer a.connectMutex.Unlock()
+	if !preemptionCheck && preferredEndpointID == "" && a.isAnyCoolerConnected() {
+		return false, nil
+	}
+	generation, info := a.tryConnectDeviceDriver(ctx, preferredEndpointID, preemptionCheck)
+	return generation != 0, info
+}
+
+func (a *CoreApp) tryConnectOnlyDeviceDriver(ctx context.Context, driverID string, preemptIfBusy bool) bool {
+	if a == nil || strings.TrimSpace(driverID) == "" {
+		return false
+	}
+	a.connectMutex.Lock()
+	defer a.connectMutex.Unlock()
+	a.deviceDriverConnectMu.Lock()
+	defer a.deviceDriverConnectMu.Unlock()
+	if a.reloadingDeviceDrivers[driverID] || a.stopping.Load() || a.systemSuspended.Load() || a.monitorOnlyActive() {
+		return false
+	}
+	if st := a.activePluginSession(); st != nil && st.pluginID == driverID {
+		return true
+	}
+	if !preemptIfBusy && a.isAnyCoolerConnected() {
+		return false
+	}
+	generation, _ := a.tryConnectDeviceDriverLocked(ctx, driverID, "", true)
+	return generation != 0
+}
+
+func (a *CoreApp) tryConnectDeviceDriver(ctx context.Context, preferredEndpointID string, preemptionCheck bool) (uint64, map[string]string) {
+	a.deviceDriverConnectMu.Lock()
+	defer a.deviceDriverConnectMu.Unlock()
+	return a.tryConnectDeviceDriverLocked(ctx, "", preferredEndpointID, preemptionCheck)
+}
+
+func (a *CoreApp) tryConnectDeviceDriverLocked(ctx context.Context, targetDriverID, preferredEndpointID string, preemptionCheck bool) (uint64, map[string]string) {
+	if a.configManager == nil || a.stopping.Load() || a.systemSuspended.Load() || a.monitorOnlyActive() {
+		return 0, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	pinnedEndpointID := driver.NormalizeEndpointID(preferredEndpointID)
+	if ctx.Err() != nil || (pinnedEndpointID == "" && a.autoReconnectSuppressed.Load()) {
+		return 0, nil
+	}
 
-	endpoints, recs := a.DiscoverDeviceDriverEndpoints()
+	endpoints, recs := a.discoverDeviceDriverEndpointsLocked(targetDriverID)
 	if len(recs) > 0 && a.ipcServer != nil {
 		a.ipcServer.BroadcastEvent("hardware-recommendations-updated", recs)
 	}
-	if len(endpoints) == 0 {
-		return false, nil
-	}
-
 	cfg := a.configManager.Get()
 	wifiPriority := shouldPrioritizeWiFiConnection(cfg)
-	decision := a.arbiterOwnership().EvaluateCandidates(endpoints, preferredEndpointID, wifiPriority)
+	decision := a.arbiterOwnership().EvaluateCandidates(endpoints, pinnedEndpointID, wifiPriority)
 	if decision.Kind != driver.DecisionConnect || decision.Selected == nil {
-		return false, nil
+		return 0, nil
 	}
 
-	selected := *decision.Selected
+	userPinned := pinnedEndpointID != "" && pinnedEndpointID == decision.Selected.ID
+	if pinnedEndpointID != "" && !userPinned {
+		return 0, nil
+	}
+	return a.connectDeviceDriverEndpoint(ctx, cfg, *decision.Selected, userPinned, preemptionCheck)
+}
+
+func (a *CoreApp) connectDeviceDriverEndpoint(ctx context.Context, cfg types.AppConfig, selected driver.DiscoveredEndpoint, userPinned, preemptionCheck bool) (uint64, map[string]string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || a.stopping.Load() || a.systemSuspended.Load() || a.monitorOnlyActive() {
+		return 0, nil
+	}
 	if preemptionCheck {
 		if allowed, _ := a.arbiterOwnership().CanPreempt(selected); !allowed {
-			return false, nil
+			return 0, nil
 		}
 	}
 
@@ -529,7 +596,7 @@ func (a *CoreApp) TryConnectDeviceDriver(ctx context.Context, preferredEndpointI
 	if selected.Source == driver.EndpointSourceExternalPlugin && a.driverManager != nil {
 		manifest, info, ver, ok := a.driverManager.GetExternalManifest(selected.DriverID)
 		if !ok || !info.Supported {
-			return false, nil
+			return 0, nil
 		}
 		switch manifest.Runtime {
 		case plugins.RuntimeLuaDriver:
@@ -544,7 +611,7 @@ func (a *CoreApp) TryConnectDeviceDriver(ctx context.Context, preferredEndpointI
 			if err != nil {
 				a.logError("加载外部 Lua 设备驱动 %s 失败: %v", manifest.ID, err)
 				a.arbiterOwnership().MarkEndpointFailed(selected.ID, 15*time.Second)
-				return false, nil
+				return 0, nil
 			}
 			drv = luaDrv
 			schema = manifest.ToDriverSettingsSchema()
@@ -554,32 +621,34 @@ func (a *CoreApp) TryConnectDeviceDriver(ctx context.Context, preferredEndpointI
 			if err != nil {
 				a.logError("启动外部设备驱动 %s 失败: %v", manifest.ID, err)
 				a.arbiterOwnership().MarkEndpointFailed(selected.ID, 15*time.Second)
-				return false, nil
+				return 0, nil
 			}
 			drv = plugins.NewSidecarDriverBridge(manifest, runner)
 			schema = manifest.ToDriverSettingsSchema()
 			instVer = ver
 		default:
-			return false, nil
+			return 0, nil
 		}
 	} else if entry, ok := findBuiltinNativeDriver(selected.DriverID); ok {
 		drv = entry.factory(a.hidProvider(), a.driverLogger(entry.meta.ID))
 		schema = entry.settingsSchema()
 		instVer = 1
 	} else {
-		return false, nil
+		return 0, nil
 	}
 
 	savedSettings, _ := driver.LoadDriverSettings(a.pluginConfigDir(cfg), selected.DriverID, schema)
-	userPinned := strings.TrimSpace(preferredEndpointID) != "" && driver.NormalizeEndpointID(preferredEndpointID) == selected.ID
-	if _, err := a.ConnectPluginDriver(ctx, drv, selected, savedSettings, selected.DriverID, instVer, userPinned, preemptionCheck); err != nil {
+	generation, err := a.ConnectPluginDriver(ctx, drv, selected, savedSettings, selected.DriverID, instVer, userPinned, preemptionCheck)
+	if err != nil {
 		_ = drv.Disconnect(context.Background())
 		a.logError("连接设备驱动 %s 失败: %v", selected.DriverID, err)
-		a.arbiterOwnership().MarkEndpointFailed(selected.ID, 15*time.Second)
-		return false, nil
+		if ctx.Err() == nil && !a.stopping.Load() && !a.systemSuspended.Load() && !a.monitorOnlyActive() {
+			a.arbiterOwnership().MarkEndpointFailed(selected.ID, 15*time.Second)
+		}
+		return 0, nil
 	}
 
-	return true, map[string]string{
+	return generation, map[string]string{
 		"profileId":   "driver." + selected.DriverID,
 		"displayName": selected.DisplayName,
 		"transport":   selected.Transport,
@@ -617,26 +686,34 @@ func (a *CoreApp) ConnectDeviceDriver(ctx context.Context, driverID string) (boo
 	if id == "" {
 		return false, fmt.Errorf("设备驱动 ID 不能为空")
 	}
+	a.connectMutex.Lock()
+	defer a.connectMutex.Unlock()
+	a.deviceDriverConnectMu.Lock()
+	defer a.deviceDriverConnectMu.Unlock()
+	if a.reloadingDeviceDrivers[id] {
+		return false, fmt.Errorf("设备驱动 %s 正在更新，请稍后重试", id)
+	}
 	if _, err := a.setDeviceDriverEnabledWithOptions(id, true, false); err != nil {
 		return false, err
 	}
-	endpoints, _ := a.DiscoverDeviceDriverEndpoints()
-	targetEndpointID := ""
-	for _, ep := range endpoints {
-		if ep.DriverID == id {
-			a.arbiterOwnership().ClearEndpointCooldown(ep.ID)
-			targetEndpointID = ep.ID
-			break
-		}
+	if st := a.activePluginSession(); st != nil && st.pluginID == id &&
+		a.arbiterOwnership().PinActiveIfGeneration(st.generation) {
+		a.autoReconnectSuppressed.Store(false)
+		return true, nil
 	}
-	if targetEndpointID == "" {
+	endpoints, _ := a.discoverDeviceDriverEndpointsLocked(id)
+	if len(endpoints) == 0 {
 		return false, fmt.Errorf("未检测到与驱动 %s 匹配的已连接硬件", id)
 	}
-	ok, _ := a.TryConnectDeviceDriver(ctx, targetEndpointID, false)
-	if !ok {
+	a.cancelReconnect()
+	selected := endpoints[0]
+	a.arbiterOwnership().ClearEndpointCooldown(selected.ID)
+	generation, _ := a.connectDeviceDriverEndpoint(ctx, a.configManager.Get(), selected, true, false)
+	if generation == 0 {
 		return false, fmt.Errorf("连接驱动 %s 失败，请检查设备供电与连接", id)
 	}
-	a.startTemperatureMonitoring()
+	a.autoReconnectSuppressed.Store(false)
+	a.safeGo("connect-device-driver-monitoring", a.startTemperatureMonitoring)
 	return true, nil
 }
 

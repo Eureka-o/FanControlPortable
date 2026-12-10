@@ -55,6 +55,13 @@ test('Device Management owns device drivers, removes template section, and isola
   assert.doesNotMatch(advancedDevices, /<MarketplacePanel[\s\S]*onRequestUninstall=/);
 });
 
+test('device driver marketplace shows installed and catalog versions and offers in-place updates', () => {
+  assert.match(marketplacePanel, /item\.installedVersion && item\.installedVersion !== item\.version/);
+  assert.match(marketplacePanel, /v\$\{item\.installedVersion\} → v\$\{item\.version\}/);
+  assert.match(marketplacePanel, /item\.installStatus === 'update_available'[\s\S]*?updateButton/);
+  assert.match(marketplacePanel, /mode === 'drivers'[\s\S]*?installMarketplaceDriver\(item\.id, item\.downloadUrl, item\.sha256\)/);
+});
+
 test('all three locale files define v3.1.0 device management, driver, and stall alert copy', () => {
   for (const [name, locale] of [['zh-CN', zhCN], ['en-US', enUS], ['ja-JP', jaJP]]) {
     assert.ok(locale.controlPanel.device.pluginDriverSettingsTitle, `${name}: pluginDriverSettingsTitle`);

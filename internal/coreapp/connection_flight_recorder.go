@@ -1,7 +1,6 @@
 package coreapp
 
 import (
-	"context"
 	"sync"
 	"time"
 
@@ -129,34 +128,22 @@ func (a *CoreApp) setTargetSpeed(value int, unit string) bool {
 //     `setBlackSharkHIDTargetSpeedLocked`），偏差由闸门日志的实测转速持续观测。
 func (a *CoreApp) setTargetSpeedWithMode(value int, unit string, blackSharkInverter bool) bool {
 	if st := a.activePluginSession(); st != nil {
-		sendUnit := st.controlUnit
-		sendVal := normalizePluginDriverTarget(st, value, unit)
+		task := pluginTargetWriteTask(st, value, unit)
 		done := make(chan bool, 1)
-		a.arbiterWrite().Submit(driver.WriteTask{
-			Priority:          driver.PriorityManualOrSettings,
-			Generation:        st.generation,
-			ControlEpoch:      a.arbiterWrite().ControlEpoch(),
-			Intent:            "manual-speed",
-			HasTarget:         true,
-			TargetValue:       sendVal,
-			TargetUnit:        sendUnit,
-			KeepaliveInterval: st.meta.KeepaliveInterval,
-			Execute: func(ctx context.Context) (driver.WriteOutcome, error) {
-				if err := st.driver.SetTargetSpeed(ctx, sendVal, sendUnit); err != nil {
-					return driver.OutcomeFailed, err
-				}
-				return driver.OutcomeWritten, nil
-			},
-			OnDone: func(r driver.WriteResult) {
-				done <- (r.Outcome == driver.OutcomeWritten)
-			},
-		})
-		ok := <-done
-		if ok {
-			a.connectionFlights.markSuccessfulWrite()
+		task.Priority = driver.PriorityManualOrSettings
+		task.ControlEpoch = a.arbiterWrite().ControlEpoch()
+		task.Intent = "manual-speed"
+		task.OnDone = func(res driver.WriteResult) {
+			a.reportPluginControlWrite(res, "固定转速下发")
+			done <- res.Outcome == driver.OutcomeWritten
 		}
-		return ok
+		a.arbiterWrite().Submit(task)
+		return <-done
 	}
+	return a.setLegacyTargetSpeedWithMode(value, unit, blackSharkInverter)
+}
+
+func (a *CoreApp) setLegacyTargetSpeedWithMode(value int, unit string, blackSharkInverter bool) bool {
 	// 黑鲨（RPM 域）：变频/固定两条路都在这里分流。
 	if a.deviceManager != nil && types.IsBlackSharkDeviceProfileID(a.deviceManager.ActiveProfile().ID) &&
 		types.IsRPMSpeedUnit(unit) {

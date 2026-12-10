@@ -1009,6 +1009,7 @@ type realBLEClient struct {
 // bleDiscoveryRetryAttempts / bleDiscoveryRetryBackoff 是"首次枚举拿不到特征"时的重试策略。
 const (
 	bleDiscoveryRetryAttempts = 6
+	bs1DiscoveryRetryAttempts = 2
 	bleDiscoveryRetryBackoff  = 500 * time.Millisecond
 )
 
@@ -1016,6 +1017,9 @@ const (
 func bleDiscoveryAttemptsFor(profile types.DeviceProfile) int {
 	if profile.ID == types.BlackSharkBRB02ProfileID {
 		return bleDiscoveryRetryAttempts
+	}
+	if profile.ID == types.FlyDigiBS1ProfileID {
+		return bs1DiscoveryRetryAttempts
 	}
 	return 1
 }

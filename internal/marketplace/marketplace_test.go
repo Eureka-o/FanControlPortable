@@ -39,6 +39,38 @@ func buildTestZip(t *testing.T, files map[string]string) ([]byte, string) {
 	return buf.Bytes(), hex.EncodeToString(sum[:])
 }
 
+func TestUninstallPluginContainsRemoval(t *testing.T) {
+	base := t.TempDir()
+	pluginsDir := filepath.Join(base, "plugins")
+	outside := filepath.Join(base, "outside")
+	configDir := filepath.Join(base, "config")
+	for _, path := range []string{
+		filepath.Join(pluginsDir, "omen-fan"),
+		filepath.Join(configDir, "plugins", "omen-fan"),
+		outside,
+	} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, staged := range []bool{false, true} {
+		if _, err := UninstallPlugin(pluginsDir, configDir, "../outside", staged, true); err == nil {
+			t.Errorf("uninstall accepted traversal (staged=%t)", staged)
+		}
+	}
+	if _, err := UninstallPlugin(pluginsDir, configDir, "omen-fan", false, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(pluginsDir, "omen-fan"), filepath.Join(configDir, "plugins", "omen-fan")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("plugin directory still exists at %s: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("uninstall touched the sibling folder: %v", err)
+	}
+}
+
 func TestMarketplaceFetchAndSHA256AndZipSlip(t *testing.T) {
 	sidecarZip, sidecarSHA := buildTestZip(t, map[string]string{
 		"demo-sidecar/plugin.json": `{

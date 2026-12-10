@@ -229,6 +229,7 @@ func cloneReconnectDelays(delays []time.Duration) []time.Duration {
 type reconnectAttemptResult struct {
 	connected        bool
 	alreadyConnected bool
+	pluginGeneration uint64
 	deviceInfo       map[string]string
 	disconnect       func()
 	isConnected      func() bool
@@ -240,6 +241,8 @@ type successfulDeviceConnection struct {
 	profile           types.DeviceProfile
 	configuredProfile types.DeviceProfile
 	profileKey        string
+	pluginID          string
+	pluginEndpointID  string
 	failures          int
 }
 
@@ -309,6 +312,54 @@ func (a *CoreApp) reconnectLastSuccessfulDevice(
 	return connected, info, true
 }
 
+func (a *CoreApp) rememberSuccessfulPluginConnection(pluginID, endpointID string) {
+	if strings.TrimSpace(pluginID) == "" || driver.NormalizeEndpointID(endpointID) == "" || a.configManager == nil {
+		return
+	}
+	cfg := a.configManager.Get()
+	if !a.isDeviceDriverEnabled(cfg, pluginID) {
+		return
+	}
+	a.lastSuccessfulConnectionMu.Lock()
+	a.lastSuccessfulConnection = &successfulDeviceConnection{
+		pluginID:         pluginID,
+		pluginEndpointID: driver.NormalizeEndpointID(endpointID),
+	}
+	a.lastSuccessfulConnectionMu.Unlock()
+}
+
+func (a *CoreApp) reconnectLastSuccessfulPluginDriver(ctx context.Context, cfg types.AppConfig) (reconnectAttemptResult, bool) {
+	if ctx.Err() != nil || a.monitorOnlyActive() || a.autoReconnectSuppressed.Load() || a.systemSuspended.Load() {
+		return reconnectAttemptResult{}, true
+	}
+	a.lastSuccessfulConnectionMu.Lock()
+	previous := a.lastSuccessfulConnection
+	if previous == nil || previous.pluginID == "" || previous.failures >= knownDeviceReconnectAttempts {
+		a.lastSuccessfulConnectionMu.Unlock()
+		return reconnectAttemptResult{}, false
+	}
+	pluginID, endpointID := previous.pluginID, previous.pluginEndpointID
+	if !a.isDeviceDriverEnabled(cfg, pluginID) || driver.NormalizeEndpointID(endpointID) == "" {
+		a.lastSuccessfulConnection = nil
+		a.lastSuccessfulConnectionMu.Unlock()
+		return reconnectAttemptResult{}, false
+	}
+	a.lastSuccessfulConnectionMu.Unlock()
+
+	generation, _ := a.tryConnectDeviceDriver(ctx, endpointID, false)
+	if generation == 0 && ctx.Err() == nil && !a.autoReconnectSuppressed.Load() && !a.systemSuspended.Load() && !a.monitorOnlyActive() {
+		a.lastSuccessfulConnectionMu.Lock()
+		if a.lastSuccessfulConnection == previous {
+			previous.failures++
+		}
+		a.lastSuccessfulConnectionMu.Unlock()
+	}
+	if generation == 0 {
+		return reconnectAttemptResult{}, true
+	}
+	return reconnectAttemptResult{connected: true, pluginGeneration: generation}, true
+}
+
 func (a *CoreApp) resetKnownDeviceReconnectAttempts() {
 	a.lastSuccessfulConnectionMu.Lock()
 	if a.lastSuccessfulConnection != nil {
@@ -318,6 +369,9 @@ func (a *CoreApp) resetKnownDeviceReconnectAttempts() {
 }
 
 func (a *CoreApp) requestReconnect(reason string, retryDelays []time.Duration) {
+	if a == nil || a.stopping.Load() {
+		return
+	}
 	if reason != "health-check" {
 		a.healthReconnectFailures.Store(0)
 	}
@@ -423,19 +477,26 @@ func reconnectReasonPriority(reason string) int32 {
 
 func (a *CoreApp) cancelReconnect() {
 	a.reconnectMutex.Lock()
+	a.cancelReconnectLocked()
+	a.reconnectMutex.Unlock()
+	a.resetKnownDeviceReconnectAttempts()
+}
+
+func (a *CoreApp) cancelReconnectLocked() {
 	if a.reconnectCancel != nil {
 		a.reconnectCancel()
 	}
-	a.reconnectMutex.Unlock()
-	a.resetKnownDeviceReconnectAttempts()
+	a.reconnectGeneration++
+	a.reconnectCancel = nil
+	a.reconnectWake = nil
+	a.reconnectIntentPriority.Store(0)
+	a.reconnectInProgress.Store(false)
 }
 
 func (a *CoreApp) suppressReconnect() {
 	a.reconnectMutex.Lock()
 	a.autoReconnectSuppressed.Store(true)
-	if a.reconnectCancel != nil {
-		a.reconnectCancel()
-	}
+	a.cancelReconnectLocked()
 	a.reconnectMutex.Unlock()
 	a.resetKnownDeviceReconnectAttempts()
 }
@@ -579,10 +640,35 @@ func (a *CoreApp) completeReconnectAttempt(ctx context.Context, generation uint6
 	a.reconnectMutex.Lock()
 	current := ctx.Err() == nil &&
 		a.reconnectGeneration == generation &&
+		!a.stopping.Load() &&
 		!a.autoReconnectSuppressed.Load() &&
 		!a.systemSuspended.Load() &&
 		!a.monitorOnlyActive()
 	a.reconnectMutex.Unlock()
+
+	if result.pluginGeneration != 0 {
+		if !current {
+			if !result.alreadyConnected {
+				a.DisconnectPluginDriver(result.pluginGeneration, "stale-reconnect")
+			}
+			return false, false
+		}
+		st := a.activePluginSession()
+		if st == nil || st.generation != result.pluginGeneration {
+			return true, false
+		}
+		if !result.alreadyConnected {
+			atomic.StoreInt64(&a.lastHealthReconnectUnix, 0)
+			a.healthReconnectFailures.Store(0)
+			a.connectionFlights.record(connectionFlightEvent{
+				Stage:     connectionFlightStageReady,
+				Transport: st.endpoint.Transport,
+				ProfileID: st.endpoint.ProfileID,
+			})
+			a.safeGo("startTemperatureMonitoring@"+caller, a.startTemperatureMonitoring)
+		}
+		return true, true
+	}
 
 	if current && result.connected {
 		connected := result.isConnected == nil || result.isConnected()
@@ -592,12 +678,12 @@ func (a *CoreApp) completeReconnectAttempt(ctx context.Context, generation uint6
 		return true, connected
 	}
 
-	if result.connected {
+	if result.connected && !result.alreadyConnected {
 		if result.disconnect != nil {
 			result.disconnect()
 		}
 		stillConnected := (result.isConnected != nil && result.isConnected()) ||
-			(a.deviceManager != nil && a.deviceManager.IsConnected())
+			(a.deviceManager != nil && a.deviceManager.IsConnected()) || a.hasActivePluginDriver()
 		if !stillConnected {
 			newDeviceConnectionFlow(a).setRuntimeDisconnected("stale-reconnect")
 		}
@@ -626,7 +712,7 @@ func waitForReconnectDelayWithWake(ctx context.Context, delay time.Duration, wak
 }
 
 func (a *CoreApp) reconnectDevice(ctx context.Context) reconnectAttemptResult {
-	if a.monitorOnlyActive() || ctx.Err() != nil {
+	if ctx.Err() != nil || a.stopping.Load() || a.autoReconnectSuppressed.Load() || a.systemSuspended.Load() || a.monitorOnlyActive() {
 		return reconnectAttemptResult{}
 	}
 	cfg, configRevision := a.configManager.GetWithRevision()
@@ -644,8 +730,8 @@ func (a *CoreApp) reconnectDevice(ctx context.Context) reconnectAttemptResult {
 	}
 	a.connectMutex.Lock()
 	defer a.connectMutex.Unlock()
-	if a.deviceManager.IsConnected() {
-		return reconnectAttemptResult{connected: true, alreadyConnected: true, isConnected: a.deviceManager.IsConnected}
+	if result := a.existingReconnectConnection(); result.connected {
+		return result
 	}
 	if ctx.Err() != nil {
 		return reconnectAttemptResult{}
@@ -653,6 +739,13 @@ func (a *CoreApp) reconnectDevice(ctx context.Context) reconnectAttemptResult {
 	leavePhase := newDeviceConnectionFlow(a).enterPhase(deviceConnectionPhaseConnecting)
 	defer leavePhase()
 
+	// Probe HID drivers before entering the legacy native manager's BLE scans.
+	if generation, _ := a.tryConnectDeviceDriver(ctx, "", false); generation != 0 {
+		return reconnectAttemptResult{connected: true, pluginGeneration: generation}
+	}
+	if ctx.Err() != nil || a.stopping.Load() || a.autoReconnectSuppressed.Load() || a.systemSuspended.Load() || a.monitorOnlyActive() {
+		return reconnectAttemptResult{}
+	}
 	connected, deviceInfo := reconnectTransportWithPriority(
 		prioritizeWiFi,
 		false,
@@ -684,14 +777,27 @@ func (a *CoreApp) reconnectDevice(ctx context.Context) reconnectAttemptResult {
 	}
 }
 
+func (a *CoreApp) existingReconnectConnection() reconnectAttemptResult {
+	if st := a.activePluginSession(); st != nil {
+		return reconnectAttemptResult{connected: true, alreadyConnected: true, pluginGeneration: st.generation}
+	}
+	if a.deviceManager.IsConnected() {
+		return reconnectAttemptResult{connected: true, alreadyConnected: true, isConnected: a.deviceManager.IsConnected}
+	}
+	return reconnectAttemptResult{}
+}
+
 func (a *CoreApp) connectLastSuccessfulForReconnect(ctx context.Context, cfg types.AppConfig, configRevision uint64) (reconnectAttemptResult, bool) {
 	a.connectMutex.Lock()
 	defer a.connectMutex.Unlock()
-	if a.deviceManager.IsConnected() {
-		return reconnectAttemptResult{connected: true, alreadyConnected: true, isConnected: a.deviceManager.IsConnected}, true
+	if result := a.existingReconnectConnection(); result.connected {
+		return result, true
 	}
 	if ctx.Err() != nil || a.configManager.Revision() != configRevision {
 		return reconnectAttemptResult{}, true
+	}
+	if result, handled := a.reconnectLastSuccessfulPluginDriver(ctx, cfg); handled {
+		return result, true
 	}
 	if !a.hasRetryableKnownDevice(cfg) {
 		return reconnectAttemptResult{}, false
@@ -743,8 +849,8 @@ func (a *CoreApp) connectWiFiPriorityForReconnect(ctx context.Context, cfg types
 	if ctx.Err() != nil || a.monitorOnlyActive() {
 		return reconnectAttemptResult{}, true
 	}
-	if a.deviceManager.IsConnected() {
-		return reconnectAttemptResult{connected: true, alreadyConnected: true, isConnected: a.deviceManager.IsConnected}, true
+	if result := a.existingReconnectConnection(); result.connected {
+		return result, true
 	}
 	leavePhase := newDeviceConnectionFlow(a).enterPhase(deviceConnectionPhaseDiscovering)
 	result := a.scanWiFiDevicesForConfigContext(ctx, cfg, types.WiFiDiscoveryModeNormal)
@@ -765,8 +871,8 @@ func (a *CoreApp) connectWiFiPriorityForReconnect(ctx context.Context, cfg types
 	if ctx.Err() != nil || a.monitorOnlyActive() {
 		return reconnectAttemptResult{}, true
 	}
-	if a.deviceManager.IsConnected() {
-		return reconnectAttemptResult{connected: true, alreadyConnected: true, isConnected: a.deviceManager.IsConnected}, true
+	if result := a.existingReconnectConnection(); result.connected {
+		return result, true
 	}
 	if a.configManager.Revision() != configRevision {
 		return reconnectAttemptResult{}, true
@@ -887,15 +993,20 @@ func (a *CoreApp) onSystemSuspend() {
 	if !a.systemSuspended.CompareAndSwap(false, true) {
 		return
 	}
+	generation := a.suspendGeneration.Add(1)
 	// 入口即刻进入 PowerSealing（600ms 统一绝对截止时间），先封锁 P1/P2/P3 与噪声诊断自动恢复，
 	// 仅放行本次电源事务帧，避免 BlockWrites 误伤电源帧或噪声诊断恢复覆盖挂起命令。
 	a.sealAndDispatchPowerEvent(driver.PowerEventSuspend)
 	a.cancelNoiseDiagnosticLease("系统挂起")
-	generation := a.suspendGeneration.Add(1)
 	a.connectionFlights.record(connectionFlightEvent{
 		Stage:  connectionFlightStageSuspended,
 		Reason: "system-suspend",
 	})
+	pluginGeneration := uint64(0)
+	if st := a.activePluginSession(); st != nil {
+		pluginGeneration = st.generation
+	}
+	deviceGeneration := a.deviceManager.ConnectionGeneration()
 	a.deviceManager.BlockWrites()
 	start := time.Now()
 	a.logInfo("收到系统挂起通知：提前停止监控并断开设备/桥接，避免唤醒后失效句柄导致崩溃")
@@ -910,7 +1021,6 @@ func (a *CoreApp) onSystemSuspend() {
 		a.autoReconnectSuppressed.Load(),
 	))
 	a.cancelReconnect()
-	a.autoReconnectSuppressed.Store(true)
 	newDeviceConnectionFlow(a).setRuntimeDisconnected("system-suspend")
 	a.stopTemperatureMonitoring()
 
@@ -931,8 +1041,12 @@ func (a *CoreApp) onSystemSuspend() {
 		}
 
 		a.safeRun("suspend-device-disconnect", func() {
-			a.DisconnectPluginDriver(0, "system-suspend")
-			a.deviceManager.DisconnectSilently()
+			if pluginGeneration != 0 {
+				a.DisconnectPluginDriver(pluginGeneration, "system-suspend")
+			}
+			if deviceGeneration != 0 {
+				a.deviceManager.DisconnectIfConnectionGeneration(deviceGeneration)
+			}
 		})
 		if !a.isCurrentSuspendGeneration(generation) {
 			return
@@ -966,10 +1080,13 @@ func resumeReconnectWantedOnSuspend(coreConnected, deviceConnected, reconnectInP
 }
 
 func shouldReconnectAfterResume(proactivelySuspended, resumeReconnectWanted, autoReconnectSuppressed, forceReconnect bool) bool {
+	if autoReconnectSuppressed {
+		return false
+	}
 	if proactivelySuspended {
 		return resumeReconnectWanted
 	}
-	return forceReconnect && !autoReconnectSuppressed
+	return forceReconnect
 }
 
 func (a *CoreApp) isCurrentSuspendGeneration(generation uint64) bool {
@@ -1058,44 +1175,51 @@ func (a *CoreApp) takeOverBlackSharkUSB(reason, logMsg string) {
 
 // triggerResumeRecovery 以节流方式触发唤醒恢复，避免电源事件与基于时间间隔的检测重复执行。
 func (a *CoreApp) triggerResumeRecovery(source string, gap time.Duration, forceReconnect bool) {
-	nowUnix := time.Now().UnixNano()
-	lastUnix := atomic.LoadInt64(&a.lastResumeRecoveryUnix)
-	if lastUnix > 0 && time.Duration(nowUnix-lastUnix) < systemResumeRecoveryCooldown {
-		a.refreshTrayAfterResume()
-		return
-	}
-	if !a.resumeRecoveryRunning.CompareAndSwap(false, true) {
-		a.refreshTrayAfterResume()
-		return
-	}
-	atomic.StoreInt64(&a.lastResumeRecoveryUnix, nowUnix)
+	generation := a.suspendGeneration.Load()
 
 	a.safeGo("systemResumeRecovery@"+source, func() {
+		a.resumeRecoveryMu.Lock()
+		defer a.resumeRecoveryMu.Unlock()
 		defer a.wakeSceneLoop()
+		if a.stopping.Load() || a.suspendGeneration.Load() != generation {
+			return
+		}
+		nowUnix := time.Now().UnixNano()
+		lastUnix := atomic.LoadInt64(&a.lastResumeRecoveryUnix)
+		newSuspendWake := generation > a.lastResumeRecoveryGeneration
+		if lastUnix > 0 && time.Duration(nowUnix-lastUnix) < systemResumeRecoveryCooldown &&
+			!(forceReconnect && (a.systemSuspended.Load() || newSuspendWake)) {
+			a.refreshTrayAfterResume()
+			return
+		}
+		a.resumeRecoveryRunning.Store(true)
 		defer a.resumeRecoveryRunning.Store(false)
-		a.handleSystemResume(source, gap, forceReconnect)
+		atomic.StoreInt64(&a.lastResumeRecoveryUnix, nowUnix)
+		a.handleSystemResumeForGeneration(source, gap, forceReconnect, generation)
+		if a.suspendGeneration.Load() == generation {
+			a.lastResumeRecoveryGeneration = generation
+		}
 	})
 }
 
 func (a *CoreApp) handleSystemResume(source string, gap time.Duration, forceReconnect bool) {
+	a.handleSystemResumeForGeneration(source, gap, forceReconnect, 0)
+}
+
+func (a *CoreApp) handleSystemResumeForGeneration(source string, gap time.Duration, forceReconnect bool, generation uint64) {
 	start := time.Now()
 	defer func() {
 		a.logInfo("系统唤醒恢复流程结束（来源=%s，耗时=%s）", source, time.Since(start).Round(time.Millisecond))
 	}()
+	if generation != 0 && a.suspendGeneration.Load() != generation {
+		return
+	}
 
 	// 先让仍在后台阻塞的旧休眠清理失效，避免其覆盖唤醒后的新连接。
 	proactivelySuspended := a.systemSuspended.Swap(false)
 	resumeReconnectWanted := a.resumeReconnectWanted.Swap(false)
-	if proactivelySuspended {
-		a.suspendGeneration.Add(1)
-	}
 	a.cancelReconnect()
-	forceReconnect = shouldReconnectAfterResume(
-		proactivelySuspended,
-		resumeReconnectWanted,
-		a.autoReconnectSuppressed.Load(),
-		forceReconnect,
-	)
+	forceReconnect = shouldReconnectAfterResume(proactivelySuspended, resumeReconnectWanted, a.autoReconnectSuppressed.Load(), forceReconnect)
 
 	a.logInfo("检测到系统从睡眠/休眠恢复，来源=%s，挂起时长约=%s，主动挂起=%v，开始执行连接自愈",
 		source, gap.Round(time.Second), proactivelySuspended)
@@ -1115,8 +1239,7 @@ func (a *CoreApp) handleSystemResume(source string, gap time.Duration, forceReco
 		wasConnected = a.isConnected
 	}
 	a.mutex.RUnlock()
-	if (proactivelySuspended && !resumeReconnectWanted) ||
-		(!proactivelySuspended && a.autoReconnectSuppressed.Load()) {
+	if (proactivelySuspended && !resumeReconnectWanted) || a.autoReconnectSuppressed.Load() {
 		wasConnected = false
 	}
 
@@ -1124,12 +1247,12 @@ func (a *CoreApp) handleSystemResume(source string, gap time.Duration, forceReco
 	a.safeRun("resume-bridge-stop", func() {
 		a.bridgeManager.Stop()
 	})
+	if generation != 0 && a.suspendGeneration.Load() != generation {
+		return
+	}
 
 	// 主动挂起时温度监控已停止，唤醒后需重新启动（与设备连接解耦）。
 	if proactivelySuspended {
-		if resumeReconnectWanted {
-			a.autoReconnectSuppressed.Store(false)
-		}
 		a.safeGo("resume-temp-monitor", func() {
 			a.startTemperatureMonitoring()
 		})
@@ -1149,9 +1272,21 @@ func (a *CoreApp) handleSystemResume(source string, gap time.Duration, forceReco
 		return
 	}
 
+	if generation != 0 && a.suspendGeneration.Load() != generation {
+		return
+	}
+	pluginGeneration := uint64(0)
+	if st := a.activePluginSession(); st != nil {
+		pluginGeneration = st.generation
+	}
+	deviceGeneration := a.deviceManager.ConnectionGeneration()
 	a.safeRun("resume-device-disconnect", func() {
-		a.DisconnectPluginDriver(0, "system-resume")
-		a.deviceManager.DisconnectForRecovery()
+		if pluginGeneration != 0 {
+			a.DisconnectPluginDriver(pluginGeneration, "system-resume")
+		}
+		if deviceGeneration != 0 {
+			a.deviceManager.DisconnectIfConnectionGeneration(deviceGeneration)
+		}
 	})
 	newDeviceConnectionFlow(a).setRuntimeDisconnected("system-resume")
 	a.arbiterWrite().ClearPowerSeal()
@@ -1425,17 +1560,17 @@ func (a *CoreApp) GetDeviceStatus() map[string]any {
 		"monitorOnlyBatteryAuto": a.batteryAutoMonitorOnly.Load(),
 		"onBattery":              a.onBatteryPower.Load(),
 		"monitoring":             monitoring,
-		"currentData":          snapshot.CurrentData,
-		"temperature":          currentTemp,
-		"productId":            productIDHex,
-		"model":                snapshot.Model,
-		"deviceName":           connectedDeviceDisplayName(snapshot.Profile, snapshot.Model, snapshot.Settings, ""),
-		"deviceProfile":        snapshot.Profile,
-		"deviceCapabilities":   snapshot.Capabilities,
-		"deviceSettings":       snapshot.Settings,
-		"runtime":              snapshot.Runtime,
-		"connectionFlight":     connectionFlight,
-		"smartControlDecision": smartControlDecision,
+		"currentData":            snapshot.CurrentData,
+		"temperature":            currentTemp,
+		"productId":              productIDHex,
+		"model":                  snapshot.Model,
+		"deviceName":             connectedDeviceDisplayName(snapshot.Profile, snapshot.Model, snapshot.Settings, ""),
+		"deviceProfile":          snapshot.Profile,
+		"deviceCapabilities":     snapshot.Capabilities,
+		"deviceSettings":         snapshot.Settings,
+		"runtime":                snapshot.Runtime,
+		"connectionFlight":       connectionFlight,
+		"smartControlDecision":   smartControlDecision,
 	}
 }
 

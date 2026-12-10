@@ -1,0 +1,47 @@
+{
+  "id": "driver-hkc-f50pro",
+  "name": "HKC F50 Pro",
+  "version": "1.0.4",
+  "platform": "any",
+  "minCoreVersion": "3.1.0",
+  "protocolVersion": 1,
+  "hostApiVersion": 1,
+  "runtime": "lua-driver",
+  "role": "primary-cooler",
+  "uiSlot": "none",
+  "entry": "driver.lua",
+  "capabilities": ["hid", "read", "setSpeed"],
+  "driver": {
+    "deviceFamily": "hkc-f50pro",
+    "transport": "hid",
+    "transportPriority": 80,
+    "controlUnit": "percent_1000",
+    "telemetryUnit": "rpm",
+    "hostControlsSpeed": true,
+    "supportsZeroTarget": true,
+    "minActiveTarget": 200,
+    "maxTarget": 1000,
+    "keepaliveIntervalMs": 1500,
+    "telemetryPollMs": 300,
+    "stallDetectDurationMs": 18000,
+    "hardwareMatch": {
+      "hid": [{"vid": "0x4348", "pid": "0xF500", "usagePage": "0xFF00", "usage": "0x0001"}],
+      "excludeHid": [{"vid": "0x4348", "pid": "0xF501"}]
+    }
+  },
+  "settings": [
+    {"key": "smartStartStop", "title": "Smart Start/Stop", "type": "boolean", "default": true},
+    {
+      "key": "delayOffSec",
+      "title": "Shutdown Delay Off",
+      "type": "select",
+      "default": "10",
+      "options": [
+        {"label": "Off", "value": "0"},
+        {"label": "10s", "value": "10"},
+        {"label": "30s", "value": "30"},
+        {"label": "60s", "value": "60"}
+      ]
+    }
+  ]
+}

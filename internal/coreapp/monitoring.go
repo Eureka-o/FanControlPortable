@@ -989,38 +989,42 @@ func (a *CoreApp) startTemperatureMonitoring() {
 					writeAt := now
 					writeGen := a.syncWriteArbiterGenerationIfOpen()
 					writeEpoch := a.arbiterWrite().ControlEpoch()
-					// 统一经由 ControlWriteArbiter 合并队列下发（替代 PushSpeedAsync）：
-					// 区分 written / skipped / coalesced / cancelled / sealed / failed，
-					// 仅真实写失败才置位 autoPushFailed，避免被合并或切模式作废误报失败。
-					a.arbiterWrite().Submit(driver.WriteTask{
-						Priority:          driver.PrioritySmartControl,
-						Generation:        writeGen,
-						ControlEpoch:      writeEpoch,
-						Intent:            "smart-control",
-						CoalesceKey:       "smart-control",
-						HasTarget:         true,
-						TargetValue:       writeTarget,
-						TargetUnit:        writeUnit,
-						KeepaliveInterval: a.activeDriverKeepaliveInterval(),
-						Execute: func(execCtx context.Context) (driver.WriteOutcome, error) {
-							return a.executeTargetSpeedWrite(execCtx, writeTarget, writeUnit, true)
+					pluginSession := a.activePluginSession()
+					task := driver.WriteTask{
+						Generation:  writeGen,
+						HasTarget:   true,
+						TargetValue: writeTarget,
+						TargetUnit:  writeUnit,
+						Execute: func(context.Context) (driver.WriteOutcome, error) {
+							return a.executeLegacyTargetSpeedWrite(writeTarget, writeUnit, true)
 						},
-						OnDone: func(res driver.WriteResult) {
-							switch res.Outcome {
-							case driver.OutcomeWritten, driver.OutcomeSkipped:
-								a.updateSmartControlDecisionWriteResult(writeDecisionTS, true)
-								if res.Outcome == driver.OutcomeWritten && writeDeviceType == types.DeviceTransportWiFi {
-									lastAsyncWiFiWriteUnixNano.Store(writeAt.UnixNano())
-								}
-							case driver.OutcomeCoalesced, driver.OutcomeCancelled, driver.OutcomeSealed:
-								// 被更新目标合并、世代/模式切换作废或电源封口均非硬件故障。
-							case driver.OutcomeFailed:
-								a.updateSmartControlDecisionWriteResult(writeDecisionTS, false)
-								a.autoPushFailed.Store(true)
-								a.logError("智能控温速度下发失败，将在下个周期重试: %d%s", displaySpeedForLog(writeTarget, writeUnit), types.FanSpeedDisplaySuffix(writeUnit))
+					}
+					if pluginSession != nil {
+						task = pluginTargetWriteTask(pluginSession, writeTarget, writeUnit)
+					}
+					task.Priority = driver.PrioritySmartControl
+					task.ControlEpoch = writeEpoch
+					task.Intent = "smart-control"
+					task.CoalesceKey = "smart-control"
+					task.OnDone = func(res driver.WriteResult) {
+						if pluginSession != nil {
+							a.reportPluginControlWrite(res, "智能控温下发")
+						}
+						switch res.Outcome {
+						case driver.OutcomeWritten, driver.OutcomeSkipped:
+							a.updateSmartControlDecisionWriteResult(writeDecisionTS, true)
+							if res.Outcome == driver.OutcomeWritten && writeDeviceType == types.DeviceTransportWiFi {
+								lastAsyncWiFiWriteUnixNano.Store(writeAt.UnixNano())
 							}
-						},
-					})
+						case driver.OutcomeFailed:
+							a.updateSmartControlDecisionWriteResult(writeDecisionTS, false)
+							a.autoPushFailed.Store(true)
+							if pluginSession == nil {
+								a.logError("智能控温速度下发失败，将在下个周期重试: %d%s: %v", displaySpeedForLog(writeTarget, writeUnit), types.FanSpeedDisplaySuffix(writeUnit), res.Err)
+							}
+						}
+					}
+					a.arbiterWrite().Submit(task)
 					lastTargetRPM = targetRPM
 				}
 

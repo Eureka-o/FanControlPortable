@@ -16,6 +16,7 @@ The current build includes profiles for Slim 压风散热器 Pro, FlyDigi BS-ser
 - 内置设备 / Built-in devices：Slim 压风散热器 Pro、飞智（FlyDigi）BS1/BS2/BS2PRO/BS3/BS3PRO、黑鲨（Black Shark）风神 Pro。
 - 兼容设备 / Compatibility devices：WiFi 与虚拟串口/COM 设备可手动添加地址或扫描发现 / WiFi and virtual serial/COM devices can be added manually or discovered by scanning.
 - 插件 / Plugins：内置轻量扩展与官方「插件市场」（提供 RTSS OSD 叠加层转速显示、HP OMEN 笔记本控制等扩展），支持独立启停、本地包导入与按需安装 / Built-in extensions and the Official Plugin Store (including RTSS OSD overlay telemetry and HP OMEN laptop control), supporting toggling, local `.zip` import, and on-demand installation.
+- 外置设备驱动 / External device drivers：在设备管理中安装或导入，存放于 `device-drivers/`。升级时会迁移旧目录中兼容的设备驱动，已有的新目录版本优先。PawnIO 安装组件位于 `drivers/PawnIO/` / Install or import external drivers in Device Management. Compatible packages migrate to `device-drivers/` on upgrade, with existing packages in that folder taking precedence. PawnIO installers are kept in `drivers/PawnIO/`.
 - 主题 / Themes：主程序内置「浅色 / 深色 / 跟随系统」三种基础主题；官方自定义主题可通过「主题管理 / 主题市场」按需下载与更新，也支持导入第三方主题（模板与 DIY 制作指南见 [FanControl-Plugins](https://github.com/Eureka-o/FanControl-Plugins)） / Light, Dark, and Follow System themes are built in; official custom themes can be installed and updated on demand via Theme Management / Theme Store, with support for importing third-party themes (see [FanControl-Plugins](https://github.com/Eureka-o/FanControl-Plugins) for templates and DIY guides).
 
 ## 已适配设备 / Supported devices

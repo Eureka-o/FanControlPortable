@@ -20,26 +20,27 @@ const (
 )
 
 type activePluginSessionState struct {
-	driver          driver.DeviceDriver
-	meta            driver.DriverMetadata
-	pluginID        string
-	instanceVersion uint64
-	endpoint        driver.DiscoveredEndpoint
-	generation      uint64
-	displayName     string
-	firmwareVersion string
-	controlUnit     string
-	telemetryUnit   string
-	minActiveTarget int
-	maxTarget       int
-	supportsZero    bool
-	hostControls    bool
-	connectedAt     time.Time
-	lastTelemetry   *driver.TelemetryFrame
-	lastFanData     *types.FanData
-	settings        *types.DeviceSettings
-	cancel          context.CancelFunc
-	done            chan struct{}
+	driver             driver.DeviceDriver
+	meta               driver.DriverMetadata
+	pluginID           string
+	instanceVersion    uint64
+	endpoint           driver.DiscoveredEndpoint
+	generation         uint64
+	displayName        string
+	firmwareVersion    string
+	controlUnit        string
+	telemetryUnit      string
+	minActiveTarget    int
+	maxTarget          int
+	supportsZero       bool
+	hostControls       bool
+	connectedAt        time.Time
+	lastTelemetry      *driver.TelemetryFrame
+	lastFanData        *types.FanData
+	settings           *types.DeviceSettings
+	controlWriteFailed bool
+	cancel             context.CancelFunc
+	done               chan struct{}
 }
 
 func (a *CoreApp) ensureArbiters() {
@@ -115,13 +116,6 @@ func (a *CoreApp) syncWriteArbiterGenerationIfOpen() uint64 {
 		arb.SetGeneration(gen)
 	}
 	return gen
-}
-
-func (a *CoreApp) activeDriverKeepaliveInterval() time.Duration {
-	if st := a.activePluginSession(); st != nil {
-		return st.meta.KeepaliveInterval
-	}
-	return 0
 }
 
 func (a *CoreApp) activeDriverSupportsZeroTarget() bool {
@@ -236,6 +230,48 @@ func normalizePluginDriverTarget(st *activePluginSessionState, rawValue int, raw
 		val = st.maxTarget
 	}
 	return val
+}
+
+func pluginTargetWriteTask(st *activePluginSessionState, value int, unit string) driver.WriteTask {
+	target := normalizePluginDriverTarget(st, value, unit)
+	return driver.WriteTask{
+		Generation:        st.generation,
+		HasTarget:         true,
+		TargetValue:       target,
+		TargetUnit:        st.controlUnit,
+		KeepaliveInterval: st.meta.KeepaliveInterval,
+		Execute: func(ctx context.Context) (driver.WriteOutcome, error) {
+			if err := st.driver.SetTargetSpeed(ctx, target, st.controlUnit); err != nil {
+				return driver.OutcomeFailed, err
+			}
+			return driver.OutcomeWritten, nil
+		},
+	}
+}
+
+func (a *CoreApp) reportPluginControlWrite(res driver.WriteResult, operation string) {
+	if res.Outcome != driver.OutcomeWritten && res.Outcome != driver.OutcomeFailed {
+		return
+	}
+	a.activePluginDriverMu.Lock()
+	st := a.activePluginState
+	if st == nil || st.generation != res.Generation {
+		a.activePluginDriverMu.Unlock()
+		return
+	}
+	failed := res.Outcome == driver.OutcomeFailed
+	changed := st.controlWriteFailed != failed
+	st.controlWriteFailed = failed
+	a.activePluginDriverMu.Unlock()
+
+	if !failed {
+		a.connectionFlights.markSuccessfulWrite()
+	} else if changed {
+		a.logError("设备驱动 %s %s失败 (%d %s): %v", st.meta.ID, operation, res.TargetValue, res.TargetUnit, res.Err)
+		if a.ipcServer != nil {
+			a.ipcServer.BroadcastEvent(ipc.EventDeviceError, fmt.Sprintf("%s 控制指令发送失败，仍可读取设备状态", st.displayName))
+		}
+	}
 }
 
 func buildPluginFanData(st *activePluginSessionState, frame *driver.TelemetryFrame, confirmed driver.ConfirmedTargetSnapshot, stall driver.StallStatus) *types.FanData {
@@ -469,6 +505,7 @@ func (a *CoreApp) ConnectPluginDriver(
 			a.logError("切换设备驱动曲线与学习作用域失败: %v", curveErr)
 		}
 	}
+	a.rememberSuccessfulPluginConnection(pluginID, endpoint.ID)
 
 	a.forceNextAutoTarget.Store(true)
 	a.safeGo("plugin-driver-loops", func() {
@@ -649,12 +686,12 @@ func (a *CoreApp) runActivePluginDriverLoops(ctx context.Context, st *activePlug
 	defer pollTicker.Stop()
 
 	// Keepalive checks frequently enough to honor absolute deadlines without starving behind polling.
-	kaTickInterval := 100 * time.Millisecond
-	if kaInterval > 0 && kaInterval/4 < kaTickInterval {
-		kaTickInterval = max(25*time.Millisecond, kaInterval/4)
+	var keepaliveTick <-chan time.Time
+	if kaInterval > 0 {
+		kaTicker := time.NewTicker(min(100*time.Millisecond, max(25*time.Millisecond, kaInterval/4)))
+		defer kaTicker.Stop()
+		keepaliveTick = kaTicker.C
 	}
-	kaTicker := time.NewTicker(kaTickInterval)
-	defer kaTicker.Stop()
 
 	consecutiveReadFailures := 0
 	lastGoodReadAt := time.Now()
@@ -663,8 +700,8 @@ func (a *CoreApp) runActivePluginDriverLoops(ctx context.Context, st *activePlug
 		select {
 		case <-ctx.Done():
 			return
-		case <-kaTicker.C:
-			if kaInterval <= 0 || a.arbiterWrite().IsPowerSealed() {
+		case <-keepaliveTick:
+			if a.arbiterWrite().IsPowerSealed() {
 				continue
 			}
 			confirmed := a.arbiterWrite().ConfirmedTarget()
@@ -674,27 +711,26 @@ func (a *CoreApp) runActivePluginDriverLoops(ctx context.Context, st *activePlug
 			if !confirmed.NextKeepaliveAt.IsZero() && time.Now().Before(confirmed.NextKeepaliveAt) {
 				continue
 			}
-			targetVal := confirmed.Value
-			targetUnit := confirmed.Unit
 			a.arbiterWrite().Submit(driver.WriteTask{
 				Priority:          driver.PriorityKeepaliveTelemetry,
 				Generation:        st.generation,
 				Intent:            "keepalive",
 				CoalesceKey:       "keepalive",
 				HasTarget:         true,
-				TargetValue:       targetVal,
-				TargetUnit:        targetUnit,
+				TargetValue:       confirmed.Value,
+				TargetUnit:        confirmed.Unit,
 				KeepaliveInterval: kaInterval,
 				Execute: func(execCtx context.Context) (driver.WriteOutcome, error) {
-					// Re-read freshest confirmed target right before transmitting.
-					latest := a.arbiterWrite().ConfirmedTarget()
-					if !latest.Valid || latest.Generation != st.generation {
+					if a.arbiterWrite().ConfirmedTarget() != confirmed {
 						return driver.OutcomeSkipped, nil
 					}
-					if err := st.driver.SendKeepalive(execCtx, latest.Value, latest.Unit); err != nil {
+					if err := st.driver.SendKeepalive(execCtx, confirmed.Value, confirmed.Unit); err != nil {
 						return driver.OutcomeFailed, err
 					}
 					return driver.OutcomeWritten, nil
+				},
+				OnDone: func(res driver.WriteResult) {
+					a.reportPluginControlWrite(res, "保活")
 				},
 			})
 
@@ -818,25 +854,12 @@ func (a *CoreApp) handleStallAlertTransition(stall driver.StallStatus, deviceNam
 	}
 }
 
-// executeTargetSpeedWrite is the unified transport execution path used by ControlWriteArbiter.
-// It distinguishes OutcomeWritten, OutcomeSkipped (e.g. BlackShark device-side curve follow), and OutcomeFailed.
-func (a *CoreApp) executeTargetSpeedWrite(ctx context.Context, value int, unit string, blackSharkInverter bool) (driver.WriteOutcome, error) {
-	if st := a.activePluginSession(); st != nil {
-		sendUnit := st.controlUnit
-		sendVal := normalizePluginDriverTarget(st, value, unit)
-		if err := st.driver.SetTargetSpeed(ctx, sendVal, sendUnit); err != nil {
-			return driver.OutcomeFailed, err
-		}
-		a.connectionFlights.markSuccessfulWrite()
-		return driver.OutcomeWritten, nil
-	}
-
-	// Legacy deviceManager path: explicitly distinguish BlackShark device-side curve follow (0-byte skip).
+func (a *CoreApp) executeLegacyTargetSpeedWrite(value int, unit string, blackSharkInverter bool) (driver.WriteOutcome, error) {
 	if a.deviceManager != nil && types.IsBlackSharkDeviceProfileID(a.deviceManager.ActiveProfile().ID) &&
 		types.IsRPMSpeedUnit(unit) && blackSharkInverter && !a.blackSharkHostControlsSpeed() {
 		return driver.OutcomeSkipped, nil
 	}
-	if a.setTargetSpeedWithMode(value, unit, blackSharkInverter) {
+	if a.setLegacyTargetSpeedWithMode(value, unit, blackSharkInverter) {
 		return driver.OutcomeWritten, nil
 	}
 	return driver.OutcomeFailed, fmt.Errorf("device speed write rejected")

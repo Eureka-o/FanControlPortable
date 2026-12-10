@@ -13,7 +13,7 @@ const settingsFileName = "settings.json"
 // PluginDataDir returns the isolated persistent data directory <configDir>/plugins/<pluginID>.
 func PluginDataDir(configDir, pluginID string) (string, error) {
 	id := strings.TrimSpace(pluginID)
-	if !pluginIDPattern.MatchString(id) {
+	if !IsValidPluginID(id) {
 		return "", fmt.Errorf("无效的插件 ID: %s", pluginID)
 	}
 	base := strings.TrimSpace(configDir)
@@ -21,6 +21,28 @@ func PluginDataDir(configDir, pluginID string) (string, error) {
 		return "", fmt.Errorf("配置目录为空")
 	}
 	return filepath.Join(filepath.Clean(base), "plugins", id), nil
+}
+
+// RemovePluginData removes persistent plugin data within the configured data root.
+func RemovePluginData(configDir, pluginID string) error {
+	dataDir, err := PluginDataDir(configDir, pluginID)
+	if err != nil {
+		return err
+	}
+	base := strings.TrimSpace(configDir)
+	rel, err := filepath.Rel(base, dataDir)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(base)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.RemoveAll(rel)
 }
 
 // LoadPluginSettings loads saved plugin settings overlaid onto manifest defaults.

@@ -22,12 +22,13 @@ func TestOwnershipPriorityAndMultipleCandidates(t *testing.T) {
 		t.Fatalf("expected external plugin hid://f50pro-1, got %+v", decision)
 	}
 
-	// WiFi priority promotes WiFi to UserPinned.
+	// WiFi priority affects ranking while preserving the profile source.
 	decision = arb.EvaluateCandidates([]DiscoveredEndpoint{
 		{ID: "wifi://192.168.1.2", Transport: "wifi", Source: EndpointSourceCompatProfile},
 		{ID: "hid://f50pro-1", Transport: "hid", Source: EndpointSourceExternalPlugin},
 	}, "", true)
-	if decision.Kind != DecisionConnect || decision.Selected == nil || decision.Selected.ID != "wifi://192.168.1.2" {
+	if decision.Kind != DecisionConnect || decision.Selected == nil || decision.Selected.ID != "wifi://192.168.1.2" ||
+		decision.Selected.Source != EndpointSourceCompatProfile {
 		t.Fatalf("expected wifi priority to win, got %+v", decision)
 	}
 
@@ -40,12 +41,15 @@ func TestOwnershipPriorityAndMultipleCandidates(t *testing.T) {
 		t.Fatalf("expected DecisionNeedsSelection with 2 candidates, got %+v", decision)
 	}
 
-	// Explicit user pin resolves tie deterministically.
+	// Explicit user pin resolves the tie even during cooldown and beats WiFi priority.
+	arb.MarkEndpointFailed(`\\?\hid#vid_4348&pid_f500#7&2222`, time.Minute)
 	decision = arb.EvaluateCandidates([]DiscoveredEndpoint{
+		{ID: "wifi://192.168.1.2", Transport: "wifi", Source: EndpointSourceCompatProfile, TransportPriority: 500},
 		{ID: `\\?\hid#vid_4348&pid_f500#7&1111`, ProfileID: "driver-hkc-f50pro", Transport: "hid", Source: EndpointSourceExternalPlugin},
 		{ID: `\\?\hid#vid_4348&pid_f500#7&2222`, ProfileID: "driver-hkc-f50pro", Transport: "hid", Source: EndpointSourceExternalPlugin},
-	}, `\\?\hid#vid_4348&pid_f500#7&2222`, false)
-	if decision.Kind != DecisionConnect || decision.Selected.ID != `\\?\hid#vid_4348&pid_f500#7&2222` {
+	}, `\\?\hid#vid_4348&pid_f500#7&2222`, true)
+	if decision.Kind != DecisionConnect || decision.Selected == nil || decision.Selected.ID != `\\?\hid#vid_4348&pid_f500#7&2222` ||
+		decision.Selected.Source != EndpointSourceExternalPlugin {
 		t.Fatalf("expected pinned endpoint to win, got %+v", decision)
 	}
 }

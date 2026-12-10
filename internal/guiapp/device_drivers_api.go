@@ -3,10 +3,10 @@ package guiapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"time"
@@ -178,11 +178,13 @@ func (a *App) ConnectDeviceDriver(driverID string) (bool, error) {
 	return true, nil
 }
 
-// InstallMarketplaceDriver downloads, verifies SHA256, and installs an external device driver package into <installDir>/drivers/.
+// InstallMarketplaceDriver downloads, verifies SHA256, and installs an external package into <installDir>/device-drivers/.
 // When downloadURL is empty, it automatically resolves the entry from the active marketplace catalog.
 func (a *App) InstallMarketplaceDriver(driverID, downloadURL, expectedSHA256 string) (*marketplace.InstallResult, error) {
-	_, driversDir, _, _ := a.resolveMarketplaceDirs()
 	id := strings.TrimSpace(driverID)
+	if err := marketplace.ValidateDeviceDriverPackageID(id); err != nil {
+		return nil, err
+	}
 	resolvedURL := strings.TrimSpace(downloadURL)
 	resolvedSHA := strings.TrimSpace(expectedSHA256)
 	if resolvedURL == "" {
@@ -260,17 +262,7 @@ func (a *App) InstallMarketplaceDriver(driverID, downloadURL, expectedSHA256 str
 		Percent: 95,
 	})
 
-	activeBeforeInstall := a.hasConnectedCooler()
-	_, _ = a.sendRequest(ipc.ReqPrepareDeviceDriverHotReload, ipc.DeviceDriverIDParams{DriverID: id})
-
-	result, err := marketplace.InstallPluginFromZip(
-		zipPath,
-		driversDir,
-		id,
-		plugins.CurrentPlatform(),
-		version.Get(),
-		false,
-	)
+	result, err := a.installDeviceDriverPackage(zipPath, id)
 	if err != nil {
 		a.emitMarketplaceProgress(marketplace.ProgressEvent{
 			Kind:    "driver",
@@ -281,16 +273,6 @@ func (a *App) InstallMarketplaceDriver(driverID, downloadURL, expectedSHA256 str
 		})
 		return nil, err
 	}
-	result.Kind = "driver"
-	result.ActiveDeviceBusy = activeBeforeInstall
-	result.ConnectedImmediately = !activeBeforeInstall
-
-	_, _ = a.sendRequest(ipc.ReqFinishDeviceDriverHotReload, ipc.FinishDeviceDriverHotReloadParams{
-		DriverID:      result.ID,
-		AutoEnable:    true,
-		PreemptIfBusy: !activeBeforeInstall,
-	})
-
 	a.emitMarketplaceProgress(marketplace.ProgressEvent{
 		Kind:    "driver",
 		ID:      result.ID,
@@ -301,28 +283,30 @@ func (a *App) InstallMarketplaceDriver(driverID, downloadURL, expectedSHA256 str
 	return result, nil
 }
 
-// UninstallDeviceDriver removes an installed external device driver package from <installDir>/drivers/.
+// UninstallDeviceDriver removes an installed external package from <installDir>/device-drivers/.
 func (a *App) UninstallDeviceDriver(driverID string, removeData bool) (*marketplace.InstallResult, error) {
-	_, driversDir, _, configDir := a.resolveMarketplaceDirs()
 	id := strings.TrimSpace(driverID)
-	if id == "" {
-		return nil, fmt.Errorf("设备驱动 ID 不能为空")
-	}
-
-	_, _ = a.sendRequest(ipc.ReqPrepareDeviceDriverHotReload, ipc.DeviceDriverIDParams{DriverID: id})
-	result, err := marketplace.UninstallPlugin(driversDir, configDir, id, false, false)
-	if err != nil {
+	if err := marketplace.ValidateDeviceDriverPackageID(id); err != nil {
 		return nil, err
 	}
+	_, driversDir, _, configDir := a.resolveMarketplaceDirs()
+	lifecycle, _ := a.deviceDriverPackageLifecycle(false)
 	if removeData {
-		_ = driver.DeleteDriverSettings(configDir, id)
+		finish := lifecycle.Finish
+		lifecycle.Finish = func(id string) error {
+			if err := finish(id); err != nil {
+				return err
+			}
+			if err := driver.DeleteDriverSettings(configDir, id); err != nil {
+				return fmt.Errorf("删除设备驱动设置失败: %w", err)
+			}
+			return nil
+		}
 	}
-	result.Kind = "driver"
-	_, _ = a.sendRequest(ipc.ReqFinishDeviceDriverHotReload, ipc.FinishDeviceDriverHotReloadParams{DriverID: id})
-	return result, nil
+	return marketplace.UninstallDeviceDriver(driversDir, id, lifecycle)
 }
 
-// ImportDeviceDriverPackage opens a local .zip file dialog (or installs zipPath directly) into <installDir>/drivers/.
+// ImportDeviceDriverPackage selects a local ZIP or installs zipPath into <installDir>/device-drivers/.
 func (a *App) ImportDeviceDriverPackage(zipPath string) (*marketplace.InstallResult, error) {
 	selected := strings.TrimSpace(zipPath)
 	if selected == "" {
@@ -344,34 +328,120 @@ func (a *App) ImportDeviceDriverPackage(zipPath string) (*marketplace.InstallRes
 		selected = chosen
 	}
 
-	kind, err := marketplace.DetectZipKind(selected)
-	if err != nil {
-		return nil, err
-	}
-	if kind != "device-driver" {
-		return nil, fmt.Errorf("所选压缩包不是设备驱动包（检测类型: %s），请在插件或主题设置中导入", kind)
-	}
-
-	activeBeforeImport := a.hasConnectedCooler()
-	_, driversDir, _, _ := a.resolveMarketplaceDirs()
-	res, err := marketplace.InstallPluginFromZip(selected, driversDir, "", plugins.CurrentPlatform(), version.Get(), false)
-	if err != nil {
-		return nil, err
-	}
-	res.Kind = "driver"
-	res.ActiveDeviceBusy = activeBeforeImport
-	res.ConnectedImmediately = !activeBeforeImport
-	_, _ = a.sendRequest(ipc.ReqFinishDeviceDriverHotReload, ipc.FinishDeviceDriverHotReloadParams{
-		DriverID:      res.ID,
-		AutoEnable:    true,
-		PreemptIfBusy: !activeBeforeImport,
-	})
-	return res, nil
+	return a.installDeviceDriverPackage(selected, "")
 }
 
-// OpenDriversFolder opens <install-dir>/drivers in the OS file manager.
+func (a *App) installDeviceDriverPackage(zipPath, expectedID string) (*marketplace.InstallResult, error) {
+	driversDir := config.DeviceDriversDir(config.GetInstallDir())
+	lifecycle, connection := a.deviceDriverPackageLifecycle(true)
+	result, err := marketplace.InstallDeviceDriverFromZip(zipPath, driversDir, expectedID, plugins.CurrentPlatform(), version.Get(), lifecycle)
+	if err != nil {
+		return nil, err
+	}
+	result.ConnectedImmediately = connection.connected
+	result.ActiveDeviceBusy = connection.busy && !connection.connected
+	return result, nil
+}
+
+type deviceDriverPackageConnection struct {
+	busy      bool
+	connected bool
+}
+
+func (a *App) deviceDriverPackageLifecycle(installing bool) (marketplace.DeviceDriverPackageLifecycle, *deviceDriverPackageConnection) {
+	connection := &deviceDriverPackageConnection{}
+	var snapshotTaken, needsRestore, finishing bool
+	var previouslyDisabled bool
+
+	finish := func(id string, autoEnable bool) (bool, error) {
+		return decodeDeviceDriverIPCResult(a.sendRequest(ipc.ReqFinishDeviceDriverHotReload, ipc.FinishDeviceDriverHotReloadParams{
+			DriverID:   id,
+			AutoEnable: autoEnable,
+		}))
+	}
+	return marketplace.DeviceDriverPackageLifecycle{
+		Prepare: func(id string) error {
+			if !snapshotTaken {
+				drivers, err := a.GetDeviceDrivers()
+				if err != nil {
+					return err
+				}
+				connection.busy = a.hasConnectedCooler()
+				for _, state := range drivers {
+					if state.ID == id {
+						if !state.CanUninstall {
+							return fmt.Errorf("无法替换或卸载内置驱动: %s", id)
+						}
+						previouslyDisabled = state.Supported && !state.Enabled
+						if state.Connected {
+							connection.busy = false
+						}
+					}
+				}
+				snapshotTaken = true
+			}
+
+			resp, err := a.sendRequest(ipc.ReqPrepareDeviceDriverHotReload, ipc.DeviceDriverIDParams{DriverID: id})
+			// A lost response leaves the runtime state uncertain even though the files have not moved.
+			needsRestore = needsRestore || err != nil || resp == nil || resp.Success
+			prepared, err := decodeDeviceDriverIPCResult(resp, err)
+			if err != nil {
+				return fmt.Errorf("准备驱动热重载失败: %w", err)
+			}
+			if !prepared {
+				return fmt.Errorf("核心未确认驱动热重载准备: %s", id)
+			}
+			return nil
+		},
+		Finish: func(id string) error {
+			finishing = true
+			connected, err := finish(id, installing)
+			if err != nil {
+				return fmt.Errorf("完成驱动热重载失败: %w", err)
+			}
+			connection.connected = connected
+			return nil
+		},
+		Restore: func(id string) error {
+			if !needsRestore {
+				return nil
+			}
+			var settingsErr error
+			if installing && finishing && previouslyDisabled {
+				_, settingsErr = a.SetDeviceDriverEnabled(id, false)
+			}
+			_, err := finish(id, false)
+			if err != nil || settingsErr != nil {
+				return fmt.Errorf("恢复驱动运行状态失败: %w", errors.Join(settingsErr, err))
+			}
+			return nil
+		},
+	}, connection
+}
+
+func decodeDeviceDriverIPCResult(resp *ipc.Response, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	if resp == nil {
+		return false, fmt.Errorf("核心未返回设备驱动状态")
+	}
+	if !resp.Success {
+		return false, fmt.Errorf("%s", resp.Error)
+	}
+	var result *bool
+	if err := json.Unmarshal(resp.Data, &result); err != nil {
+		return false, fmt.Errorf("解析设备驱动 IPC 结果失败: %w", err)
+	}
+	if result == nil {
+		return false, fmt.Errorf("核心返回空的设备驱动状态")
+	}
+	return *result, nil
+}
+
+// OpenDriversFolder opens <install-dir>/device-drivers in the OS file manager.
 func (a *App) OpenDriversFolder() error {
-	dir := filepath.Join(config.GetInstallDir(), "drivers")
+	dir := config.DeviceDriversDir(config.GetInstallDir())
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		guiLogger.Warnf("创建驱动文件夹失败: %v", err)
 	}

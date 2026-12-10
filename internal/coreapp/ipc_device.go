@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/deviceprofileexec"
 	"github.com/Eureka-o/FanControlPortable/internal/driver"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
+	"github.com/Eureka-o/FanControlPortable/internal/marketplace"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 )
 
@@ -181,12 +183,20 @@ func (a *CoreApp) handleDeviceIPCRequest(req ipc.Request) (ipc.Response, bool) {
 			return a.errorResponse("解析设备驱动热重载准备参数失败: " + err.Error()), true
 		}
 		id := strings.TrimSpace(params.DriverID)
-		if id != "" {
-			a.RevokePluginDriver(id, "driver-hot-reload-prepare")
-			if a.driverManager != nil {
-				_, _ = a.driverManager.SetExternalEnabled(id, false)
-			}
+		if err := marketplace.ValidateDeviceDriverPackageID(id); err != nil {
+			return a.errorResponse(err.Error()), true
 		}
+		if _, builtin := findBuiltinNativeDriver(id); builtin || a.driverManager == nil {
+			return a.errorResponse("设备驱动不可替换"), true
+		}
+		a.deviceDriverConnectMu.Lock()
+		defer a.deviceDriverConnectMu.Unlock()
+		if a.reloadingDeviceDrivers == nil {
+			a.reloadingDeviceDrivers = make(map[string]bool)
+		}
+		a.reloadingDeviceDrivers[id] = true
+		a.RevokePluginDriver(id, "driver-hot-reload-prepare")
+		a.driverManager.StopExternalSidecarRunner(id)
 		return a.successResponse(true), true
 
 	case ipc.ReqFinishDeviceDriverHotReload:
@@ -195,28 +205,35 @@ func (a *CoreApp) handleDeviceIPCRequest(req ipc.Request) (ipc.Response, bool) {
 			return a.errorResponse("解析设备驱动热重载完成参数失败: " + err.Error()), true
 		}
 		id := strings.TrimSpace(params.DriverID)
-		if a.driverManager != nil {
-			if id != "" {
-				_ = a.driverManager.ReloadExternalPlugin(id, func(did string) {
-					a.RevokePluginDriver(did, "driver-hot-reload-commit")
-				}, nil)
-			} else {
-				a.driverManager.RefreshExternal()
-			}
+		if err := marketplace.ValidateDeviceDriverPackageID(id); err != nil {
+			return a.errorResponse(err.Error()), true
 		}
-		if id != "" && params.AutoEnable {
-			_, _ = a.setDeviceDriverEnabledWithOptions(id, true, params.PreemptIfBusy)
-		} else if id != "" && a.configManager != nil && !a.monitorOnlyActive() {
-			cfg := a.configManager.Get()
-			if a.isDeviceDriverEnabled(cfg, id) && (params.PreemptIfBusy || !a.isAnyCoolerConnected()) {
-				a.safeGo("hot-reload-driver-connect", func() {
-					if ok, _ := a.TryConnectDeviceDriver(context.Background(), "", true); ok {
-						a.startTemperatureMonitoring()
-					}
-				})
-			}
+		if _, builtin := findBuiltinNativeDriver(id); builtin || a.driverManager == nil || a.configManager == nil {
+			return a.errorResponse("设备驱动不可替换"), true
 		}
-		return a.dataResponse(a.GetDeviceDrivers()), true
+		a.deviceDriverConnectMu.Lock()
+		err := a.driverManager.ReloadExternalPlugin(id, func(did string) {
+			a.RevokePluginDriver(did, "driver-hot-reload-commit")
+		}, nil)
+		if err == nil && params.AutoEnable {
+			_, err = a.setDeviceDriverEnabledWithOptions(id, true, false)
+		}
+		delete(a.reloadingDeviceDrivers, id)
+		a.deviceDriverConnectMu.Unlock()
+		if err != nil {
+			return a.errorResponse(err.Error()), true
+		}
+		_, _, _, installed := a.driverManager.GetExternalManifest(id)
+		if !installed || !a.isDeviceDriverEnabled(a.configManager.Get(), id) {
+			return a.successResponse(false), true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		connected := a.tryConnectOnlyDeviceDriver(ctx, id, params.PreemptIfBusy)
+		if connected {
+			a.safeGo("hot-reload-driver-monitor", a.startTemperatureMonitoring)
+		}
+		return a.successResponse(connected), true
 
 	case ipc.ReqConnectDeviceDriver:
 		var params ipc.DeviceDriverIDParams

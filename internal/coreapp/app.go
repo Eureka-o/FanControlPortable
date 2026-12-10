@@ -49,17 +49,19 @@ type CoreApp struct {
 	wifiScanControl  *types.WiFiDiscoveryControl
 	wifiScanRunning  atomic.Bool
 
-	arbiterInitOnce      sync.Once
-	ownershipArbiter     *driver.DeviceOwnershipArbiter
-	writeArbiter         *driver.ControlWriteArbiter
-	hardwareIndex        *driver.HardwareFingerprintIndex
-	stallDetector        driver.StallDetector
-	stallAlertActive     atomic.Bool
-	activePluginDriverMu sync.RWMutex
-	activePluginState    *activePluginSessionState
-	hardwareRecsMu       sync.RWMutex
-	hardwareRecs         []driver.HardwareRecommendation
-	customHIDProvider    hidwin.Provider
+	arbiterInitOnce        sync.Once
+	ownershipArbiter       *driver.DeviceOwnershipArbiter
+	writeArbiter           *driver.ControlWriteArbiter
+	hardwareIndex          *driver.HardwareFingerprintIndex
+	stallDetector          driver.StallDetector
+	stallAlertActive       atomic.Bool
+	activePluginDriverMu   sync.RWMutex
+	activePluginState      *activePluginSessionState
+	deviceDriverConnectMu  sync.Mutex
+	reloadingDeviceDrivers map[string]bool
+	hardwareRecsMu         sync.RWMutex
+	hardwareRecs           []driver.HardwareRecommendation
+	customHIDProvider      hidwin.Provider
 
 	isConnected                      bool
 	monitoringTemp                   atomic.Bool
@@ -106,6 +108,8 @@ type CoreApp struct {
 	lastSuccessfulConnectionMu       sync.Mutex
 	lastSuccessfulConnection         *successfulDeviceConnection
 	resumeRecoveryRunning            atomic.Bool
+	resumeRecoveryMu                 sync.Mutex
+	lastResumeRecoveryGeneration     uint64
 	temperatureBridgeRecoveryRunning atomic.Bool
 	systemSuspended                  atomic.Bool
 	resumeReconnectWanted            atomic.Bool
@@ -294,7 +298,7 @@ func NewCoreApp(debugMode, isAutoStart bool, iconData []byte) *CoreApp {
 
 	driverMgr := plugins.NewManager(customLogger)
 	driverMgr.SetOnlyDeviceDrivers(true)
-	driverMgr.SetPluginsDir(filepath.Join(installDir, "drivers"), version.Get())
+	driverMgr.SetPluginsDir(config.DeviceDriversDir(installDir), version.Get())
 	driverMgr.SetConfigDir(installDir)
 
 	app := &CoreApp{

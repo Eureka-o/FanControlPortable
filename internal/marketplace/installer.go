@@ -6,13 +6,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
+	"github.com/Eureka-o/FanControlPortable/internal/driverlua"
 	"github.com/Eureka-o/FanControlPortable/internal/ghmirror"
 	"github.com/Eureka-o/FanControlPortable/internal/plugins"
 	"github.com/Eureka-o/FanControlPortable/internal/theme"
@@ -23,6 +26,8 @@ const (
 	MaxZipEntryCount        = 2000
 	MaxExtractedBytes       = 256 << 20
 )
+
+var deviceDriverPackageMu sync.Mutex
 
 // DownloadAndVerify fetches a .zip package from remote URL or local file path and checks its SHA256.
 func DownloadAndVerify(
@@ -218,7 +223,11 @@ func SafeExtractZip(zipPath, destDir string) error {
 			continue
 		}
 
-		targetPath := filepath.Join(resolvedDest, filepath.FromSlash(relName))
+		localName := filepath.FromSlash(relName)
+		if !filepath.IsLocal(localName) {
+			return fmt.Errorf("无效的 ZIP 路径: %s", f.Name)
+		}
+		targetPath := filepath.Join(resolvedDest, localName)
 		relCheck, relErr := filepath.Rel(resolvedDest, targetPath)
 		if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
 			return fmt.Errorf("检测到 Zip Slip 路径穿越: %s", f.Name)
@@ -444,6 +453,9 @@ func UninstallPlugin(pluginsDir, configDir, pluginID string, isLoadedInproc, rem
 	if strings.TrimSpace(pluginsDir) == "" {
 		return nil, fmt.Errorf("插件目录未配置")
 	}
+	if !plugins.IsValidPluginID(pluginID) {
+		return nil, fmt.Errorf("无效的插件 ID: %q", pluginID)
+	}
 	if isLoadedInproc {
 		if err := plugins.MarkPluginPendingDelete(pluginsDir, pluginID, removeData); err != nil {
 			return nil, err
@@ -456,17 +468,23 @@ func UninstallPlugin(pluginsDir, configDir, pluginID string, isLoadedInproc, rem
 		}, nil
 	}
 
-	targetDir := filepath.Join(pluginsDir, pluginID)
-	if _, err := os.Stat(targetDir); os.IsNotExist(err) {
+	root, err := os.OpenRoot(pluginsDir)
+	if err != nil {
+		return nil, fmt.Errorf("打开插件目录失败: %w", err)
+	}
+	defer root.Close()
+	exists, err := installedPackageDirectory(root, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
 		return nil, fmt.Errorf("未找到已安装的外部插件目录: %s", pluginID)
 	}
-	if err := os.RemoveAll(targetDir); err != nil {
+	if err := root.RemoveAll(pluginID); err != nil {
 		return nil, fmt.Errorf("删除插件目录失败: %w", err)
 	}
 	if removeData && strings.TrimSpace(configDir) != "" {
-		if dataDir, err := plugins.PluginDataDir(configDir, pluginID); err == nil {
-			_ = os.RemoveAll(dataDir)
-		}
+		_ = plugins.RemovePluginData(configDir, pluginID)
 	}
 	return &InstallResult{
 		Kind:            "plugin",
@@ -474,6 +492,181 @@ func UninstallPlugin(pluginsDir, configDir, pluginID string, isLoadedInproc, rem
 		RestartRequired: false,
 		Message:         "插件已卸载",
 	}, nil
+}
+
+// ValidateDeviceDriverPackageID checks an ID before it can address an installed driver directory.
+func ValidateDeviceDriverPackageID(id string) error {
+	if !plugins.IsValidPluginID(id) || strings.EqualFold(id, "PawnIO") {
+		return fmt.Errorf("无效的外部设备驱动 ID: %q", id)
+	}
+	return nil
+}
+
+// DeviceDriverPackageLifecycle brackets the filesystem change with the Core runtime lifecycle.
+type DeviceDriverPackageLifecycle struct {
+	Prepare func(id string) error
+	Finish  func(id string) error
+	Restore func(id string) error
+}
+
+// InstallDeviceDriverFromZip validates the complete package before preparing its runtime for replacement.
+func InstallDeviceDriverFromZip(zipPath, driversDir, expectedID, platform, coreVersion string, lifecycle DeviceDriverPackageLifecycle) (*InstallResult, error) {
+	if expectedID != "" {
+		if err := ValidateDeviceDriverPackageID(expectedID); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(driversDir) == "" {
+		return nil, fmt.Errorf("设备驱动目录未配置")
+	}
+	if err := os.MkdirAll(driversDir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建设备驱动目录失败: %w", err)
+	}
+	stagedDir, err := os.MkdirTemp(driversDir, ".driver-unpack-*")
+	if err != nil {
+		return nil, fmt.Errorf("创建设备驱动解压目录失败: %w", err)
+	}
+	defer os.RemoveAll(stagedDir)
+
+	if err := SafeExtractZip(zipPath, stagedDir); err != nil {
+		return nil, err
+	}
+	info, manifest, err := plugins.InspectPluginDirLooseID(stagedDir, platform, coreVersion)
+	if err != nil {
+		return nil, fmt.Errorf("设备驱动校验失败: %w", err)
+	}
+	if err := ValidateDeviceDriverPackageID(manifest.ID); err != nil {
+		return nil, err
+	}
+	if expectedID != "" && manifest.ID != expectedID {
+		return nil, fmt.Errorf("设备驱动包 ID (%s) 与目标 (%s) 不一致", manifest.ID, expectedID)
+	}
+	if info.Category != plugins.CategoryDeviceDriver || (info.Runtime != plugins.RuntimeLuaDriver && info.Runtime != plugins.RuntimeSidecar) {
+		return nil, fmt.Errorf("安装包必须包含 Lua 或 Sidecar 设备驱动")
+	}
+	if info.Runtime == plugins.RuntimeLuaDriver {
+		if err := driverlua.ValidateFile(filepath.Join(stagedDir, filepath.FromSlash(manifest.Entry))); err != nil {
+			return nil, fmt.Errorf("设备驱动脚本校验失败: %w", err)
+		}
+	}
+
+	if err := changeDeviceDriverPackage(driversDir, manifest.ID, filepath.Base(stagedDir), lifecycle); err != nil {
+		return nil, err
+	}
+	return &InstallResult{
+		Kind:    "driver",
+		ID:      manifest.ID,
+		Name:    manifest.Name,
+		Version: manifest.Version,
+		Runtime: info.Runtime,
+		Message: "设备驱动安装完成",
+	}, nil
+}
+
+// UninstallDeviceDriver removes the package only after Core successfully reloads the driver directory.
+func UninstallDeviceDriver(driversDir, id string, lifecycle DeviceDriverPackageLifecycle) (*InstallResult, error) {
+	if err := changeDeviceDriverPackage(driversDir, id, "", lifecycle); err != nil {
+		return nil, err
+	}
+	return &InstallResult{Kind: "driver", ID: id, Message: "设备驱动已卸载"}, nil
+}
+
+func changeDeviceDriverPackage(driversDir, id, stagedName string, lifecycle DeviceDriverPackageLifecycle) error {
+	if err := ValidateDeviceDriverPackageID(id); err != nil {
+		return err
+	}
+	if strings.TrimSpace(driversDir) == "" {
+		return fmt.Errorf("设备驱动目录未配置")
+	}
+
+	deviceDriverPackageMu.Lock()
+	defer deviceDriverPackageMu.Unlock()
+
+	root, err := os.OpenRoot(driversDir)
+	if err != nil {
+		return fmt.Errorf("打开设备驱动目录失败: %w", err)
+	}
+	defer root.Close()
+
+	exists, err := installedPackageDirectory(root, id)
+	if err != nil {
+		return err
+	}
+	if !exists && stagedName == "" {
+		return fmt.Errorf("未找到已安装的设备驱动目录: %s", id)
+	}
+
+	var backupName string
+	var oldMoved, newMoved bool
+	if exists {
+		backupDir, err := os.MkdirTemp(driversDir, ".driver-backup-*")
+		if err != nil {
+			return fmt.Errorf("创建设备驱动备份目录失败: %w", err)
+		}
+		backupName = filepath.Join(filepath.Base(backupDir), "package")
+		defer func() {
+			if !oldMoved {
+				_ = root.RemoveAll(filepath.Dir(backupName))
+			}
+		}()
+	}
+
+	restore := func(cause error) error {
+		if newMoved {
+			cause = errors.Join(cause, lifecycle.Prepare(id))
+			if err := root.Rename(id, stagedName); err != nil {
+				if oldMoved {
+					return errors.Join(cause, fmt.Errorf("撤回新设备驱动失败，旧驱动备份位于 %s: %w", filepath.Join(driversDir, backupName), err))
+				}
+				return errors.Join(cause, fmt.Errorf("撤回新设备驱动失败: %w", err))
+			}
+		}
+		if oldMoved {
+			if err := root.Rename(backupName, id); err != nil {
+				return errors.Join(cause, fmt.Errorf("恢复旧设备驱动失败，备份位于 %s: %w", filepath.Join(driversDir, backupName), err))
+			}
+			oldMoved = false
+		}
+		return errors.Join(cause, lifecycle.Restore(id))
+	}
+
+	if err := lifecycle.Prepare(id); err != nil {
+		return restore(err)
+	}
+	if exists {
+		if err := root.Rename(id, backupName); err != nil {
+			return restore(fmt.Errorf("备份现有设备驱动失败: %w", err))
+		}
+		oldMoved = true
+	}
+	if stagedName != "" {
+		if err := root.Rename(stagedName, id); err != nil {
+			return restore(fmt.Errorf("安装设备驱动目录失败: %w", err))
+		}
+		newMoved = true
+	}
+	if err := lifecycle.Finish(id); err != nil {
+		return restore(err)
+	}
+	oldMoved = false
+	return nil
+}
+
+func installedPackageDirectory(root *os.Root, id string) (bool, error) {
+	info, err := root.Lstat(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("检查安装包目录失败: %w", err)
+	}
+	// Check junctions as well as symlinks before treating the entry as a package directory.
+	parent, parentErr := filepath.EvalSymlinks(root.Name())
+	resolved, resolveErr := filepath.EvalSymlinks(filepath.Join(root.Name(), id))
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || parentErr != nil || resolveErr != nil || resolved != filepath.Join(parent, id) {
+		return false, fmt.Errorf("无效的安装包目录: %s", id)
+	}
+	return true, nil
 }
 
 // InstallThemeFromZip validates theme.json + theme.css and atomically installs into themesDir/<id>.

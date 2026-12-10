@@ -79,7 +79,7 @@ func (m *Manager) connectBLEWithContextLocked(ctx context.Context) (bool, map[st
 			// 广播,继续重试也不会出现在扫描结果里。
 			m.logError("BLE controller connection failed: %v (黑鲨 BRB02 未在广播:请长按设备按键 3-5 秒重新进入配对模式后重试)", err)
 		} else {
-			m.logError("BLE controller connection failed: %v", err)
+			m.logError("BLE controller connection failed for profile %q: %v", m.activeProfile.ID, err)
 		}
 		return false, nil
 	}

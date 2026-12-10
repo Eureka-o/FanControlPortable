@@ -629,6 +629,11 @@ export default function MarketplacePanel({
                       </Badge>
                     )}
                     <span className="text-xs text-muted-foreground">{formatBytes(item.size)}</span>
+                    <span className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">
+                      {item.installedVersion && item.installedVersion !== item.version
+                        ? `v${item.installedVersion} → v${item.version}`
+                        : `v${item.version}`}
+                    </span>
                   </div>
                   <div className="mt-0.5 text-[13px] leading-[1.45] text-muted-foreground">
                     {item.description || item.id}
