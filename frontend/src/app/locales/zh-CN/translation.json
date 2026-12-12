@@ -819,7 +819,8 @@
       "editing": "编辑中"
     },
     "powerSupply": {
-      "usbWarning": "当前供电不足，连接专用电源可达设定风扇转速"
+      "usbWarning": "当前供电不足，连接专用电源可达设定风扇转速",
+      "insufficient": "设备报告供电不足，可能无法达到设定转速"
     },
     "actions": {
       "smartControl": "智能变频",

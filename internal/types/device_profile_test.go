@@ -198,7 +198,7 @@ func TestEnsureBuiltInDeviceProfilesSeedsBlackSharkTransportsOnce(t *testing.T) 
 	if ensureBuiltInDeviceProfiles(cfg) {
 		t.Fatal("seeding an already-normalized profile list should not change config")
 	}
-	for _, id := range []string{BlackSharkBRB02ProfileID, BlackSharkBRB02USBProfileID} {
+	for _, id := range []string{BlackSharkBRB02ProfileID, BlackSharkBRB02USBProfileID, BlackSharkBRB03ProfileID, BlackSharkBRB03USBProfileID} {
 		count := 0
 		for _, profile := range cfg.DeviceProfiles {
 			if profile.ID == id {

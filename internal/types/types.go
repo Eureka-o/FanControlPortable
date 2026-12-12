@@ -1258,7 +1258,7 @@ func CloneDefaultManualGearRPMForUnit(unit string) map[string]map[string]int {
 func GetDefaultConfig(isAutoStart bool) AppConfig {
 	defaultCurve := GetDefaultFanCurve()
 	defaultTempSelection := GetDefaultTemperatureSelection()
-	defaultDeviceProfiles := append(FlyDigiBuiltInProfiles(), BlackSharkBRB02Profile(), BlackSharkBRB02USBProfile())
+	defaultDeviceProfiles := builtInNativeDeviceProfiles()
 	defaultHistoryEnabled := true
 
 	return AppConfig{

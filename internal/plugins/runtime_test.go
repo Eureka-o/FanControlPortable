@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -45,6 +46,24 @@ func runHelperSidecarProcess() {
 			"reason":          "hardware not found",
 		})
 		os.Exit(0)
+	}
+	if mode == "stall-input" {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"type": "hello", "protocolVersion": 1, "pluginId": pluginID, "version": "1.0.0", "supported": true,
+		})
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
+	if mode == "stall-response" {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"type": "hello", "protocolVersion": 1, "pluginId": pluginID, "version": "1.0.0", "supported": true,
+		})
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			time.Sleep(time.Hour)
+		}
+		return
 	}
 
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
@@ -338,6 +357,142 @@ func TestSidecarRunnerLifecycleInvokeSuspendAndBackoff(t *testing.T) {
 	if !strings.Contains(joined, "test-sidecar:telemetry-ack") || !strings.Contains(joined, "test-sidecar:prepared-suspend") {
 		t.Fatalf("unexpected events captured: %s", joined)
 	}
+}
+
+func TestSidecarHostEventWriteTimeoutRestartsStalledProcess(t *testing.T) {
+	runner := NewSidecarRunner(SidecarOptions{
+		Manifest: Manifest{
+			ID: "stalled-sidecar", Name: "Stalled Sidecar", Version: "1.0.0", Platform: CurrentPlatform(),
+			ProtocolVersion: SupportedProtocolVersion, Runtime: RuntimeSidecar,
+		},
+		PluginDir:         t.TempDir(),
+		HeartbeatInterval: -1,
+		BackoffDelays:     []time.Duration{5 * time.Second},
+		CommandFactory:    makeHelperCommandFactory("stall-input", "stalled-sidecar"),
+	})
+	t.Cleanup(func() { _ = runner.Stop() })
+	if err := runner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, running, _, _, _, _ := runner.StateSnapshot()
+		if running {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, running, _, _, _, _ := runner.StateSnapshot()
+	if !running {
+		t.Fatal("sidecar did not complete its handshake")
+	}
+	if err := runner.SendHostEvent("settings-changed", map[string]any{"payload": strings.Repeat("x", 1<<20)}); err != nil {
+		t.Fatalf("bounded host event enqueue failed: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		logs := strings.Join(runner.Logs(), "\n")
+		if strings.Contains(logs, "写入超时") {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("stalled sidecar write did not time out; state=%+v logs=%v", runner, runner.Logs())
+}
+
+func TestSidecarInvokeWriteTimeoutTerminatesStalledProcess(t *testing.T) {
+	runner := NewSidecarRunner(SidecarOptions{
+		Manifest: Manifest{
+			ID: "stalled-driver", Name: "Stalled Driver", Version: "1.0.0", Platform: CurrentPlatform(),
+			ProtocolVersion: SupportedProtocolVersion, Runtime: RuntimeSidecar,
+		},
+		PluginDir:         t.TempDir(),
+		InvokeTimeout:     hostEventWriteTimeout,
+		HeartbeatInterval: -1,
+		CommandFactory:    makeHelperCommandFactory("stall-input", "stalled-driver"),
+	})
+	t.Cleanup(func() { _ = runner.Stop() })
+	if err := runner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, running, _, _, _, _ := runner.StateSnapshot()
+		if running {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, running, _, _, _, _ := runner.StateSnapshot()
+	if !running {
+		t.Fatal("sidecar did not complete its handshake")
+	}
+	payload := json.RawMessage(`{"payload":"` + strings.Repeat("x", 1<<20) + `"}`)
+	if _, err := runner.Invoke(context.Background(), "driver.setTarget", payload); err == nil {
+		t.Fatal("blocked control write unexpectedly succeeded")
+	}
+	if logs := strings.Join(runner.Logs(), "\n"); !strings.Contains(logs, "driver.setTarget 写入超时") {
+		t.Fatalf("timed-out control write did not terminate the sidecar: %v", runner.Logs())
+	}
+}
+
+func TestSidecarDriverTelemetryDeadlineTerminatesBlockedRequest(t *testing.T) {
+	const pluginID = "stalled-telemetry-driver"
+	runner := NewSidecarRunner(SidecarOptions{
+		Manifest: Manifest{
+			ID: pluginID, Name: "Stalled Telemetry Driver", Version: "1.0.0", Platform: CurrentPlatform(),
+			ProtocolVersion: SupportedProtocolVersion, Runtime: RuntimeSidecar,
+		},
+		PluginDir:         t.TempDir(),
+		InvokeTimeout:     time.Second,
+		HeartbeatInterval: -1,
+		BackoffDelays:     []time.Duration{5 * time.Second},
+		CommandFactory:    makeHelperCommandFactory("stall-response", pluginID),
+	})
+	t.Cleanup(func() { _ = runner.Stop() })
+	if err := runner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, running, _, _, _, _ := runner.StateSnapshot()
+		if running {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, running, _, _, _, _ := runner.StateSnapshot()
+	if !running {
+		t.Fatal("sidecar did not complete its handshake")
+	}
+
+	bridge := NewSidecarDriverBridge(Manifest{
+		ID:     pluginID,
+		Driver: &DriverManifestSpec{TelemetryPollMs: 250},
+	}, runner)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	started := time.Now()
+	_, err := bridge.PollTelemetry(ctx)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PollTelemetry error = %v, want deadline exceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed > 750*time.Millisecond {
+		t.Fatalf("bounded telemetry call returned too late: %s", elapsed)
+	}
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		_, running, _, _, _, _ = runner.StateSnapshot()
+		if !running {
+			if logs := strings.Join(runner.Logs(), "\n"); !strings.Contains(logs, "driver.pollTelemetry 响应超时") {
+				t.Fatalf("timed-out poll did not log process retirement: %v", runner.Logs())
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed-out telemetry process was not retired: state=%+v logs=%v", runner, runner.Logs())
 }
 
 func TestSidecarRunnerCrashBackoffStopsAtFailed(t *testing.T) {

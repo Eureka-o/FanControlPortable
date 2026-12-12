@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { subscribeWithSelector } from 'zustand/middleware';
 import { createStore } from 'zustand/vanilla';
+import { getDriverMinActivePercent, getFanSpeedUnit } from '../src/app/lib/fan-speed.ts';
 
 const storeSource = readFileSync(new URL('../src/app/store/app-store.ts', import.meta.url), 'utf8');
 const selectorSource = storeSource.match(/export const select(?:Temperature|FanData|TemperatureHistoryPoints) = [\s\S]*?;/g);
@@ -63,6 +64,42 @@ test('fan data equality keeps curve target RPM updates', () => {
     storeSource,
     /left\.targetRpm === right\.targetRpm\s*&&\s*left\.curveTargetRpm === right\.curveTargetRpm/,
   );
+});
+
+test('fan settings ignore telemetry ticks and react to control unit or startup floor changes', () => {
+  const controlPanel = readFileSync(new URL('../src/app/components/ControlPanel.tsx', import.meta.url), 'utf8');
+  const fanForm = readFileSync(new URL('../src/app/components/settings/FanControlSection.tsx', import.meta.url), 'utf8');
+  const baseline = readFileSync(new URL('../src/app/components/settings/TemperatureBaselineSection.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(controlPanel, /LiveFanControlSection/);
+  assert.equal([...controlPanel.matchAll(/useAppStore\(selectTemperature\)/g)].length, 1);
+  assert.match(baseline, /const rawTemperature = useAppStore\(selectTemperature\)/);
+  assert.match(baseline, /applyPowerSpoofToTemperature\(rawTemperature, config\)/);
+
+  const selectorStatements = fanForm.split('\n').filter((line) => line.includes('= useAppStore('));
+  assert.equal(selectorStatements.length, 2);
+  const settingsSelectors = [];
+  runInNewContext(selectorStatements.join('\n'), {
+    config: { deviceTransport: 'wifi' },
+    overviewRuntimeProfile: null,
+    getDriverMinActivePercent,
+    getFanSpeedUnit,
+    useAppStore: (selector) => settingsSelectors.push(selector),
+  });
+
+  const store = createTelemetryStore();
+  const changed = [];
+  for (const selector of settingsSelectors) {
+    store.subscribe(selector, (value) => changed.push(value));
+  }
+  const wifi = { transport: 'wifi', speedUnit: 'percent', controlUnit: 'percent_1000', minActiveTarget: 0 };
+  store.setState({ fanData: { ...wifi, currentRpm: 1700, targetRpm: 70 } });
+  store.setState({ temperature: { cpuTemp: 75, cpuPowerWatts: 64 } });
+  assert.deepEqual(changed, []);
+
+  store.setState({ fanData: { ...wifi, minActiveTarget: 220 } });
+  assert.deepEqual(changed, [22]);
+  store.setState({ fanData: { transport: 'hid', speedUnit: 'rpm', controlUnit: 'rpm' } });
+  assert.deepEqual(changed, [22, 'rpm', 0]);
 });
 
 test('keeps page orchestration and card roots outside live telemetry subscriptions', () => {

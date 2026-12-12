@@ -1,4 +1,4 @@
-// 黑鲨 BRB02 专属面板：设备设置 / 情景 / 屏幕。
+// 黑鲨设备设置与 BRB02 专用的情景和屏幕面板。
 // 三块都只对黑鲨有意义，因此合在一个模块里，避免散落在通用组件目录中。
 'use client';
 
@@ -64,8 +64,47 @@ const SCENE_SLOTS = 4;
 const HUE_TRACK_GRADIENT =
   'linear-gradient(90deg, hsl(0 100% 50%), hsl(60 100% 50%), hsl(120 100% 50%), hsl(180 100% 50%), hsl(240 100% 50%), hsl(300 100% 50%), hsl(360 100% 50%))';
 
-/** 黑鲨（BlackShark）BRB02 散热器的专属控制区。 */
-function BlackSharkPanelBase() {
+function LazyScreenPresetThumbnail({
+  alt,
+  src,
+  onRequest,
+}: {
+  alt: string;
+  src: string;
+  onRequest: () => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (src) return;
+    const target = containerRef.current;
+    if (!target) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      onRequest();
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        onRequest();
+        observer.disconnect();
+      },
+      { rootMargin: '120px' },
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [onRequest, src]);
+
+  return src ? (
+    <img src={src} alt={alt} className="h-[52px] w-full object-cover" />
+  ) : (
+    <div ref={containerRef} className="flex h-[52px] w-full items-center justify-center bg-muted/40">
+      <ImageIcon className="h-4 w-4 text-muted-foreground" />
+    </div>
+  );
+}
+
+function BlackSharkPanelBase({ isBRB03 }: { isBRB03: boolean }) {
   const { t } = useTranslation();
   // 数据加载盯 isConnected 上升沿查一次，同一次连接内不重复，而非每次进页面。
   const isConnected = useAppStore((state) => state.isConnected);
@@ -161,12 +200,13 @@ function BlackSharkPanelBase() {
 
   const cachePrimedRef = useRef(false);
   useEffect(() => {
-    if (cachePrimedRef.current) return;
+    if (isBRB03 || cachePrimedRef.current) return;
     cachePrimedRef.current = true;
     void loadRgbFromCache();
-  }, [loadRgbFromCache]);
+  }, [isBRB03, loadRgbFromCache]);
 
   useEffect(() => {
+    if (isBRB03) return;
     return apiService.onBlackSharkConnectionSnapshot((payload) => {
       // 灯效：载荷里带了就直接铺开（它是异步落盘的，回读缓存会拿到旧值）。
       if (payload?.rgb) {
@@ -181,7 +221,7 @@ function BlackSharkPanelBase() {
         if (isConnected) void refresh();
       }
     });
-  }, [isConnected, applyRgbSnapshot, refresh]);
+  }, [isBRB03, isConnected, applyRgbSnapshot, refresh]);
 
   const run = useCallback(
     async (action: () => Promise<boolean>, successKey: string) => {
@@ -288,7 +328,7 @@ function BlackSharkPanelBase() {
 
   useEffect(() => {
     // 订阅核心推送的灯效事件，不做轮询。
-    if (!isConnected || !rgbOpen) {
+    if (isBRB03 || !isConnected || !rgbOpen) {
       setHostFx(null);
       return;
     }
@@ -296,7 +336,7 @@ function BlackSharkPanelBase() {
     void loadHostFx();
     const unsubscribe = apiService.onBlackSharkHostEffects((next) => setHostFx(next));
     return () => unsubscribe();
-  }, [isConnected, loadHostFx, rgbOpen]);
+  }, [isBRB03, isConnected, loadHostFx, rgbOpen]);
 
   // 当前选中/生效的灯效：draft 优先，否则取设备上报的 current。
   const selectedMode = (rgb?.modes ?? []).find(
@@ -484,6 +524,7 @@ function BlackSharkPanelBase() {
 
         {info?.available ? (
           <>
+            {!isBRB03 && <>
             {/* 固件只检查不刷写；缓存此前无触发点恒为空，此按钮即入口。 */}
             <SettingRow
               icon={<Cpu className="h-4 w-4" />}
@@ -528,6 +569,7 @@ function BlackSharkPanelBase() {
                 }
               />
             </SettingRow>
+            </>}
 
                   {/* 智能启停/通电自启：写 0x02（一次写两路向量）、读回 0x03，显示设备回读状态。 */}
 
@@ -544,7 +586,7 @@ function BlackSharkPanelBase() {
                     <ToggleSwitch
                       size="sm"
                       enabled={smartStartStop}
-                      disabled={busy}
+                      disabled={busy || (isBRB03 && !onOffKnown)}
                       onChange={(next) =>
                         void run(
                           () => apiService.setBlackSharkOnOffVector(next, powerOnSelfStart),
@@ -567,7 +609,7 @@ function BlackSharkPanelBase() {
                     <ToggleSwitch
                       size="sm"
                       enabled={powerOnSelfStart}
-                      disabled={busy}
+                      disabled={busy || (isBRB03 && !onOffKnown)}
                       onChange={(next) =>
                         void run(
                           () => apiService.setBlackSharkOnOffVector(smartStartStop, next),
@@ -617,7 +659,7 @@ function BlackSharkPanelBase() {
                           <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
                           {t('controlPanel.blackShark.rgbLoad')}
                         </Button>
-                        <ConfirmButton
+                        {!isBRB03 && <ConfirmButton
                           label={t('controlPanel.blackShark.resetRgb')}
                           confirmLabel={t('controlPanel.blackShark.resetRgbConfirm')}
                           disabled={busy || !rgb?.available}
@@ -626,7 +668,7 @@ function BlackSharkPanelBase() {
                             run(() => apiService.resetBlackSharkRgb(), 'controlPanel.blackShark.resetRgbOk')
                               .then(() => void loadRgb())
                           }
-                        />
+                        />}
                         <button
                           type="button"
                           onMouseDown={(event) => event.preventDefault()}
@@ -822,7 +864,7 @@ function BlackSharkPanelBase() {
 
                 {/* 配置快照：各项写入可反复重写，快照只回到用户已知的好状态，可再取。
                     用标准 SettingRow（title/description + 右侧控件），与温度平滑度行同构。 */}
-                <SettingRow
+                {!isBRB03 && <SettingRow
                   icon={<Archive className="h-4 w-4" />}
                   title={t('controlPanel.blackShark.snapshot')}
                   description={t('controlPanel.blackShark.snapshotNote')}
@@ -865,7 +907,7 @@ function BlackSharkPanelBase() {
                       {t('controlPanel.blackShark.snapshotRestore')}
                     </Button>
                   </div>
-                </SettingRow>
+                </SettingRow>}
               </>
             ) : null}
     </Section>
@@ -1299,6 +1341,8 @@ function ScreenPanelBase() {
     && (runtimeDeviceProfile.transport === 'ble' || runtimeDeviceProfile.transport === 'usb');
   const [presets, setPresets] = useState<ScreenPresetPayload[]>([]);
   const [thumbs, setThumbs] = useState<Record<number, string>>({});
+  const thumbCacheRef = useRef<Record<number, string>>({});
+  const thumbRequestsRef = useRef<Record<number, Promise<string> | undefined>>({});
   const [current, setCurrent] = useState<ScreenImageInfoPayload | null>(null);
   const [busy, setBusy] = useState(false);
   const [uploadingAt, setUploadingAt] = useState<number | null>(null);
@@ -1336,6 +1380,31 @@ function ScreenPanelBase() {
   // 设备当前那张在本机缓存里的对应项（CRC 对得上才有）：顶部预览用它，免掉几十秒的设备读回。
   const [historyCurrent, setHistoryCurrent] = useState<ScreenHistoryItemPayload | null>(null);
   const [historyBusy, setHistoryBusy] = useState(false);
+
+  const loadPresetThumbnail = useCallback((position: number): Promise<string> => {
+    const cached = thumbCacheRef.current[position];
+    if (cached) return Promise.resolve(cached);
+    const inFlight = thumbRequestsRef.current[position];
+    if (inFlight) return inFlight;
+
+    const request = apiService
+      .screenPresetThumbnail(position)
+      .then((url) => {
+        if (url) {
+          thumbCacheRef.current[position] = url;
+          setThumbs((previous) =>
+            previous[position] === url ? previous : { ...previous, [position]: url },
+          );
+        }
+        return url;
+      })
+      .catch(() => '')
+      .finally(() => {
+        delete thumbRequestsRef.current[position];
+      });
+    thumbRequestsRef.current[position] = request;
+    return request;
+  }, []);
 
   // 手动裁剪：选好本地图先进裁剪再上传。三参数为整数百分比（zoom 相对刚填满，offset 0=居中）；
   // 预览与上传必须逐位一致，理由见 ScreenCropPreviewPayload。
@@ -1379,21 +1448,18 @@ function ScreenPanelBase() {
     }
     if (current.presetMatched && current.presetOfficialPosition) {
       let cancelled = false;
-      void apiService
-        .screenPresetThumbnail(current.presetOfficialPosition)
+      void loadPresetThumbnail(current.presetOfficialPosition)
         .then((url) => {
           if (!cancelled) setCurrentThumb(url || '');
         })
-        .catch(() => {
-          if (!cancelled) setCurrentThumb('');
-        });
+        .catch(() => undefined);
       return () => {
         cancelled = true;
       };
     }
     setCurrentThumb('');
     return;
-  }, [current]);
+  }, [current, loadPresetThumbnail]);
 
   // 挂载时先显示缓存图：deviceImg 是组件 state，切页卸载后会丢失，而重读要几十秒。
   useEffect(() => {
@@ -1468,25 +1534,6 @@ function ScreenPanelBase() {
     }
   }, [canTransferImages, t]);
 
-  // 缩略图按需拉：十张原图共约 870KB，全塞进列表会让首屏很重。
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      for (const p of presets) {
-        if (cancelled) return;
-        if (thumbs[p.officialPosition]) continue;
-        const url = await apiService.screenPresetThumbnail(p.officialPosition);
-        if (cancelled) return;
-        if (url) setThumbs((prev) => ({ ...prev, [p.officialPosition]: url }));
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // thumbs 故意不入依赖：它在循环里被更新，入依赖会无限触发
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [presets]);
-
   const reportResult = useCallback(
     (ok: boolean, detail: string) => {
       if (ok) toast.success(detail);
@@ -1500,7 +1547,7 @@ function ScreenPanelBase() {
       if (!canTransferImages) return;
       setBusy(true);
       setUploadingAt(position);
-      const presetThumb = thumbs[position];
+      const presetThumbRequest = loadPresetThumbnail(position);
       try {
         const res = await apiService.uploadScreenPreset(position);
         if (res.success && res.verified) {
@@ -1511,6 +1558,7 @@ function ScreenPanelBase() {
           const info = await apiService.getScreenImageInfo();
           setCurrent(info);
           // 刚上传的就是这张预设缩略图，直接显示，不走几十秒读回；清掉「上次读到」标记。
+          const presetThumb = thumbs[position] || await presetThumbRequest;
           if (presetThumb) {
             setDeviceImg(presetThumb);
             setDeviceImgFromUpload(true);
@@ -1527,7 +1575,7 @@ function ScreenPanelBase() {
         setBusy(false);
       }
     },
-    [canTransferImages, reportResult, t, thumbs],
+    [canTransferImages, loadPresetThumbnail, reportResult, t, thumbs],
   );
 
   // 历史图片：只依赖"设备当前那张"的 CRC —— 既用它把正在用的那张从"历史两格"里排除，
@@ -1915,17 +1963,11 @@ function ScreenPanelBase() {
             className="group overflow-hidden rounded-lg border border-border/70 text-left transition hover:border-foreground/40 disabled:opacity-60"
             title={p.name}
           >
-            {thumbs[p.officialPosition] ? (
-              <img
-                src={thumbs[p.officialPosition]}
-                alt={p.name}
-                className="h-[52px] w-full object-cover"
-              />
-            ) : (
-              <div className="flex h-[52px] w-full items-center justify-center bg-muted/40">
-                <ImageIcon className="h-4 w-4 text-muted-foreground" />
-              </div>
-            )}
+            <LazyScreenPresetThumbnail
+              src={thumbs[p.officialPosition] ?? ''}
+              alt={p.name}
+              onRequest={() => void loadPresetThumbnail(p.officialPosition)}
+            />
             <div className="flex items-center justify-between px-2 py-1">
               <span className="truncate text-[11px] text-foreground">{p.name}</span>
               <span className="text-[10px] text-muted-foreground">{p.officialPosition}</span>

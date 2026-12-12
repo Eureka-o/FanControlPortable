@@ -1,6 +1,30 @@
 package screenimg
 
-import "testing"
+import (
+	"bytes"
+	"image/png"
+	"testing"
+)
+
+func TestPresetThumbnailPNGUsesCompactDimensions(t *testing.T) {
+	ordered, err := PresetsInOfficialOrder()
+	if err != nil {
+		t.Fatalf("PresetsInOfficialOrder() failed: %v", err)
+	}
+	for _, preset := range ordered {
+		thumb, err := PresetThumbnailPNG(preset.File)
+		if err != nil {
+			t.Fatalf("PresetThumbnailPNG(%q) failed: %v", preset.File, err)
+		}
+		decoded, err := png.Decode(bytes.NewReader(thumb))
+		if err != nil {
+			t.Fatalf("decode thumbnail %q: %v", preset.File, err)
+		}
+		if got := decoded.Bounds().Size(); got.X != PresetThumbnailWidth || got.Y != PresetThumbnailHeight {
+			t.Fatalf("thumbnail %q size = %v, want %dx%d", preset.File, got, PresetThumbnailWidth, PresetThumbnailHeight)
+		}
+	}
+}
 
 func TestPresetByCRCMatchesEmbeddedPresets(t *testing.T) {
 	ordered, err := PresetsInOfficialOrder()

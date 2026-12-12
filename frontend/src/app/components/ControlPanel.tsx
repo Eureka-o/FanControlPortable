@@ -28,6 +28,7 @@ import {
   readTelemetryFanSpeed,
 } from '../lib/fan-speed';
 import { BlackSharkPanel, ScenePanel, ScreenPanel } from './BlackSharkPanels';
+import { isBlackSharkBRB03Profile } from '../lib/blackshark-profile';
 import DeviceDebugPanelBase from './DeviceDebugPanel';
 import { normalizeTransport } from './devices/profile-utils';
 import {
@@ -37,7 +38,7 @@ import {
   profileConnection,
   profileLabel,
 } from './settings/device-connection-utils';
-import FanControlSection from './settings/FanControlSection';
+import FanControlSectionBase from './settings/FanControlSection';
 import DeviceFeaturePanelBase from './settings/DeviceFeaturePanel';
 import DeviceLightingControls from './settings/DeviceLightingControls';
 import DeviceImageTransferControls from './settings/DeviceImageTransferControls';
@@ -151,48 +152,10 @@ const DeviceStallAlertBanner = memo(function DeviceStallAlertBanner() {
 });
 
 const DeviceFeaturePanel = memo(DeviceFeaturePanelBase);
+const FanControlSection = memo(FanControlSectionBase);
 const SystemSettingsSection = memo(SystemSettingsSectionBase);
 const DeviceDebugPanel = memo(DeviceDebugPanelBase);
 
-// 「风扇」设置页的温度基线区展示实时传感器读数，但它是设置面板里唯一需要遥测的部分：
-// 用自订阅包装承载 fanData/temperature，ControlPanel 本体不再按遥测节拍重渲。
-const LiveFanControlSection = memo(function LiveFanControlSection({
-  config,
-  onConfigChange,
-  isConnected,
-  runtimeDeviceProfile,
-  supportsCustomSpeed,
-  isActive,
-}: {
-  config: types.AppConfig;
-  onConfigChange: (config: types.AppConfig) => void;
-  isConnected: boolean;
-  runtimeDeviceProfile?: types.DeviceProfile | null;
-  supportsCustomSpeed: boolean;
-  isActive: boolean;
-}) {
-  const fanData = useAppStore(selectFanData);
-  const rawTemperature = useAppStore(selectTemperature);
-  const temperature = useMemo(
-    () => applyPowerSpoofToTemperature(rawTemperature, config),
-    [config, rawTemperature],
-  );
-  return (
-    <FanControlSection
-      config={config}
-      onConfigChange={onConfigChange}
-      isConnected={isConnected}
-      fanData={fanData}
-      temperature={temperature}
-      runtimeDeviceProfile={runtimeDeviceProfile}
-      supportsCustomSpeed={supportsCustomSpeed}
-      isActive={isActive}
-    />
-  );
-});
-
-// 设置页顶部的遥测概览条（温度/功率 + 当前转速/连接状态）：唯一逐拍刷新的区块。
-// 自己用精确 selector 订阅 store 并在本地做电源伪装换算，ControlPanel 不再接收遥测 props。
 const ControlPanelTelemetryOverview = memo(function ControlPanelTelemetryOverview({
   config,
   isConnected,
@@ -227,7 +190,7 @@ const ControlPanelTelemetryOverview = memo(function ControlPanelTelemetryOvervie
   );
   const overviewTelemetrySpeed = readTelemetryFanSpeed(fanData, overviewSpeedUnit, config as any, overviewRuntimeProfile as any);
   const overviewTelemetryLabel = fanSpeedUnitLabel(overviewTelemetrySpeed.unit);
-  const overviewFanSpeed = overviewTelemetrySpeed.isSplitDomain
+  const overviewFanSpeed = overviewTelemetrySpeed.isSplitDomain || isBlackSharkBRB03Profile(overviewRuntimeProfile?.id)
     ? overviewTelemetrySpeed.value
     : clampFanSpeedToRange(overviewTelemetrySpeed.value, overviewSpeedRange)
       ?? ((config as any).customSpeedEnabled ? configuredCustomSpeedValue : undefined);
@@ -413,9 +376,6 @@ export default function ControlPanel({
   const currentDeviceSupportsCustomSpeed = currentDeviceCapabilities
     ? currentDeviceCapabilities.supportsCustomSpeed || currentDeviceCapabilities.supportsSetSpeed
     : true;
-  // 黑鲨专属控制区的判据取设备档案 id 前缀 `builtin.blackshark.brb02.`（isBlackSharkDevice）：
-  // 黑鲨有 BLE 与 USB 两条档案，都带此前缀；钉死具体档案 id 则另一条命中不到。
-
   const currentDeviceSupportsLighting = isConnected && !monitorOnlyActive && !!currentDeviceCapabilities?.supportsLighting;
   const currentDeviceSupportsGearLight = isConnected && !monitorOnlyActive && !!(currentDeviceCapabilities as any)?.supportsGearLight;
   const currentDeviceSupportsBrightness = isConnected && !monitorOnlyActive && !!((currentDeviceCapabilities as any)?.supportsBrightness || currentDeviceSupportsLighting);
@@ -426,12 +386,11 @@ export default function ControlPanel({
     !!(runtimeDeviceCapabilities as any)?.supportsScreenImageTransfer
     || !!(effectiveDeviceProfile?.capabilities as any)?.supportsScreenImageTransfer
   );
-  const isBlackSharkDevice = isConnected
-    && (runtimeDeviceProfile?.id || effectiveDeviceProfile?.id || '').startsWith('builtin.blackshark.brb02.');
+  const connectedProfileID = connectedDeviceProfile?.id ?? '';
+  const isBlackSharkPro = connectedProfileID.startsWith('builtin.blackshark.brb02.');
+  const isBlackSharkBRB03 = isBlackSharkBRB03Profile(connectedProfileID);
 
-  // 黑鲨的屏幕图片由它自己的「屏幕」页提供；上游那个通用图传入口对黑鲨不渲染
-  // （灯效同理，已由档案的能力位关掉：黑鲨不声明灯效/亮度能力）。
-  const showDeviceImageTransfer = isConnected && !isBlackSharkDevice && currentDeviceSupportsScreenImageTransfer;
+  const showDeviceImageTransfer = currentDeviceSupportsScreenImageTransfer && !isBlackSharkPro && !isBlackSharkBRB03;
   const overviewConnectionName = isConnected
     ? (connectedDeviceProfile ? profileLabel(connectedDeviceProfile) : connectedDeviceTransport.toUpperCase() || '--')
     : t('controlPanel.system.deviceConnection.connectedDevicesEmpty');
@@ -725,15 +684,16 @@ export default function ControlPanel({
             </div>
           </Section>
         )}
-        {isBlackSharkDevice && <BlackSharkPanel />}
-        {isBlackSharkDevice && <ScenePanel />}
-        {isBlackSharkDevice && <ScreenPanel />}
+        {(isBlackSharkPro || isBlackSharkBRB03) && (
+          <BlackSharkPanel key={connectedProfileID} isBRB03={isBlackSharkBRB03} />
+        )}
+        {isBlackSharkPro && <ScenePanel />}
+        {isBlackSharkPro && currentDeviceSupportsScreenImageTransfer && <ScreenPanel />}
       </div>
     ),
     fan: (
       // 黑鲨也走同一套 FanControlSection；四档散热曲线与「曲线」页重复，不再单列。
-      // 遥测由 LiveFanControlSection 自行订阅，只在这一个挂载的设置页内逐拍更新。
-      <LiveFanControlSection
+      <FanControlSection
         config={config}
         onConfigChange={onConfigChange}
         isConnected={isConnected}

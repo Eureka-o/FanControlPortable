@@ -191,6 +191,11 @@ func (m *Manager) readFlyDigiHIDLoop(dev *flyDigiHIDDevice, generation uint64, s
 		}
 
 		raw, err := dev.ReadReport(500 * time.Millisecond)
+		if readySent && dev.productID == types.BlackSharkBRB03HIDProductID && !m.brb03HeartbeatFresh() {
+			m.logWarn("BRB03 USB heartbeat timed out")
+			m.handleFlyDigiHIDReaderFailure(dev)
+			return
+		}
 		if err != nil {
 			nextErrors, shouldStop := flyDigiHIDReadErrorState(err, consecutiveErrors)
 			consecutiveErrors = nextErrors
@@ -289,6 +294,9 @@ func (m *Manager) handleFlyDigiHIDRX(generation uint64, raw []byte) bool {
 	transport := m.deviceType
 	if transport == "" {
 		transport = types.DeviceTransportHID
+	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		return m.handleBRB03RX(generation, transport, raw, m.link.blackSharkResp)
 	}
 	m.recordDebugFrame("rx", transport, raw)
 	if isBlackSharkProfileID(m.activeProfile.ID) {

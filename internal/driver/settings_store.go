@@ -27,10 +27,12 @@ func DriverSettingsPath(configDir, driverID string) (string, error) {
 // LoadDriverSettings loads saved driver settings overlaid onto schema defaults.
 func LoadDriverSettings(configDir, driverID string, schema []SettingField) (map[string]any, error) {
 	result := make(map[string]any, len(schema))
+	allowed := make(map[string]struct{}, len(schema))
 	for _, field := range schema {
 		if field.Key == "" {
 			continue
 		}
+		allowed[field.Key] = struct{}{}
 		if field.Default != nil {
 			result[field.Key] = field.Default
 		}
@@ -53,6 +55,11 @@ func LoadDriverSettings(configDir, driverID string, schema []SettingField) (map[
 		return result, fmt.Errorf("解析设备驱动设置失败: %w", err)
 	}
 	for k, v := range stored {
+		if schema != nil {
+			if _, exists := allowed[k]; !exists {
+				continue
+			}
+		}
 		result[k] = v
 	}
 	return result, nil

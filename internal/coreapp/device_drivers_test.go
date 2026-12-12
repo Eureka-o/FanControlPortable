@@ -461,6 +461,24 @@ func TestReconnectRetriesLastExternalDriverEndpoint(t *testing.T) {
 	}
 }
 
+func TestPreferredDeviceDriverEndpointUsesRecentDeviceThenStableOrder(t *testing.T) {
+	app := &CoreApp{}
+	endpoints := []driver.DiscoveredEndpoint{
+		{ID: `hid://device-b`, DriverID: "driver-demo"},
+		{ID: `hid://device-a`, DriverID: "driver-demo"},
+	}
+	if got := app.preferredDeviceDriverEndpoint("driver-demo", endpoints); got.ID != "hid://device-a" {
+		t.Fatalf("without a previous endpoint selected %q, want stable first endpoint", got.ID)
+	}
+	app.lastSuccessfulConnection = &successfulDeviceConnection{
+		pluginID:         "driver-demo",
+		pluginEndpointID: driver.NormalizeEndpointID("hid://device-b"),
+	}
+	if got := app.preferredDeviceDriverEndpoint("driver-demo", endpoints); got.ID != "hid://device-b" {
+		t.Fatalf("recent endpoint selected %q, want hid://device-b", got.ID)
+	}
+}
+
 func TestShouldSendTargetSpeedWithZeroAndSplitDomainTelemetry(t *testing.T) {
 	hkcFanData := &types.FanData{
 		Transport:          "hid",

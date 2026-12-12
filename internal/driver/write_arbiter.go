@@ -155,12 +155,14 @@ type ControlWriteArbiter struct {
 	inFlightCancel context.CancelFunc
 	inFlightDoneCh chan struct{}
 
-	confirmed ConfirmedTargetSnapshot
+	confirmed      ConfirmedTargetSnapshot
+	confirmedEvent chan struct{}
 }
 
 func NewControlWriteArbiter() *ControlWriteArbiter {
 	return &ControlWriteArbiter{
-		nowFn: time.Now,
+		nowFn:          time.Now,
+		confirmedEvent: make(chan struct{}, 1),
 	}
 }
 
@@ -218,6 +220,7 @@ func (a *ControlWriteArbiter) SetGeneration(newGen uint64) {
 	var cancelled []*WriteTask
 	var leaseCancel context.CancelFunc
 	var inFlightCancel context.CancelFunc
+	var oldConfirmedEvent chan struct{}
 	var now time.Time
 
 	a.mu.Lock()
@@ -228,6 +231,12 @@ func (a *ControlWriteArbiter) SetGeneration(newGen uint64) {
 	now = a.nowFn()
 	a.generation = newGen
 	a.confirmed = ConfirmedTargetSnapshot{Generation: newGen}
+	oldConfirmedEvent = a.confirmedEvent
+	a.confirmedEvent = make(chan struct{}, 1)
+	if oldConfirmedEvent != nil {
+		close(oldConfirmedEvent)
+	}
+	a.signalConfirmedTargetLocked()
 	a.powerSealed = false
 	a.powerSealGen = 0
 	a.powerFrameSent = false
@@ -302,6 +311,18 @@ func (a *ControlWriteArbiter) ConfirmedTarget() ConfirmedTargetSnapshot {
 	return a.confirmed
 }
 
+// ConfirmedTargetUpdates returns the current generation's coalescing notification
+// channel. SetGeneration replaces and closes the previous channel, so an older
+// session cannot consume notifications belonging to a newer session.
+func (a *ControlWriteArbiter) ConfirmedTargetUpdates() <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.confirmedEvent == nil {
+		a.confirmedEvent = make(chan struct{}, 1)
+	}
+	return a.confirmedEvent
+}
+
 // AcquireLease grants a generation-scoped exclusive lease.
 func (a *ControlWriteArbiter) AcquireLease(
 	gen uint64,
@@ -347,6 +368,7 @@ func (a *ControlWriteArbiter) AcquireLease(
 		cancel:     cancel,
 		ttlTimer:   timer,
 	}
+	a.signalConfirmedTargetLocked()
 
 	return LeaseHandle{
 		ID:         id,
@@ -376,6 +398,7 @@ func (a *ControlWriteArbiter) ReleaseLease(id uint64) bool {
 	}
 	cancel = a.lease.cancel
 	a.lease = nil
+	a.signalConfirmedTargetLocked()
 	startWorker = a.maybeStartWorkerLocked()
 	a.mu.Unlock()
 
@@ -445,6 +468,7 @@ func (a *ControlWriteArbiter) BeginPowerSeal(
 	a.powerSealEvent = event
 	a.powerSealDeadline = now.Add(budget)
 	a.powerFrameSent = false
+	a.signalConfirmedTargetLocked()
 	sealToken = a.powerSealToken
 	deadline = a.powerSealDeadline
 
@@ -576,6 +600,7 @@ func (a *ControlWriteArbiter) ClearPowerSeal() {
 	a.powerSealEvent = ""
 	a.powerSealDeadline = time.Time{}
 	a.powerFrameSent = false
+	a.signalConfirmedTargetLocked()
 	startWorker = a.maybeStartWorkerLocked()
 	a.mu.Unlock()
 	if startWorker {
@@ -785,6 +810,7 @@ func (a *ControlWriteArbiter) workerLoop() {
 			finalOutcome = OutcomeCancelled
 		} else if outcome == OutcomeFailed && task.Intent == "keepalive" && a.confirmed.Valid && !a.powerSealed {
 			a.confirmed.NextKeepaliveAt = doneAt.Add(a.confirmed.KeepaliveInterval)
+			a.signalConfirmedTargetLocked()
 		} else if outcome == OutcomeWritten && task.HasTarget && epochMatches && !a.powerSealed {
 			interval := task.KeepaliveInterval
 			if interval <= 0 {
@@ -803,6 +829,7 @@ func (a *ControlWriteArbiter) workerLoop() {
 				NextKeepaliveAt:   nextKA,
 				KeepaliveInterval: interval,
 			}
+			a.signalConfirmedTargetLocked()
 		}
 		a.mu.Unlock()
 
@@ -817,6 +844,16 @@ func (a *ControlWriteArbiter) workerLoop() {
 				At:           doneAt,
 			})
 		}
+	}
+}
+
+func (a *ControlWriteArbiter) signalConfirmedTargetLocked() {
+	if a.confirmedEvent == nil {
+		a.confirmedEvent = make(chan struct{}, 1)
+	}
+	select {
+	case a.confirmedEvent <- struct{}{}:
+	default:
 	}
 }
 

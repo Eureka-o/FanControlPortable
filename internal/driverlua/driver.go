@@ -65,10 +65,21 @@ func ValidateFile(path string) error {
 	if err != nil {
 		return err
 	}
+	return ValidateSource(source, path)
+}
+
+// ValidateSource compiles a driver entry without opening or executing a file.
+func ValidateSource(source, scriptName string) error {
+	if len(source) > maxScriptSourceBytes {
+		return fmt.Errorf("lua driver source exceeds max size (%d bytes)", maxScriptSourceBytes)
+	}
+	if strings.TrimSpace(scriptName) == "" {
+		scriptName = "lua driver"
+	}
 	L := lua.NewState(lua.Options{SkipOpenLibs: true})
 	defer L.Close()
 	if _, err := L.LoadString(source); err != nil {
-		return fmt.Errorf("compile lua driver %s: %w", path, err)
+		return fmt.Errorf("compile lua driver %s: %w", scriptName, err)
 	}
 	return nil
 }

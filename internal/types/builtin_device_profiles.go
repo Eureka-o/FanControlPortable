@@ -11,6 +11,10 @@ func BuiltInDeviceProfileByID(profileID string) (DeviceProfile, bool) {
 		return BlackSharkBRB02Profile(), true
 	case BlackSharkBRB02USBProfileID:
 		return BlackSharkBRB02USBProfile(), true
+	case BlackSharkBRB03ProfileID:
+		return BlackSharkBRB03Profile(), true
+	case BlackSharkBRB03USBProfileID:
+		return BlackSharkBRB03USBProfile(), true
 	case DefaultWiFiPercentProfileID:
 		return DefaultWiFiPercentProfile(DefaultFanDeviceIP), true
 	case DefaultWiFiPercentTemplateProfileID:
@@ -22,10 +26,16 @@ func BuiltInDeviceProfileByID(profileID string) (DeviceProfile, bool) {
 
 func BuiltInDeviceProfiles(endpoint string) []DeviceProfile {
 	profiles := []DeviceProfile{DefaultWiFiPercentProfile(endpoint)}
-	profiles = append(profiles, FlyDigiBuiltInProfiles()...)
-	profiles = append(profiles, BlackSharkBRB02Profile())
-	profiles = append(profiles, BlackSharkBRB02USBProfile())
-	return profiles
+	return append(profiles, builtInNativeDeviceProfiles()...)
+}
+
+func builtInNativeDeviceProfiles() []DeviceProfile {
+	return append(FlyDigiBuiltInProfiles(),
+		BlackSharkBRB02Profile(),
+		BlackSharkBRB02USBProfile(),
+		BlackSharkBRB03Profile(),
+		BlackSharkBRB03USBProfile(),
+	)
 }
 
 func IsBuiltInDeviceProfileID(profileID string) bool {
@@ -37,7 +47,9 @@ func IsBuiltInDeviceProfileID(profileID string) bool {
 		DefaultWiFiPercentTemplateProfileID,
 		LegacyRPMProfileID,
 		BlackSharkBRB02ProfileID,
-		BlackSharkBRB02USBProfileID:
+		BlackSharkBRB02USBProfileID,
+		BlackSharkBRB03ProfileID,
+		BlackSharkBRB03USBProfileID:
 		return true
 	default:
 		return false
@@ -65,7 +77,7 @@ func ensureBuiltInDeviceProfiles(cfg *AppConfig) bool {
 		return false
 	}
 	changed := false
-	builtIns := append(FlyDigiBuiltInProfiles(), BlackSharkBRB02Profile(), BlackSharkBRB02USBProfile())
+	builtIns := builtInNativeDeviceProfiles()
 	if cfg.WiFiCompatibilityEnabled {
 		builtIns = append([]DeviceProfile{DefaultWiFiPercentProfile(cfg.FanControlDeviceIp)}, builtIns...)
 	}

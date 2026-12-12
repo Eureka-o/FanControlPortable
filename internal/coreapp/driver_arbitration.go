@@ -17,7 +17,25 @@ const (
 	pluginDriverDefaultPoll       = 300 * time.Millisecond
 	pluginDriverMaxReadFailures   = 5
 	pluginDriverReadLossTimeout   = 5 * time.Second
+	pluginDriverPollTimeout       = 2 * time.Second
+	pluginDriverKeepaliveMargin   = 100 * time.Millisecond
 )
+
+func pluginTelemetryPollTimeout(now time.Time, confirmed driver.ConfirmedTargetSnapshot, generation uint64, keepaliveBlocked bool) time.Duration {
+	timeout := pluginDriverPollTimeout
+	if keepaliveBlocked {
+		return timeout
+	}
+	if !confirmed.Valid || confirmed.Generation != generation || confirmed.NextKeepaliveAt.IsZero() {
+		return timeout
+	}
+
+	untilKeepalive := confirmed.NextKeepaliveAt.Sub(now) - pluginDriverKeepaliveMargin
+	if untilKeepalive <= 0 {
+		return 0
+	}
+	return min(timeout, untilKeepalive)
+}
 
 type activePluginSessionState struct {
 	driver             driver.DeviceDriver
@@ -145,6 +163,9 @@ func (a *CoreApp) activeDriverHostControlsSpeed() bool {
 	}
 	if a.deviceManager != nil && a.deviceManager.IsBlackSharkActive() {
 		return a.blackSharkHostControlsSpeed()
+	}
+	if a.deviceManager != nil && a.deviceManager.IsBRB03Active() {
+		return false
 	}
 	return true
 }
@@ -358,6 +379,16 @@ func (a *CoreApp) ConnectPluginDriver(
 	if err != nil {
 		return 0, err
 	}
+	// Check the legacy transport's exclusive lease before committing ownership.
+	// CommitConnect has already replaced the old session; rejecting after that point
+	// leaves the arbiter pointing at a driver that is immediately disconnected.
+	if preemptionCheck && !userPinned && a.deviceManager != nil && a.deviceManager.IsConnected() &&
+		a.arbiterWrite().HasLeaseBlockingPreemption(a.activeConnectionGeneration()) {
+		discCtx, cancel := context.WithTimeout(context.Background(), pluginDriverDisconnectTimeout)
+		_ = drv.Disconnect(discCtx)
+		cancel()
+		return 0, fmt.Errorf("当前设备正处于独占租约保护中，暂不抢占")
+	}
 
 	controlUnit := strings.TrimSpace(res.ControlUnit)
 	if controlUnit == "" {
@@ -407,16 +438,6 @@ func (a *CoreApp) ConnectPluginDriver(
 		_ = drv.Disconnect(discCtx)
 		cancel()
 		return 0, fmt.Errorf("设备所有权仲裁拒绝接管: %s", reason)
-	}
-
-	// Before taking ownership over a legacy device, respect active exclusive leases unless user-pinned.
-	if preemptionCheck && !userPinned && a.deviceManager != nil && a.deviceManager.IsConnected() {
-		if a.arbiterWrite().HasLeaseBlockingPreemption(a.activeConnectionGeneration()) {
-			discCtx, cancel := context.WithTimeout(context.Background(), pluginDriverDisconnectTimeout)
-			_ = drv.Disconnect(discCtx)
-			cancel()
-			return 0, fmt.Errorf("当前设备正处于独占租约保护中，暂不抢占")
-		}
 	}
 
 	// Capture previous device's curve & learning state before switching to the new device driver.
@@ -621,8 +642,11 @@ func (a *CoreApp) teardownDetachedPluginSession(st *activePluginSessionState, re
 		}
 		a.mutex.Unlock()
 	}
+	a.arbiterWrite().SetGeneration(a.activeConnectionGeneration())
 	a.stallAlertActive.Store(false)
 	a.mutex.Lock()
+	a.lastSuccessfulDeviceReadAt = time.Time{}
+	a.lastPublishedFanData = nil
 	if a.deviceManager == nil || !a.deviceManager.IsConnected() {
 		a.isConnected = false
 		a.deviceSettings = nil
@@ -682,15 +706,74 @@ func (a *CoreApp) runActivePluginDriverLoops(ctx context.Context, st *activePlug
 	}
 	kaInterval := st.meta.KeepaliveInterval
 
-	pollTicker := time.NewTicker(pollInterval)
-	defer pollTicker.Stop()
+	var pollTicker *time.Ticker
+	var pollTick <-chan time.Time
+	if st.telemetryUnit != driver.TelemetryUnitNone {
+		pollTicker = time.NewTicker(pollInterval)
+		pollTick = pollTicker.C
+		defer pollTicker.Stop()
+	}
 
-	// Keepalive checks frequently enough to honor absolute deadlines without starving behind polling.
+	var keepaliveTimer *time.Timer
 	var keepaliveTick <-chan time.Time
+	keepaliveDone := make(chan driver.WriteResult, 1)
+	keepaliveInFlight := false
+	confirmedUpdates := a.arbiterWrite().ConfirmedTargetUpdates()
+	stopKeepalive := func() {
+		if keepaliveTimer != nil {
+			if !keepaliveTimer.Stop() {
+				select {
+				case <-keepaliveTimer.C:
+				default:
+				}
+			}
+		}
+		keepaliveTick = nil
+	}
+	resetKeepalive := func(deadline time.Time) {
+		if kaInterval <= 0 {
+			stopKeepalive()
+			return
+		}
+		if deadline.IsZero() {
+			stopKeepalive()
+			return
+		}
+		if keepaliveTimer == nil {
+			keepaliveTimer = time.NewTimer(max(25*time.Millisecond, time.Until(deadline)))
+		} else {
+			if !keepaliveTimer.Stop() {
+				select {
+				case <-keepaliveTimer.C:
+				default:
+				}
+			}
+			delay := max(25*time.Millisecond, time.Until(deadline))
+			keepaliveTimer.Reset(delay)
+		}
+		keepaliveTick = keepaliveTimer.C
+	}
+	scheduleKeepalive := func() {
+		leaseActive, _, leaseGeneration, leaseScope := a.arbiterWrite().ActiveLeaseInfo()
+		keepaliveBlocked := leaseActive && leaseGeneration == st.generation && !leaseScope.AllowKeepalive
+		if keepaliveInFlight || keepaliveBlocked || kaInterval <= 0 || a.arbiterWrite().IsPowerSealed() {
+			stopKeepalive()
+			return
+		}
+		confirmed := a.arbiterWrite().ConfirmedTarget()
+		if !confirmed.Valid || confirmed.Generation != st.generation || confirmed.NextKeepaliveAt.IsZero() {
+			stopKeepalive()
+			return
+		}
+		resetKeepalive(confirmed.NextKeepaliveAt)
+	}
 	if kaInterval > 0 {
-		kaTicker := time.NewTicker(min(100*time.Millisecond, max(25*time.Millisecond, kaInterval/4)))
-		defer kaTicker.Stop()
-		keepaliveTick = kaTicker.C
+		scheduleKeepalive()
+		defer func() {
+			if keepaliveTimer != nil {
+				keepaliveTimer.Stop()
+			}
+		}()
 	}
 
 	consecutiveReadFailures := 0
@@ -700,17 +783,33 @@ func (a *CoreApp) runActivePluginDriverLoops(ctx context.Context, st *activePlug
 		select {
 		case <-ctx.Done():
 			return
+		case <-confirmedUpdates:
+			if a.arbiterWrite().Generation() != st.generation {
+				return
+			}
+			scheduleKeepalive()
+		case <-keepaliveDone:
+			keepaliveInFlight = false
+			scheduleKeepalive()
 		case <-keepaliveTick:
+			keepaliveTick = nil
+			if keepaliveInFlight {
+				continue
+			}
 			if a.arbiterWrite().IsPowerSealed() {
+				scheduleKeepalive()
 				continue
 			}
 			confirmed := a.arbiterWrite().ConfirmedTarget()
 			if !confirmed.Valid || confirmed.Generation != st.generation {
+				scheduleKeepalive()
 				continue
 			}
 			if !confirmed.NextKeepaliveAt.IsZero() && time.Now().Before(confirmed.NextKeepaliveAt) {
+				resetKeepalive(confirmed.NextKeepaliveAt)
 				continue
 			}
+			keepaliveInFlight = true
 			a.arbiterWrite().Submit(driver.WriteTask{
 				Priority:          driver.PriorityKeepaliveTelemetry,
 				Generation:        st.generation,
@@ -731,11 +830,18 @@ func (a *CoreApp) runActivePluginDriverLoops(ctx context.Context, st *activePlug
 				},
 				OnDone: func(res driver.WriteResult) {
 					a.reportPluginControlWrite(res, "保活")
+					keepaliveDone <- res
 				},
 			})
 
-		case <-pollTicker.C:
+		case <-pollTick:
 			if st.telemetryUnit == driver.TelemetryUnitNone || a.arbiterWrite().IsPowerSealed() {
+				continue
+			}
+			leaseActive, _, leaseGeneration, leaseScope := a.arbiterWrite().ActiveLeaseInfo()
+			keepaliveBlocked := leaseActive && leaseGeneration == st.generation && !leaseScope.AllowKeepalive
+			pollTimeout := pluginTelemetryPollTimeout(time.Now(), a.arbiterWrite().ConfirmedTarget(), st.generation, keepaliveBlocked)
+			if pollTimeout <= 0 {
 				continue
 			}
 			done := make(chan driver.WriteResult, 1)
@@ -746,7 +852,9 @@ func (a *CoreApp) runActivePluginDriverLoops(ctx context.Context, st *activePlug
 				Intent:      "telemetry",
 				CoalesceKey: "telemetry",
 				Execute: func(execCtx context.Context) (driver.WriteOutcome, error) {
-					f, err := st.driver.PollTelemetry(execCtx)
+					pollCtx, cancel := context.WithTimeout(execCtx, pollTimeout)
+					defer cancel()
+					f, err := st.driver.PollTelemetry(pollCtx)
 					if err != nil {
 						return driver.OutcomeFailed, err
 					}
@@ -855,6 +963,9 @@ func (a *CoreApp) handleStallAlertTransition(stall driver.StallStatus, deviceNam
 }
 
 func (a *CoreApp) executeLegacyTargetSpeedWrite(value int, unit string, blackSharkInverter bool) (driver.WriteOutcome, error) {
+	if a.deviceManager != nil && a.deviceManager.IsBRB03Active() && blackSharkInverter {
+		return driver.OutcomeSkipped, nil
+	}
 	if a.deviceManager != nil && types.IsBlackSharkDeviceProfileID(a.deviceManager.ActiveProfile().ID) &&
 		types.IsRPMSpeedUnit(unit) && blackSharkInverter && !a.blackSharkHostControlsSpeed() {
 		return driver.OutcomeSkipped, nil

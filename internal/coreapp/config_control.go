@@ -950,7 +950,8 @@ func (a *CoreApp) cachedBlackSharkRgbLighting() (types.BlackSharkRgbLighting, in
 // readBlackSharkRgbLighting 真正向设备读一遍灯效状态。
 func (a *CoreApp) readBlackSharkRgbLighting() types.BlackSharkRgbLighting {
 	out := types.BlackSharkRgbLighting{ColorSettable: true}
-	if !a.deviceManager.IsBlackSharkActive() {
+	brb03 := a.deviceManager.IsBRB03Active()
+	if !brb03 && !a.deviceManager.IsBlackSharkActive() {
 		out.Error = "当前设备不是黑鲨散热器"
 		return out
 	}
@@ -960,6 +961,9 @@ func (a *CoreApp) readBlackSharkRgbLighting() types.BlackSharkRgbLighting {
 	// 颜色下拉的选项表从 deviceproto 带出（协议事实的唯一所有者），
 	// 前端只负责渲染，不再自己维护一份序号/名字。
 	for _, idx := range deviceproto.BlackSharkRgbColorOptionOrder {
+		if brb03 {
+			break
+		}
 		out.ColorOptions = append(out.ColorOptions, types.BlackSharkRgbColorOptionView{
 			Index: idx,
 			Name:  deviceproto.BlackSharkRgbColorOptionNames[idx],
@@ -979,7 +983,10 @@ func (a *CoreApp) readBlackSharkRgbLighting() types.BlackSharkRgbLighting {
 	out.CurrentIndex = current.Index
 	// 读全 8 槽的参数（不是只读当前槽）：落进 config 后下次进页面就是零设备 IO，且每个槽都能直接编辑。
 	// 代价是 7 条 0x14，只由两条权威读路径付（连接后后台 / 用户点「读取灯效」），都不在连接关键路径上。
-	modes := a.deviceManager.BlackSharkRgbModeCatalogAll(current, true)
+	modes := a.deviceManager.BlackSharkRgbModeCatalog(current, true)
+	if !brb03 {
+		modes = a.deviceManager.BlackSharkRgbModeCatalogAll(current, true)
+	}
 	for i := range modes {
 		modes[i].Current = modes[i].Known && modes[i].Index == out.CurrentIndex
 	}

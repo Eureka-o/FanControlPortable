@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 const source = readFileSync(new URL('../src/app/components/FanCurve.tsx', import.meta.url), 'utf8');
+const historySource = readFileSync(new URL('../src/app/components/FanCurveHistory.tsx', import.meta.url), 'utf8');
 // recharts 图表组件/常量已拆进独立分包文件，图表内部实现断言读这份源码。
 const chartSource = readFileSync(new URL('../src/app/components/fan-curve-charts.tsx', import.meta.url), 'utf8');
 const styles = readFileSync(new URL('../src/app/globals.css', import.meta.url), 'utf8');
@@ -105,9 +106,9 @@ test('keeps curve jump aligned until the target layout stabilizes', () => {
 });
 
 test('shows only history and never normalizes or saves a curve while disconnected', () => {
-  assert.match(source, /\{!historyOnly && isConnected && \(\s*<>\s*<m\.div\s*data-theme-card="curve-header"/s);
-  assert.match(source, /historyOnly\?: boolean/);
-  assert.match(source, /<\/>,?\s*\)\}\s*<section ref=\{historyDetailsRef\} data-theme-card="curve-history"/s);
+  assert.match(source, /\{isConnected && \(\s*<>\s*<m\.div\s*data-theme-card="curve-header"/s);
+  assert.match(source, /<\/>,?\s*\)\}\s*<FanCurveHistory[\s\S]*?sectionRef=\{historyDetailsRef\}/s);
+  assert.match(historySource, /<section ref=\{historyDetailsRef\} data-theme-card="curve-history"/);
   assert.match(source, /if \(!isConnected && focusTarget !== 'history-details'\) \{\s*onFocusHandled\(\);\s*return;/);
   assert.match(source, /setCurveDraftDirty\(isConnected && hasUnsavedChanges\)/);
   assert.match(source, /if \(!isConnected \|\| isSaving\) return false;/);
@@ -124,6 +125,12 @@ test('uses normal curve navigation and keeps history ownership outside page moun
   assert.doesNotMatch(historyHookSource, /apiService|useEffect|useState|useRef|startTransition/);
   assert.match(historyHookSource, /useAppStore\(selectTemperatureHistoryPoints\)/);
   assert.match(historyHookSource, /state\.setTemperatureHistoryEnabled/);
+  assert.doesNotMatch(source, /useTemperatureHistory|useHistoryDisplayPreferences|state\.timelineEvents/);
+  assert.match(historySource, /const FanCurveHistory = memo/);
+  assert.match(historySource, /state\.timelineEvents/);
+  assert.match(historySource, /useTemperatureHistory\(\)/);
+  assert.match(historySource, /onChange=\{\(value\) => \{ void setHistoryRetentionHours\(Number\(value\)\); \}\}/);
+  assert.match(historySource, /data-theme-section="curve-page"[\s\S]*?<FanCurveHistory \/>/);
   assert.match(storeSource, /temperatureHistoryInitialized: boolean/);
   assert.match(storeSource, /temperatureHistoryPoints: TemperatureHistoryPoint\[\]/);
   assert.match(storeSource, /if \(!force && \(state\.temperatureHistoryInitialized \|\| state\.temperatureHistoryLoading\)\)/);
@@ -133,11 +140,11 @@ test('uses normal curve navigation and keeps history ownership outside page moun
 });
 
 test('splits power history into an aligned conditional chart with a shared full-point tooltip', () => {
-  assert.match(source, /data-history-chart="thermal-fan"/);
-  assert.match(source, /data-history-chart="power"/);
-  assert.match(source, /const renderHistoryTooltip = useCallback/);
-  assert.match(source, /const point = payload\?\.\[0\]\?\.payload/);
-  assert.match(source, /const showHistoryPowerChart = historyHasPower && \(historySeriesVisibility\.cpuPower \|\| historySeriesVisibility\.gpuPower \|\| historySeriesVisibility\.totalPower\)/);
+  assert.match(historySource, /data-history-chart="thermal-fan"/);
+  assert.match(historySource, /data-history-chart="power"/);
+  assert.match(historySource, /const renderHistoryTooltip = useCallback/);
+  assert.match(historySource, /const point = payload\?\.\[0\]\?\.payload/);
+  assert.match(historySource, /const showHistoryPowerChart = historyHasPower && \(historySeriesVisibility\.cpuPower \|\| historySeriesVisibility\.gpuPower \|\| historySeriesVisibility\.totalPower\)/);
   // 历史图表的 margin 提升为模块级常量（两张图共享同一份，不再逐渲染新建对象）——
   // recharts 拆分后，常量与 margin 用法都在 fan-curve-charts.tsx 里。
   assert.match(chartSource, /const HISTORY_CHART_MARGIN = \{ top: 12, right: 16, left: 4, bottom: 8 \}/);
@@ -145,25 +152,27 @@ test('splits power history into an aligned conditional chart with a shared full-
 });
 
 test('lets the history detail page select one time range for both trend charts', () => {
-  assert.match(source, /const \[historyZoomDomain, setHistoryZoomDomain\] = useState/);
-  assert.match(source, /const \[historyZoomSelect, setHistoryZoomSelect\] = useState/);
-  assert.equal([...source.matchAll(/data=\{historyDisplayData\}/g)].length, 2);
+  assert.match(historySource, /const \[historyZoomDomain, setHistoryZoomDomain\] = useState/);
+  assert.match(historySource, /const \[historyZoomSelect, setHistoryZoomSelect\] = useState/);
+  assert.equal([...historySource.matchAll(/data=\{zoomedHistoryChartData\}/g)].length, 2);
   assert.equal([...chartSource.matchAll(/syncId="historyTrend"/g)].length, 2);
-  assert.equal([...source.matchAll(/onMouseDown=\{handleHistoryZoomMouseDown\}/g)].length, 2);
-  assert.equal([...source.matchAll(/onMouseMove=\{handleHistoryZoomMouseMove\}/g)].length, 2);
+  assert.equal([...historySource.matchAll(/onMouseDown=\{handleHistoryZoomMouseDown\}/g)].length, 2);
+  assert.equal([...historySource.matchAll(/onMouseMove=\{handleHistoryZoomMouseMove\}/g)].length, 2);
   assert.equal([...chartSource.matchAll(/<ReferenceArea/g)].length, 3);
   assert.equal([...chartSource.matchAll(/fill="var\(--chart-primary\)"/g)].length, 2);
   assert.match(chartSource, /stroke="var\(--chart-primary-active\)"/);
-  assert.match(source, /onDoubleClick=\{resetHistoryZoom\}/);
-  assert.match(source, /onClick=\{resetHistoryZoom\}/);
+  assert.match(historySource, /onDoubleClick=\{resetHistoryZoom\}/);
+  assert.match(historySource, /onClick=\{resetHistoryZoom\}/);
+  assert.match(historySource, /if \(!historyZoomDomain\) return historySummaryPoints/);
+  assert.match(historySource, /getHistoryWindowIndices\(temperatureHistory, \.\.\.historyZoomDomain\)[\s\S]*?downsampleHistoryPoints\(temperatureHistory, HISTORY_DISPLAY_MAX_POINTS, start, end\)[\s\S]*?applyPowerSpoofToHistoryPoints\(samples, powerSpoofConfig\)/);
 });
 
 test('defers all offscreen history charts until history approaches the viewport', () => {
-  assert.match(source, /const \[historyChartsReady, setHistoryChartsReady\] = useState\(false\)/);
-  assert.match(source, /new IntersectionObserver/);
-  assert.match(source, /observer\.observe\(historyDetailsRef\.current\)/);
-  assert.match(source, /historyChartsReady \? \(\s*historyChartData\.length < 2/s);
-  assert.doesNotMatch(source, /historyPowerChartReady/);
+  assert.match(historySource, /const \[historyChartsReady, setHistoryChartsReady\] = useState\(false\)/);
+  assert.match(historySource, /new IntersectionObserver/);
+  assert.match(historySource, /observer\.observe\(historyDetailsRef\.current\)/);
+  assert.match(historySource, /historyChartsReady \? \(\s*zoomedHistoryChartData\.length < 2/s);
+  assert.doesNotMatch(historySource, /historyPowerChartReady/);
 });
 
 test('provides positive initial dimensions for every responsive chart', () => {
@@ -190,7 +199,7 @@ test('integrates curve legend hints, collapsible strategy card, diverging learni
   assert.match(chartSource, /learningActive/);
   assert.match(chartSource, /comfortBandBounds/);
   assert.doesNotMatch(chartSource, /x=\{comfortBandBounds\.high\}/);
-  assert.match(source, /clsx\('grid grid-cols-2 gap-3', monitorOnlyActive \? 'md:grid-cols-4' : 'md:grid-cols-5'\)/);
+  assert.match(historySource, /clsx\('grid grid-cols-2 gap-3', monitorOnlyActive \? 'md:grid-cols-4' : 'md:grid-cols-5'\)/);
 });
 
 test('places thermal prediction above learning bias tabs, guards apply-learning and low-RPM, and validates manual gears on save', () => {
@@ -225,9 +234,9 @@ test('places thermal prediction above learning bias tabs, guards apply-learning 
 });
 
 test('splits history hover tooltips by chart and adds fuzzy hit-testing, point tuner, step snap, and undo', () => {
-  assert.match(source, /data-theme-ui="history-split-tooltip-toggle"/);
-  assert.match(source, /renderThermalHistoryTooltip/);
-  assert.match(source, /renderPowerHistoryTooltip/);
+  assert.match(historySource, /data-theme-ui="history-split-tooltip-toggle"/);
+  assert.match(historySource, /renderThermalHistoryTooltip/);
+  assert.match(historySource, /renderPowerHistoryTooltip/);
   assert.match(source, /data-theme-ui="curve-editor-toolbar"/);
   assert.match(source, /data-theme-ui="curve-snap-toggle"/);
   assert.match(source, /data-theme-ui="curve-undo-button"/);

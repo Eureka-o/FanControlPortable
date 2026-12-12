@@ -819,7 +819,8 @@
       "editing": "Editing"
     },
     "powerSupply": {
-      "usbWarning": "Insufficient power supply. Connect the dedicated power adapter to reach the configured fan speed."
+      "usbWarning": "Insufficient power supply. Connect the dedicated power adapter to reach the configured fan speed.",
+      "insufficient": "The device reports insufficient power and may run below the target speed."
     },
     "actions": {
       "smartControl": "Smart control",

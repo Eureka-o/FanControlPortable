@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/deviceprofileexec"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
@@ -88,8 +89,26 @@ func (m *Manager) connectBLEWithContextLocked(ctx context.Context) (bool, map[st
 	delete(m.failedAutoBLEScans, nativeBLEAutoConnectCandidateKey(m.activeProfile))
 	m.deviceType = types.DeviceTransportBLE
 	m.productID = 0
+	if isBlackSharkProfileID(m.activeProfile.ID) {
+		if address := m.bleExecutor.ConnectedAddress(); address != "" {
+			m.activeProfile.Connection.Endpoint = address
+		}
+		if endpoint := strings.TrimSpace(m.activeProfile.Connection.Endpoint); endpoint != "" {
+			if m.blackSharkBLEEndpoints == nil {
+				m.blackSharkBLEEndpoints = make(map[string]string, 2)
+			}
+			m.blackSharkBLEEndpoints[m.activeProfile.ID] = endpoint
+			delete(m.failedAutoBLEScans, nativeBLEAutoConnectCandidateKey(m.activeProfile))
+		}
+	}
 	m.applyBlackSharkCurveTargetDisplay(fanData)
 	m.currentFanData.Store(fanData)
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		m.link.brb03Heartbeat.Store(time.Now().UnixNano())
+		m.link.brb03RXGeneration.Store(expectedGeneration)
+		m.ensureBlackSharkRXLocked()
+		m.ensureBlackSharkBLERXHook(m.bleExecutor)
+	}
 	if m.onFanDataUpdate != nil {
 		go m.onFanDataUpdate(fanData)
 	}
@@ -105,6 +124,9 @@ func (m *Manager) disconnectBLELocked() bool {
 		if err := m.bleExecutor.Close(); err != nil {
 			m.logWarn("BLE controller close failed: %v", err)
 		}
+	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		m.stopBlackSharkHostInfoRefreshLocked()
 	}
 	m.isConnected = false
 	m.deviceType = ""
@@ -197,6 +219,11 @@ func (m *Manager) RefreshBLEState() bool {
 	if !m.isConnected {
 		m.mutex.Unlock()
 		return false
+	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		fresh := m.bleExecutor != nil && m.bleExecutor.IsConnected() && m.brb03HeartbeatFresh()
+		m.mutex.Unlock()
+		return fresh
 	}
 	if m.activeProfile.ID == types.FlyDigiBS1ProfileID || m.activeProfile.ID == types.BlackSharkBRB02ProfileID {
 		if m.bleExecutor == nil || !m.bleExecutor.IsConnected() {

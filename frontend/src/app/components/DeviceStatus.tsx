@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import { types } from '../../../wailsjs/go/models';
 import { apiService } from '../services/api';
-import { useTemperatureHistory } from '../hooks/useTemperatureHistory';
+import { useHistoryPowerSpoofConfig, useTemperatureHistory } from '../hooks/useTemperatureHistory';
 import { HISTORY_SERIES_ORDER, useHistoryDisplayPreferences } from '../hooks/useHistoryDisplayPreferences';
 import { clipHistoryToRecentWindow, downsampleHistoryPoints, type HistorySeriesKey, type TemperatureHistoryPoint } from '../lib/temperature-history';
 import {
@@ -40,16 +40,17 @@ import {
 import { getFlyDigiRuntimeCapability } from '../lib/manualGearPresets';
 import { translateWorkModeLabel } from '../lib/work-mode';
 import type { DeviceSettings, HardwareRecommendation, MarketplaceProgressEvent } from '../types/app';
-import { applyPowerSpoofToTemperature } from '../lib/power-spoof';
-import { selectFanData, selectTemperature, useAppStore } from '../store/app-store';
+import { applyPowerSpoofToHistoryPoints, applyPowerSpoofToTemperature, hasHistoryCpuPower } from '../lib/power-spoof';
+import { selectFanData, selectTemperature, selectTemperatureHistoryPoints, useAppStore } from '../store/app-store';
 import { isBridgeStartingTelemetry } from '../store/app-store-logic';
 import { useTranslation } from 'react-i18next';
 import { ToggleSwitch, Button } from './ui/index';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import clsx from 'clsx';
 import { toast } from 'sonner';
+import { isBlackSharkBRB03Profile } from '../lib/blackshark-profile';
 
-const FanCurve = dynamic(() => import('./FanCurve'), { ssr: false, loading: () => null });
+const MonitorOnlyHistory = dynamic(() => import('./FanCurveHistory').then((mod) => mod.MonitorOnlyHistory), { ssr: false, loading: () => null });
 
 interface DeviceStatusProps {
   isConnected: boolean;
@@ -347,8 +348,7 @@ const PowerTrendChart = memo(function PowerTrendChart({
       return { path: '', area: '', current: null, min: 0, max: 0, width, height, pad, plotWidth, plotHeight };
     }
 
-    const recent = clipHistoryToRecentWindow(points, POWER_TREND_WINDOW_MS);
-    const values = recent
+    const values = points
       .map((point) => Number(series === 'cpu' ? point.cpuPowerWatts || 0 : point.gpuPowerWatts || 0))
       .filter((power) => Number.isFinite(power) && power >= MIN_VALID_POWER_WATTS);
     if (values.length < 2) {
@@ -363,12 +363,12 @@ const PowerTrendChart = memo(function PowerTrendChart({
     const min = Math.max(0, mid - halfSpan);
     const max = Math.max(min + 5, mid + halfSpan);
     const range = Math.max(1, max - min);
-    const firstTimestamp = recent[0]?.timestamp ?? 0;
-    const lastTimestamp = recent[recent.length - 1]?.timestamp ?? firstTimestamp;
+    const firstTimestamp = points[0]?.timestamp ?? 0;
+    const lastTimestamp = points[points.length - 1]?.timestamp ?? firstTimestamp;
     const timestampRange = Math.max(1, lastTimestamp - firstTimestamp);
     const xFor = (timestamp: number) => pad.left + ((timestamp - firstTimestamp) / timestampRange) * plotWidth;
     const yFor = (power: number) => pad.top + plotHeight - ((Math.max(min, Math.min(max, power)) - min) / range) * plotHeight;
-    const coordinates = recent.map((point) => {
+    const coordinates = points.map((point) => {
       const power = Number(series === 'cpu' ? point.cpuPowerWatts || 0 : point.gpuPowerWatts || 0);
       return power >= MIN_VALID_POWER_WATTS ? { x: xFor(point.timestamp), y: yFor(power) } : null;
     });
@@ -886,10 +886,11 @@ const TemperatureHistoryPanel = memo(function TemperatureHistoryPanel({
 	const sourceLabel = source === 'core'
 		? `${t('deviceStatus.history.source.core')} · ${t('fanCurve.history.retention.hours', { count: retentionHours })}`
 		: t('deviceStatus.history.source.session');
-	const points = useMemo(
-		() => downsampleHistoryPoints(retainedPoints, 600),
-		[retainedPoints],
-	);
+  const powerSpoofConfig = useHistoryPowerSpoofConfig();
+  const points = useMemo(
+    () => applyPowerSpoofToHistoryPoints(downsampleHistoryPoints(retainedPoints, 600), powerSpoofConfig),
+    [powerSpoofConfig, retainedPoints],
+  );
   const chart = useMemo(() => {
     const width = 520;
     const height = 168;
@@ -1389,7 +1390,16 @@ const LiveMonitorOnlyCards = memo(function LiveMonitorOnlyCards({
   temperatureProp?: types.TemperatureData | null;
 }) {
   const { t } = useTranslation();
-  const { points: temperatureHistory } = useTemperatureHistory();
+  const temperatureHistory = useAppStore(selectTemperatureHistoryPoints);
+  const powerSpoofConfig = useHistoryPowerSpoofConfig();
+  const recentPowerPoints = useMemo(
+    () => applyPowerSpoofToHistoryPoints(clipHistoryToRecentWindow(temperatureHistory, POWER_TREND_WINDOW_MS), powerSpoofConfig),
+    [powerSpoofConfig, temperatureHistory],
+  );
+  const cpuPowerInHistory = useMemo(
+    () => hasHistoryCpuPower(temperatureHistory, powerSpoofConfig, MIN_VALID_POWER_WATTS),
+    [powerSpoofConfig, temperatureHistory],
+  );
   const {
     temperature,
     gpuReadState,
@@ -1405,7 +1415,7 @@ const LiveMonitorOnlyCards = memo(function LiveMonitorOnlyCards({
   const cpuPowerFormatted = formatPowerWatts(temperature?.cpuPowerWatts);
   const cpuPowerAvailable = !cpuDisplayReady
     || cpuPowerFormatted !== '-- W'
-    || temperatureHistory.some((point) => Number(point.cpuPowerWatts || 0) >= MIN_VALID_POWER_WATTS);
+    || cpuPowerInHistory;
 
   return (
     <m.div
@@ -1427,7 +1437,7 @@ const LiveMonitorOnlyCards = memo(function LiveMonitorOnlyCards({
           ready={cpuDisplayReady}
           powerLabel={t('deviceStatus.stats.cpuPower')}
           power={cpuPowerAvailable ? cpuPowerFormatted : '--'}
-          powerPoints={temperatureHistory}
+          powerPoints={recentPowerPoints}
           powerSeries="cpu"
           powerAvailable={cpuPowerAvailable}
           unavailableLabel={!cpuPowerAvailable ? t('deviceStatus.tempGauge.notRead') : undefined}
@@ -1443,7 +1453,7 @@ const LiveMonitorOnlyCards = memo(function LiveMonitorOnlyCards({
           ready={gpuReady}
           powerLabel={t('deviceStatus.stats.gpuPower')}
           power={formatGpuPowerWatts(temperature?.gpuPowerWatts, gpuReadState)}
-          powerPoints={temperatureHistory}
+          powerPoints={recentPowerPoints}
           powerSeries="gpu"
           powerAvailable={!gpuNotPolled}
           idleLabel={gpuIdleLabel}
@@ -1611,7 +1621,8 @@ const LiveFanMetricCard = memo(function LiveFanMetricCard({
   }, [fanSpeedRange, fanSpeedUnit, flyDigiCapability]);
   const telemetrySpeed = readTelemetryFanSpeed(fanData, fanSpeedUnit, config as any, runtimeDeviceProfile as any);
   const telemetryUnitLabel = fanSpeedUnitLabel(telemetrySpeed.unit);
-  const currentFanSpeed = telemetrySpeed.isSplitDomain
+  const isBlackSharkBRB03 = isBlackSharkBRB03Profile(runtimeDeviceProfile?.id);
+  const currentFanSpeed = telemetrySpeed.isSplitDomain || isBlackSharkBRB03
     ? telemetrySpeed.value
     : clampFanSpeedToRange(telemetrySpeed.value, displayFanSpeedRange);
   const preciseTarget = readPreciseTargetFanSpeed(fanData, fanSpeedUnit, config as any, runtimeDeviceProfile as any);
@@ -2321,16 +2332,7 @@ export default function DeviceStatus({
             transition={{ delay: 0.15, duration: 0.25 }}
             className="min-w-0"
           >
-            <FanCurve
-              config={config}
-              onConfigChange={onConfigChange}
-              isConnected={false}
-              runtimeDeviceProfile={runtimeDeviceProfile}
-              deviceModel={deviceModel}
-              focusTarget={null}
-              onFocusHandled={() => undefined}
-              historyOnly
-            />
+            <MonitorOnlyHistory />
           </m.div>
         )
       )}

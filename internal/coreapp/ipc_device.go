@@ -8,6 +8,7 @@ import (
 
 	"github.com/Eureka-o/FanControlPortable/internal/deviceprofileexec"
 	"github.com/Eureka-o/FanControlPortable/internal/driver"
+	"github.com/Eureka-o/FanControlPortable/internal/driverlua"
 	"github.com/Eureka-o/FanControlPortable/internal/ipc"
 	"github.com/Eureka-o/FanControlPortable/internal/marketplace"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
@@ -125,6 +126,22 @@ func (a *CoreApp) handleDeviceIPCRequest(req ipc.Request) (ipc.Response, bool) {
 			return a.errorResponse(err.Error()), true
 		}
 		return a.dataResponse(ports), true
+
+	case ipc.ReqValidateLuaDriverSource:
+		var params ipc.ValidateLuaDriverSourceParams
+		if err := json.Unmarshal(req.Data, &params); err != nil {
+			return a.errorResponse("解析 Lua 设备驱动校验参数失败: " + err.Error()), true
+		}
+		if err := marketplace.ValidateDeviceDriverPackageID(strings.TrimSpace(params.DriverID)); err != nil {
+			return a.errorResponse(err.Error()), true
+		}
+		if strings.TrimSpace(params.ScriptName) == "" {
+			return a.errorResponse("Lua 设备驱动入口不能为空"), true
+		}
+		if err := driverlua.ValidateSource(params.Source, params.ScriptName); err != nil {
+			return a.errorResponse("设备驱动脚本校验失败: " + err.Error()), true
+		}
+		return a.successResponse(true), true
 
 	case ipc.ReqGetDeviceDrivers:
 		if a.driverManager != nil {

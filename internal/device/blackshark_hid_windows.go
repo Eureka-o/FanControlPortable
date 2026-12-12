@@ -4,11 +4,11 @@ package device
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"github.com/Eureka-o/FanControlPortable/internal/deviceproto"
 	"github.com/Eureka-o/FanControlPortable/internal/types"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -16,13 +16,11 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-var errBlackSharkUSBTimeout = errors.New("blackshark USB operation timed out")
-
 const blackSharkHIDReportLen = 65
 
 // blackSharkPairedBLEAddress 从 Windows 配对表返回名字匹配的已配对蓝牙设备地址。
 //
-// BRB02 配对后空闲时不广播，名称扫描扫不到，只能按地址直连（见 ConnectBlackSharkBLEDirect）。
+// BRB02 配对后空闲时不广播，名称扫描扫不到，只能按地址直连。
 // 配对表在 HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices 下：子键是 12 位
 // 十六进制（正序 MAC），值 Name 是设备名。查不到返回 ""，调用方应回落名称扫描，不要当失败。
 func blackSharkPairedBLEAddress(nameFilter string) string {
@@ -51,11 +49,11 @@ func blackSharkPairedBLEAddress(nameFilter string) string {
 		if err != nil || len(raw) == 0 {
 			continue
 		}
-		name := strings.ToLower(decodePairedDeviceName(raw))
+		name := decodePairedDeviceName(raw)
 		if name == "" {
 			continue
 		}
-		if (want != "" && (name == want || strings.Contains(name, want))) || strings.Contains(name, "brb02") {
+		if pairedBLENameMatches(name, want) {
 			return address
 		}
 	}
@@ -63,7 +61,11 @@ func blackSharkPairedBLEAddress(nameFilter string) string {
 }
 
 func (m *Manager) connectBlackSharkUSBLocked() (bool, map[string]string) {
-	dev, err := openBlackSharkUSBTransportDevice()
+	profile, _, ok := blackSharkNativeProfiles(m.activeProfile.ID)
+	if !ok {
+		return false, nil
+	}
+	dev, err := openBlackSharkUSBTransportDeviceForProduct(blackSharkUSBProductID(profile.ID))
 	if err != nil {
 		m.logWarn("黑鲨 USB 设备连接失败: %v", err)
 		m.isConnected = false
@@ -73,10 +75,17 @@ func (m *Manager) connectBlackSharkUSBLocked() (bool, map[string]string) {
 		m.currentFanData.Store(nil)
 		return false, nil
 	}
+	return m.attachBlackSharkUSBLocked(profile, dev)
+}
+
+func (m *Manager) attachBlackSharkUSBLocked(profile types.DeviceProfile, dev *flyDigiHIDDevice) (bool, map[string]string) {
+	if types.IsBlackSharkBRB03ProfileID(profile.ID) {
+		m.ensureBlackSharkRXLocked()
+	}
 	m.flyDigiHID = dev
 	m.productID = dev.productID
 	m.deviceType = types.DeviceTransportUSB
-	m.activeProfile = types.BlackSharkBRB02USBProfile()
+	m.activeProfile = profile
 	generation := m.connectionGen.Add(1)
 	ready := m.startFlyDigiHIDReaderLocked(dev, generation)
 	if !waitForFlyDigiHIDReady(ready, flyDigiHIDReadyTimeout) {
@@ -91,22 +100,64 @@ func (m *Manager) connectBlackSharkUSBLocked() (bool, map[string]string) {
 	m.isConnected = true
 	info := m.blackSharkHIDInfoLocked(dev.path)
 	info["transport"] = types.DeviceTransportUSB
-	info["profileId"] = types.BlackSharkBRB02USBProfileID
 	m.logInfo("黑鲨 USB 设备连接成功: %s", info["product"])
 	return true, info
 }
 
-func (m *Manager) blackSharkHIDInfoLocked(path string) map[string]string {
-	return map[string]string{
-		"manufacturer": types.BlackSharkBRB02Vendor,
-		"product":      types.BlackSharkBRB02DisplayName,
-		"serial":       path,
-		"model":        types.BlackSharkBRB02DisplayName,
-		"transport":    types.DeviceTransportUSB,
-		"endpoint":     path,
-		"productId":    fmt.Sprintf("0x%04X", types.BlackSharkBRB02HIDProductID),
-		"profileId":    types.BlackSharkBRB02USBProfileID,
+// TakeOverBlackSharkUSB returns the replacement generation after disconnecting the original BLE link.
+func (m *Manager) TakeOverBlackSharkUSB(generation uint64, allowed func() bool) (replacementGeneration uint64, info map[string]string) {
+	return m.takeOverBlackSharkUSB(generation, allowed, openBlackSharkUSBTransportDeviceForProduct, m.attachBlackSharkUSBLocked)
+}
+
+func (m *Manager) takeOverBlackSharkUSB(
+	generation uint64,
+	allowed func() bool,
+	open func(uint16) (*flyDigiHIDDevice, error),
+	attach func(types.DeviceProfile, *flyDigiHIDDevice) (bool, map[string]string),
+) (uint64, map[string]string) {
+	m.mutex.RLock()
+	previousProfile := m.activeProfile
+	current := generation != 0 && m.connectionGen.Load() == generation && m.isConnected && m.deviceType == types.DeviceTransportBLE
+	m.mutex.RUnlock()
+	usb, _, matched := blackSharkNativeProfiles(previousProfile.ID)
+	if !current || !matched || !allowed() {
+		return 0, nil
 	}
+	productID := blackSharkUSBProductID(usb.ID)
+	dev, err := open(productID)
+	if err != nil {
+		return 0, nil
+	}
+	if dev.productID != productID {
+		_ = dev.Close()
+		return 0, nil
+	}
+
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if !allowed() || m.writesBlocked.Load() || !m.isConnected || m.deviceType != types.DeviceTransportBLE ||
+		m.activeProfile.ID != previousProfile.ID || !m.connectionGen.CompareAndSwap(generation, generation+1) {
+		_ = dev.Close()
+		return 0, nil
+	}
+	m.operationControl.cancelActive()
+	m.CancelPendingSpeedPush()
+	m.disconnectBLELocked()
+	previousEndpoint := m.wifiEndpoint
+	m.configureProfileLocked(usb, previousEndpoint)
+	if connected, info := attach(usb, dev); connected {
+		return m.connectionGen.Load(), info
+	}
+	m.configureProfileLocked(previousProfile, previousEndpoint)
+	if allowed() && strings.TrimSpace(previousProfile.Connection.Endpoint) != "" {
+		_, info := m.connectBLEWithContextLocked(context.Background())
+		return m.connectionGen.Load(), info
+	}
+	return m.connectionGen.Load(), nil
+}
+
+func (m *Manager) blackSharkHIDInfoLocked(path string) map[string]string {
+	return nativeUSBDeviceInfo(m.activeProfile, path)
 }
 
 func blackSharkHIDReport(frame []byte) []byte {
@@ -173,7 +224,7 @@ func (m *Manager) writeBlackSharkUSBImageFrameOn(ctx context.Context, usb *black
 	}
 	m.recordDebugFrame("tx", types.DeviceTransportUSB, report)
 	return retryDeviceSendContext(ctx, "Black Shark USB image frame", func() error {
-		return usb.transfer(blackSharkUSBOutEndpoint, report, 800)
+		return usb.writeReport(report, 800)
 	})
 }
 
@@ -213,6 +264,10 @@ func (m *Manager) SendBlackSharkImageWithProgress(ctx context.Context, rgb565 []
 	// m.link.wire 负责；所有 m.mutex 保护的字段都在入口一次性读成快照（usbImage / bleSender），
 	// 循环里只用快照，既不会读到半个状态，也不需要逐帧取锁。
 	m.mutex.Lock()
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		m.mutex.Unlock()
+		return fmt.Errorf("风神标准版没有显示屏")
+	}
 	// 通道选择：USB 保持原有判据；BLE 走执行器的原始帧写（没有 65 字节报文封套）。
 	bleSender := m.blackSharkBLESenderLocked()
 	// 逐帧路径不再进 m.mutex，这是收窄的必要配套：blackSharkQueryWithTimeoutLocked 是持
@@ -540,51 +595,86 @@ const (
 
 var (
 	// NewLazyDLL also searches beside the executable for the bundled libusb.
-	libusbDLL                  = windows.NewLazyDLL("libusb-1.0.dll")
-	libusbInitProc             = libusbDLL.NewProc("libusb_init")
-	libusbExitProc             = libusbDLL.NewProc("libusb_exit")
-	libusbOpenProc             = libusbDLL.NewProc("libusb_open_device_with_vid_pid")
-	libusbCloseProc            = libusbDLL.NewProc("libusb_close")
-	libusbClaimInterfaceProc   = libusbDLL.NewProc("libusb_claim_interface")
-	libusbReleaseInterfaceProc = libusbDLL.NewProc("libusb_release_interface")
-	libusbBulkTransferProc     = libusbDLL.NewProc("libusb_bulk_transfer")
-	libusbAutoDetachProc       = libusbDLL.NewProc("libusb_set_auto_detach_kernel_driver")
+	libusbDLL                   = windows.NewLazyDLL("libusb-1.0.dll")
+	libusbInitProc              = libusbDLL.NewProc("libusb_init")
+	libusbExitProc              = libusbDLL.NewProc("libusb_exit")
+	libusbOpenProc              = libusbDLL.NewProc("libusb_open_device_with_vid_pid")
+	libusbCloseProc             = libusbDLL.NewProc("libusb_close")
+	libusbClaimInterfaceProc    = libusbDLL.NewProc("libusb_claim_interface")
+	libusbReleaseInterfaceProc  = libusbDLL.NewProc("libusb_release_interface")
+	libusbBulkTransferProc      = libusbDLL.NewProc("libusb_bulk_transfer")
+	libusbInterruptTransferProc = libusbDLL.NewProc("libusb_interrupt_transfer")
+	libusbGetDeviceProc         = libusbDLL.NewProc("libusb_get_device")
+	libusbGetActiveConfigProc   = libusbDLL.NewProc("libusb_get_active_config_descriptor")
+	libusbFreeConfigProc        = libusbDLL.NewProc("libusb_free_config_descriptor")
+	libusbAutoDetachProc        = libusbDLL.NewProc("libusb_set_auto_detach_kernel_driver")
 )
 
 type blackSharkUSBDevice struct {
-	ctx    uintptr
-	handle uintptr
+	mu        sync.RWMutex
+	ctx       uintptr
+	handle    uintptr
+	productID uint16
+	pipes     blackSharkUSBPipes
 }
 
 func scanBlackSharkUSBDevice() (string, error) {
-	dev, err := openBlackSharkUSBDevice()
+	return scanBlackSharkUSBDeviceForProduct(types.BlackSharkBRB02HIDProductID)
+}
+
+func scanBlackSharkUSBDeviceForProduct(productID uint16) (string, error) {
+	dev, err := openBlackSharkUSBDeviceForProduct(productID)
 	if err != nil {
 		return "", err
 	}
-	path := fmt.Sprintf("libusb:vid_%04x&pid_%04x", types.BlackSharkHIDVendorID, types.BlackSharkBRB02HIDProductID)
 	_ = dev.close()
-	return path, nil
+	return blackSharkUSBPath(productID), nil
 }
 
 func openBlackSharkUSBTransportDevice() (*flyDigiHIDDevice, error) {
-	usb, err := openBlackSharkUSBDevice()
+	return openBlackSharkUSBTransportDeviceForProduct(types.BlackSharkBRB02HIDProductID)
+}
+
+func openBlackSharkUSBTransportDeviceForProduct(productID uint16) (*flyDigiHIDDevice, error) {
+	usb, err := openBlackSharkUSBDeviceForProduct(productID)
 	if err != nil {
 		return nil, err
 	}
 	return &flyDigiHIDDevice{
 		usb:       usb,
-		path:      fmt.Sprintf("libusb:vid_%04x&pid_%04x", types.BlackSharkHIDVendorID, types.BlackSharkBRB02HIDProductID),
+		path:      blackSharkUSBPath(productID),
 		vendorID:  types.BlackSharkHIDVendorID,
-		productID: types.BlackSharkBRB02HIDProductID,
+		productID: productID,
 	}, nil
 }
 
+func blackSharkUSBPath(productID uint16) string {
+	return fmt.Sprintf("libusb:vid_%04x&pid_%04x", types.BlackSharkHIDVendorID, productID)
+}
+
 func openBlackSharkUSBDevice() (*blackSharkUSBDevice, error) {
+	return openBlackSharkUSBDeviceForProduct(types.BlackSharkBRB02HIDProductID)
+}
+
+func openBlackSharkUSBDeviceForProduct(productID uint16) (*blackSharkUSBDevice, error) {
+	brb03 := productID == types.BlackSharkBRB03HIDProductID
+	if !brb03 && productID != types.BlackSharkBRB02HIDProductID {
+		return nil, fmt.Errorf("unsupported BlackShark USB product 0x%04X", productID)
+	}
+	transfer := libusbBulkTransferProc
+	if brb03 {
+		transfer = libusbInterruptTransferProc
+	}
 	if err := loadBlackSharkLibUSB(libusbDLL,
 		libusbInitProc, libusbExitProc, libusbOpenProc, libusbCloseProc,
-		libusbClaimInterfaceProc, libusbReleaseInterfaceProc, libusbBulkTransferProc, libusbAutoDetachProc,
+		libusbClaimInterfaceProc, libusbReleaseInterfaceProc, transfer, libusbAutoDetachProc,
 	); err != nil {
 		return nil, err
+	}
+	if brb03 {
+		if err := loadBlackSharkLibUSB(libusbDLL, libusbGetDeviceProc, libusbGetActiveConfigProc, libusbFreeConfigProc); err != nil {
+			return nil, err
+		}
 	}
 	var ctx uintptr
 	if r, _, err := libusbInitProc.Call(uintptr(unsafe.Pointer(&ctx))); int32(r) != 0 {
@@ -593,18 +683,28 @@ func openBlackSharkUSBDevice() (*blackSharkUSBDevice, error) {
 	if ctx == 0 {
 		return nil, fmt.Errorf("libusb init returned nil context")
 	}
-	handle, _, _ := libusbOpenProc.Call(ctx, uintptr(types.BlackSharkHIDVendorID), uintptr(types.BlackSharkBRB02HIDProductID))
+	handle, _, _ := libusbOpenProc.Call(ctx, uintptr(types.BlackSharkHIDVendorID), uintptr(productID))
 	if handle == 0 {
 		libusbExitProc.Call(ctx)
-		return nil, fmt.Errorf("黑鲨 USB 设备未找到 (VID 0x%04X PID 0x%04X)", types.BlackSharkHIDVendorID, types.BlackSharkBRB02HIDProductID)
+		return nil, fmt.Errorf("黑鲨 USB 设备未找到 (VID 0x%04X PID 0x%04X)", types.BlackSharkHIDVendorID, productID)
+	}
+	pipes := blackSharkUSBPipes{number: blackSharkUSBInterface, in: blackSharkUSBInEndpoint, out: blackSharkUSBOutEndpoint}
+	if brb03 {
+		var err error
+		pipes, err = findBRB03USBPipes(handle)
+		if err != nil {
+			libusbCloseProc.Call(handle)
+			libusbExitProc.Call(ctx)
+			return nil, err
+		}
 	}
 	libusbAutoDetachProc.Call(handle, 1)
-	if r, _, _ := libusbClaimInterfaceProc.Call(handle, blackSharkUSBInterface); int32(r) != 0 {
+	if r, _, _ := libusbClaimInterfaceProc.Call(handle, uintptr(pipes.number)); int32(r) != 0 {
 		libusbCloseProc.Call(handle)
 		libusbExitProc.Call(ctx)
-		return nil, fmt.Errorf("libusb claim interface %d failed: %d", blackSharkUSBInterface, int32(r))
+		return nil, fmt.Errorf("libusb claim interface %d failed: %d", pipes.number, int32(r))
 	}
-	return &blackSharkUSBDevice{ctx: ctx, handle: handle}, nil
+	return &blackSharkUSBDevice{ctx: ctx, handle: handle, productID: productID, pipes: pipes}, nil
 }
 
 func loadBlackSharkLibUSB(dll *windows.LazyDLL, procs ...*windows.LazyProc) error {
@@ -623,8 +723,10 @@ func (d *blackSharkUSBDevice) close() error {
 	if d == nil {
 		return nil
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.handle != 0 {
-		libusbReleaseInterfaceProc.Call(d.handle, blackSharkUSBInterface)
+		libusbReleaseInterfaceProc.Call(d.handle, uintptr(d.pipes.number))
 		libusbCloseProc.Call(d.handle)
 		d.handle = 0
 	}
@@ -635,15 +737,51 @@ func (d *blackSharkUSBDevice) close() error {
 	return nil
 }
 
-func (d *blackSharkUSBDevice) transfer(endpoint byte, buf []byte, timeout uint32) error {
-	if d == nil || d.handle == 0 {
-		return fmt.Errorf("libusb device is not open")
+func (d *blackSharkUSBDevice) writeReport(buf []byte, timeout uint32) error {
+	if d != nil && d.productID == types.BlackSharkBRB03HIDProductID {
+		if len(buf) < 4 || buf[0] != deviceproto.BlackSharkMagic {
+			return fmt.Errorf("BRB03 USB report must start with A5")
+		}
+		timeout = min(timeout, 400)
 	}
+	_, err := d.transfer(false, buf, timeout)
+	return err
+}
+
+func (d *blackSharkUSBDevice) readReport(timeout uint32) ([]byte, error) {
+	buf := make([]byte, blackSharkHIDReportLen)
+	n, err := d.transfer(true, buf, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+func (d *blackSharkUSBDevice) transfer(read bool, buf []byte, timeout uint32) (int, error) {
 	if len(buf) != blackSharkHIDReportLen {
-		return fmt.Errorf("黑鲨 USB report length must be %d, got %d", blackSharkHIDReportLen, len(buf))
+		return 0, fmt.Errorf("黑鲨 USB report length must be %d, got %d", blackSharkHIDReportLen, len(buf))
 	}
+	if d == nil {
+		return 0, fmt.Errorf("libusb device is not open")
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.handle == 0 {
+		return 0, fmt.Errorf("libusb device is not open")
+	}
+	endpoint := d.pipes.out
+	if read {
+		endpoint = d.pipes.in
+	}
+	transfer := libusbBulkTransferProc
+	brb03 := d.productID == types.BlackSharkBRB03HIDProductID
+	if brb03 {
+		transfer = libusbInterruptTransferProc
+	}
+	// libusb interprets zero as an unbounded wait. Close must be able to wait for a transfer to finish.
+	timeout = max(timeout, 1)
 	var transferred int32
-	r, _, _ := libusbBulkTransferProc.Call(
+	r, _, _ := transfer.Call(
 		d.handle,
 		uintptr(endpoint),
 		uintptr(unsafe.Pointer(&buf[0])),
@@ -656,14 +794,21 @@ func (d *blackSharkUSBDevice) transfer(endpoint byte, buf []byte, timeout uint32
 		// 必须让 errors.Is(err, errFlyDigiHIDTimeout) 能认出它 —— 否则读循环会把每个空闲周期
 		// 都记成一次失败（日志刷屏 + 退避 + 连续 5 次就重连），从而错过设备的周期上报（0x06 约 2Hz）。
 		if int32(r) == libusbErrorTimeout {
-			return fmt.Errorf("%w (libusb endpoint 0x%02X)", errFlyDigiHIDTimeout, endpoint)
+			if !brb03 || !read || transferred == 0 {
+				return 0, fmt.Errorf("%w (libusb endpoint 0x%02X)", errFlyDigiHIDTimeout, endpoint)
+			}
+		} else {
+			return 0, fmt.Errorf("libusb transfer endpoint 0x%02X failed: %d", endpoint, int32(r))
 		}
-		return fmt.Errorf("libusb transfer endpoint 0x%02X failed: %d", endpoint, int32(r))
 	}
-	if transferred != int32(len(buf)) {
-		return fmt.Errorf("libusb short transfer endpoint 0x%02X: %d/%d", endpoint, transferred, len(buf))
+	return blackSharkUSBTransferLength(brb03 && read, endpoint, transferred, len(buf))
+}
+
+func blackSharkUSBTransferLength(allowShort bool, endpoint byte, transferred int32, size int) (int, error) {
+	if transferred < 0 || int(transferred) > size || (!allowShort && int(transferred) != size) {
+		return 0, fmt.Errorf("libusb incomplete transfer endpoint 0x%02X: %d/%d", endpoint, transferred, size)
 	}
-	return nil
+	return int(transferred), nil
 }
 
 // ── 以下自 blackshark_image_transport.go 并入（同 build tag，纯搬移）──

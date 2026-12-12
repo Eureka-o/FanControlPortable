@@ -43,10 +43,10 @@ func shouldProbeBlackSharkUSB(previousProfile types.DeviceProfile) bool {
 	return strings.TrimSpace(previousProfile.ID) == "" || isBlackSharkProfileID(previousProfile.ID)
 }
 
-func nativeBLEAutoConnectProfileFromScan(profile types.DeviceProfile, devices []map[string]string, failures map[string]time.Time, now time.Time) (types.DeviceProfile, bool) {
-	for _, device := range devices {
+func nativeBLEAutoConnectProfileFromScan(profile types.DeviceProfile, matches []types.BLEDeviceInfo, failures map[string]time.Time, now time.Time) (types.DeviceProfile, bool) {
+	for _, device := range matches {
 		candidate := profile
-		candidate.Connection.Endpoint = strings.TrimSpace(device["endpoint"])
+		candidate.Connection.Endpoint = device.Address
 		if candidate.Connection.Endpoint == "" {
 			continue
 		}
@@ -109,6 +109,9 @@ func (m *Manager) AutoConnectNativeProfilesContext(ctx context.Context, profiles
 	}
 	m.autoNativeMu.Lock()
 	defer m.autoNativeMu.Unlock()
+	if ctx.Err() != nil {
+		return false, nil
+	}
 
 	now := time.Now()
 	m.mutex.Lock()
@@ -139,18 +142,11 @@ func (m *Manager) AutoConnectNativeProfilesContext(ctx context.Context, profiles
 		now,
 	)
 
-	// Reconnecting a Black Shark cooler: probe its WinUSB path FIRST. The
-	// libusb open attempt costs milliseconds, while the BLE candidates burn a
-	// full 10s discovery scan each when the device is not advertising — long
-	// enough to trip the GUI's 10s Connect budget, which recycles the shared
-	// IPC pipe and kills any in-flight scan request. Non-blackshark reconnects
-	// and fresh installs keep the established candidate order below (the USB
-	// probe after the loop) so their arbitration is unchanged.
-	// previousProfile 为空 (启动首次重连) 时同样前置探测: 否则黑鲨 USB 用户每次
-	// 启动都要先等 10-20s 的 BLE 空扫描, 期间 GUI 手动连接会排队并超时。
+	// An idle Black Shark may never advertise. Try USB and paired addresses
+	// before waiting for the discovery window on startup or Black Shark reconnect.
 	blackSharkUSBProbed := shouldProbeBlackSharkUSB(previousProfile)
 	if blackSharkUSBProbed {
-		if success, info := m.ConnectBlackSharkPreferredNative(ctx); success {
+		if success, info := m.connectBlackSharkPreferredNative(ctx); success {
 			return true, info
 		}
 		if ctx.Err() != nil {
@@ -160,6 +156,8 @@ func (m *Manager) AutoConnectNativeProfilesContext(ctx context.Context, profiles
 
 	var hidProbed bool
 	var presentHIDProductIDs map[uint16]bool
+	var bleDiscoveryDone bool
+	var bleAdvertisements []types.BLEDeviceInfo
 	for _, profile := range candidates {
 		if ctx.Err() != nil {
 			return false, nil
@@ -187,7 +185,7 @@ func (m *Manager) AutoConnectNativeProfilesContext(ctx context.Context, profiles
 				return true, info
 			}
 		case types.DeviceTransportUSB:
-			if blackSharkUSBProbed && profile.ID == types.BlackSharkBRB02USBProfileID {
+			if blackSharkUSBProbed && profile.Transport == types.DeviceTransportUSB && isBlackSharkProfileID(profile.ID) {
 				continue
 			}
 			if success, info := m.connectNativeProfileContextIfDisconnected(ctx, profile); success {
@@ -197,14 +195,26 @@ func (m *Manager) AutoConnectNativeProfilesContext(ctx context.Context, profiles
 			key := nativeBLEAutoConnectCandidateKey(profile)
 			bleProfile := profile
 			if strings.TrimSpace(bleProfile.Connection.Endpoint) == "" {
-				devices, err := m.scanNativeBLEDevices(ctx, []types.DeviceProfile{profile})
-				if err != nil {
-					m.logWarn("BLE native scan failed for %s: %v", profile.ID, err)
+				if !bleDiscoveryDone {
+					bleDiscoveryDone = true
+					var err error
+					bleAdvertisements, err = m.scanNativeBLEAutoConnectCandidates(ctx, candidates)
+					if ctx.Err() != nil {
+						return false, nil
+					}
+					if err != nil {
+						m.logWarn("BLE native auto-connect scan failed: %v", err)
+					}
 				}
-				if len(devices) > 0 {
+				matches := deviceprofileexec.NormalizeAndMatchBLEDevices(bleAdvertisements, types.BLEScanParams{
+					OnlyMatched: true,
+					Profiles:    []types.DeviceProfile{profile},
+				})
+				if len(matches) > 0 {
 					var found bool
-					bleProfile, found = nativeBLEAutoConnectProfileFromScan(profile, devices, failures, now)
+					bleProfile, found = nativeBLEAutoConnectProfileFromScan(profile, matches, failures, now)
 					if !found {
+						// A cooling address does not invalidate discovery for its entire profile.
 						continue
 					}
 					key = nativeBLEAutoConnectCandidateKey(bleProfile)
@@ -232,19 +242,58 @@ func (m *Manager) AutoConnectNativeProfilesContext(ctx context.Context, profiles
 	return false, nil
 }
 
-// ConnectBlackSharkPreferredNative shares USB-first, paired-BLE-second arbitration
-// between automatic scanning and CoreApp reconnects.
-func (m *Manager) ConnectBlackSharkPreferredNative(ctx context.Context) (bool, map[string]string) {
+func (m *Manager) connectBlackSharkPreferredNative(ctx context.Context) (bool, map[string]string) {
+	for _, profile := range []types.DeviceProfile{types.BlackSharkBRB02USBProfile(), types.BlackSharkBRB03USBProfile()} {
+		if connected, info := m.connectNativeProfileContextIfDisconnected(ctx, profile); connected {
+			return true, info
+		}
+	}
+	for _, profile := range []types.DeviceProfile{types.BlackSharkBRB03Profile(), types.BlackSharkBRB02Profile()} {
+		if connected, info := m.connectPairedBlackSharkBLE(ctx, profile); connected {
+			return true, info
+		}
+	}
+	return false, nil
+}
+
+// ConnectKnownBlackSharkNative retries only the previously connected model.
+func (m *Manager) ConnectKnownBlackSharkNative(ctx context.Context, preferred types.DeviceProfile) (bool, map[string]string) {
+	return m.connectKnownBlackSharkNative(ctx, preferred, m.connectNativeProfileContextIfDisconnected, m.connectPairedBlackSharkBLE)
+}
+
+func (m *Manager) connectKnownBlackSharkNative(
+	ctx context.Context,
+	preferred types.DeviceProfile,
+	connect, connectPaired func(context.Context, types.DeviceProfile) (bool, map[string]string),
+) (bool, map[string]string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if connected, info := m.connectNativeProfileContextIfDisconnected(ctx, types.BlackSharkBRB02USBProfile()); connected {
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	usb, ble, ok := blackSharkNativeProfiles(preferred.ID)
+	if !ok {
+		return false, nil
+	}
+	if connected, info := connect(ctx, usb); connected {
 		return true, info
 	}
 	if ctx.Err() != nil {
 		return false, nil
 	}
-	return m.ConnectBlackSharkBLEDirect(ctx)
+	if preferred.ID == ble.ID && types.NormalizeDeviceTransport(preferred.Transport) == types.DeviceTransportBLE {
+		ble.Connection.Endpoint = strings.TrimSpace(preferred.Connection.Endpoint)
+	}
+	if ble.Connection.Endpoint == "" {
+		m.mutex.RLock()
+		ble.Connection.Endpoint = m.blackSharkBLEEndpoints[ble.ID]
+		m.mutex.RUnlock()
+	}
+	if ble.Connection.Endpoint == "" {
+		return connectPaired(ctx, ble)
+	}
+	return connect(ctx, ble)
 }
 
 func (m *Manager) connectNativeProfileContextIfDisconnected(ctx context.Context, profile types.DeviceProfile) (bool, map[string]string) {
@@ -259,6 +308,9 @@ func (m *Manager) connectNativeProfileContextIfDisconnected(ctx context.Context,
 	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return false, nil
+	}
 	if m.isConnected {
 		return true, m.connectedInfoLocked()
 	}
@@ -410,9 +462,11 @@ func nativeAutoConnectCandidates(profiles []types.DeviceProfile, preferred ...ty
 		}
 	}
 	add(&usbProfiles, types.BlackSharkBRB02USBProfile())
+	add(&usbProfiles, types.BlackSharkBRB03USBProfile())
 	add(&hidProfiles, types.LegacyRPMProfileForTransport(types.DeviceTransportHID))
 	add(&bleProfiles, types.FlyDigiBS1Profile())
 	add(&bleProfiles, types.BlackSharkBRB02Profile())
+	add(&bleProfiles, types.BlackSharkBRB03Profile())
 
 	// Keep the previous profile preferred only inside its transport group.
 	result := make([]types.DeviceProfile, 0, len(preferred)+len(profiles)+5)
@@ -461,28 +515,24 @@ func scanNativeHIDDevices(profiles []types.DeviceProfile) []map[string]string {
 }
 
 func scanNativeUSBDevices(profiles []types.DeviceProfile) []map[string]string {
-	matched := false
+	devices := make([]map[string]string, 0, 2)
+	seen := make(map[uint16]bool)
+	profiles = append(append([]types.DeviceProfile(nil), profiles...), types.BlackSharkBRB02USBProfile(), types.BlackSharkBRB03USBProfile())
 	for _, profile := range profiles {
 		profile = types.NormalizeDeviceProfile(profile, "")
-		if profile.Transport != types.DeviceTransportUSB || profile.ID != types.BlackSharkBRB02USBProfileID {
+		if profile.Transport != types.DeviceTransportUSB || !isBlackSharkProfileID(profile.ID) {
 			continue
 		}
-		matched = true
-		path, err := scanBlackSharkUSBDevice()
-		if err != nil {
-			return nil
+		product := blackSharkUSBProductID(profile.ID)
+		if seen[product] {
+			continue
 		}
-		return []map[string]string{nativeUSBDeviceInfo(profile, path)}
-	}
-	if !matched {
-		profile := types.BlackSharkBRB02USBProfile()
-		path, err := scanBlackSharkUSBDevice()
-		if err != nil {
-			return nil
+		seen[product] = true
+		if path, err := scanBlackSharkUSBDeviceForProduct(product); err == nil {
+			devices = append(devices, nativeUSBDeviceInfo(profile, path))
 		}
-		return []map[string]string{nativeUSBDeviceInfo(profile, path)}
 	}
-	return nil
+	return devices
 }
 
 func nativeUSBDeviceInfo(profile types.DeviceProfile, path string) map[string]string {
@@ -493,7 +543,7 @@ func nativeUSBDeviceInfo(profile types.DeviceProfile, path string) map[string]st
 		"transport":    types.DeviceTransportUSB,
 		"endpoint":     path,
 		"serial":       path,
-		"productId":    fmt.Sprintf("0x%04X", types.BlackSharkBRB02HIDProductID),
+		"productId":    fmt.Sprintf("0x%04X", blackSharkUSBProductID(profile.ID)),
 		"profileId":    profile.ID,
 	}
 }
@@ -503,11 +553,26 @@ func scanNativeBLEDevices(ctx context.Context, profiles []types.DeviceProfile) (
 }
 
 func (m *Manager) scanNativeBLEDevices(ctx context.Context, profiles []types.DeviceProfile) ([]map[string]string, error) {
+	return scanNativeBLEDevicesWithScanner(ctx, profiles, m.nativeBLEScanner())
+}
+
+func (m *Manager) nativeBLEScanner() deviceprofileexec.BLEScanner {
 	scanner := m.bleScanner
 	if scanner == nil {
 		scanner = deviceprofileexec.DefaultBLEScanner{}
 	}
-	return scanNativeBLEDevicesWithScanner(ctx, profiles, scanner)
+	return scanner
+}
+
+func (m *Manager) scanNativeBLEAutoConnectCandidates(ctx context.Context, candidates []types.DeviceProfile) ([]types.BLEDeviceInfo, error) {
+	profiles := make([]types.DeviceProfile, 0, len(candidates))
+	for _, profile := range candidates {
+		if profile.Transport == types.DeviceTransportBLE && strings.TrimSpace(profile.Connection.Endpoint) == "" {
+			profiles = append(profiles, profile)
+		}
+	}
+	// The first advertisement may belong to a lower-priority profile or a cooling endpoint.
+	return deviceprofileexec.ScanBLEDevicesWithScanner(ctx, m.nativeBLEScanner(), types.BLEScanParams{Profiles: profiles})
 }
 
 func scanNativeBLEDevicesWithScanner(ctx context.Context, profiles []types.DeviceProfile, scanner deviceprofileexec.BLEScanner) ([]map[string]string, error) {

@@ -329,17 +329,17 @@ func blackSharkProfileNotes() string {
 		"firmware version (0x01), config write (0x24)."
 }
 
-// IsBlackSharkDeviceProfileID 报告某个档案 ID 是不是黑鲨内置档案。
-//
-// 这是全仓库唯一的黑鲨档案判据，device 包的 `isBlackSharkProfileID` 直接转发到这里，
-// 所以新增/删除黑鲨档案只需改这一处。已退役的 HID 档案（BlackSharkFengShenProProfileID）
-// 不在其中。
+// IsBlackSharkDeviceProfileID 报告某个档案 ID 是否使用风神 Pro（BRB02）控制路径。
 func IsBlackSharkDeviceProfileID(profileID string) bool {
 	switch strings.TrimSpace(profileID) {
 	case BlackSharkBRB02ProfileID, BlackSharkBRB02USBProfileID:
 		return true
 	}
 	return false
+}
+
+func IsBlackSharkFamilyProfileID(profileID string) bool {
+	return IsBlackSharkDeviceProfileID(profileID) || IsBlackSharkBRB03ProfileID(profileID)
 }
 
 // BlackSharkGearCurveProfileID 生成黑鲨「四档散热模式」曲线方案的 ID。

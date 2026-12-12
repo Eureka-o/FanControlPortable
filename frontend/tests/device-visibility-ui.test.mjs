@@ -9,7 +9,7 @@ const control = readFileSync(new URL('../src/app/components/ControlPanel.tsx', i
 const advanced = readFileSync(new URL('../src/app/components/AdvancedDevicesPanel.tsx', import.meta.url), 'utf8');
 const editor = readFileSync(new URL('../src/app/components/devices/DeviceProfileEditorDialog.tsx', import.meta.url), 'utf8');
 const store = readFileSync(new URL('../src/app/store/app-store.ts', import.meta.url), 'utf8');
-const curve = readFileSync(new URL('../src/app/components/FanCurve.tsx', import.meta.url), 'utf8');
+const history = readFileSync(new URL('../src/app/components/FanCurveHistory.tsx', import.meta.url), 'utf8');
 const globalsCss = readFileSync(new URL('../src/app/globals.css', import.meta.url), 'utf8');
 const powerTrendChart = status.slice(status.indexOf('const PowerTrendChart'), status.indexOf('const MonitorInfoCard'));
 
@@ -52,11 +52,13 @@ test('uses a v3.0 bento two-card monitor-only dashboard without fan controls', (
   assert.match(status, /formatGpuPowerWatts\(temperature\?\.gpuPowerWatts, gpuReadState\)/);
   assert.match(status, /const PowerTrendChart = memo/);
   assert.match(status, /POWER_TREND_WINDOW_MS = 60 \* 1000/);
-  assert.match(powerTrendChart, /const recent = clipHistoryToRecentWindow\(points, POWER_TREND_WINDOW_MS\)/);
+  assert.match(status, /applyPowerSpoofToHistoryPoints\(clipHistoryToRecentWindow\(temperatureHistory, POWER_TREND_WINDOW_MS\), powerSpoofConfig\)/);
   assert.match(powerTrendChart, /const xFor = \(timestamp: number\)/);
   assert.match(powerTrendChart, /x: xFor\(point\.timestamp\)/);
   assert.doesNotMatch(powerTrendChart, /downsampleHistoryPoints/);
-  assert.match(status, /powerPoints=\{temperatureHistory\}/);
+  assert.equal([...status.matchAll(/powerPoints=\{recentPowerPoints\}/g)].length, 2);
+  assert.match(status, /hasHistoryCpuPower\(temperatureHistory, powerSpoofConfig, MIN_VALID_POWER_WATTS\)/);
+  assert.match(status, /cpuPowerFormatted !== '-- W'\s*\|\| cpuPowerInHistory/);
   assert.match(status, /powerSeries="cpu"/);
   assert.match(status, /powerSeries="gpu"/);
   assert.doesNotMatch(status, /className="monitor-info-body/);
@@ -101,9 +103,11 @@ test('merges the curve history into the monitor-only homepage and hides its dock
   assert.match(globalsCss, /data-monitor-only="true"/);
   assert.match(status, /\{showMonitoringLayout && \(/);
   assert.match(status, /\{!monitorOnlyActive && \(/);
-  assert.match(curve, /!historyOnly && 'px-1 pb-2'/);
-  assert.match(curve, /monitorOnlyActive \? 'md:grid-cols-4' : 'md:grid-cols-5'/);
-  assert.match(curve, /deviceStatus\.monitorOnly\.historyDescription/);
+  assert.match(status, /<MonitorOnlyHistory \/>/);
+  assert.doesNotMatch(status, /import\('\.\/FanCurve'\)/);
+  assert.match(history, /data-theme-section="curve-page" data-page-reveal="cards-delayed" className="relative space-y-4"/);
+  assert.match(history, /monitorOnlyActive \? 'md:grid-cols-4' : 'md:grid-cols-5'/);
+  assert.match(history, /deviceStatus\.monitorOnly\.historyDescription/);
 });
 
 test('does not filter device library or profile controls by compatibility state', () => {

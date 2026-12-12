@@ -2,6 +2,7 @@ package coreapp
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/Eureka-o/FanControlPortable/internal/curveprofiles"
@@ -228,7 +229,10 @@ func deviceFanCurveStateLooksDefaultForUnit(cfg types.AppConfig, state types.Dev
 	normalized := normalizeDeviceFanCurveStateForUnit(cfg, state, unit)
 	defaultState := normalizeDeviceFanCurveStateForUnit(cfg, defaultDeviceFanCurveStateForUnit(unit), unit)
 	manualGearDefault := state.ManualGearRPM == nil || manualGearRPMMapLooksDefaultForUnit(state.ManualGearRPM, unit)
-	return reflect.DeepEqual(normalized.FanCurve, defaultState.FanCurve) && manualGearDefault
+	return len(normalized.Profiles) == 1 &&
+		normalized.ActiveID == defaultState.ActiveID &&
+		reflect.DeepEqual(normalized.FanCurve, defaultState.FanCurve) &&
+		manualGearDefault
 }
 
 func deviceFanCurveStateCandidateKeysForProfile(profile types.DeviceProfile) []string {
@@ -284,6 +288,9 @@ func selectDeviceFanCurveStateForProfile(cfg types.AppConfig, profile types.Devi
 	}
 
 	transport := types.NormalizeDeviceTransport(profile.Transport)
+	if types.IsNativeDeviceTransport(transport) {
+		return types.DeviceFanCurveProfilesState{}, false
+	}
 	for key, state := range cfg.FanCurveProfilesByDevice {
 		if len(state.Profiles) == 0 || !strings.HasPrefix(strings.TrimSpace(key), transport+deviceCurveScopeSeparator) {
 			continue
@@ -293,6 +300,17 @@ func selectDeviceFanCurveStateForProfile(cfg types.AppConfig, profile types.Devi
 		}
 	}
 	return types.DeviceFanCurveProfilesState{}, false
+}
+
+func hasOtherDeviceFanCurveState(cfg types.AppConfig, profile types.DeviceProfile, currentKey string) bool {
+	candidates := deviceFanCurveStateCandidateKeysForProfile(profile)
+	for key, state := range cfg.FanCurveProfilesByDevice {
+		key = strings.TrimSpace(key)
+		if len(state.Profiles) > 0 && key != currentKey && !slices.Contains(candidates, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func storeDeviceFanCurveStateForKeyAndUnit(cfg *types.AppConfig, key string, source types.AppConfig, unit string) bool {
@@ -363,13 +381,16 @@ func loadDeviceFanCurveStateForProfile(cfg *types.AppConfig, profile types.Devic
 		cfg.FanCurveProfilesByDevice = map[string]types.DeviceFanCurveProfilesState{}
 	}
 
+	key := blackSharkHostSpeedCurveKey(baseKey, *cfg)
+	// Once another device owns scoped state, the root fields may be its active
+	// settings. Only installations with no unrelated state can use them for migration.
+	allowLegacyFallback := !types.IsNativeDeviceTransport(profile.Transport) || !hasOtherDeviceFanCurveState(*cfg, profile, key)
 	// 黑鲨主机侧调速：这一桶是**单方案**的主机曲线（默认 17 点），没有四档可迁移，
 	// 也不能走下面的「继承当前曲线」——那会把设备侧那 4 点方案搬进主机曲线集。
 	// 桶里已有就地用它（用户的编辑在），没有就播种通用 RPM 默认曲线。
-	if key := blackSharkHostSpeedCurveKey(baseKey, *cfg); key != baseKey {
-		return loadDeviceFanCurveStateForKey(cfg, key, unit, false)
+	if key != baseKey {
+		return loadDeviceFanCurveStateForKeyWithFallback(cfg, key, unit, false, allowLegacyFallback)
 	}
-	key := baseKey
 
 	// 黑鲨「四档 = 四个曲线方案」的一次性迁移必须在这里跑：
 	// 下面的 selectDeviceFanCurveStateForProfile 选到已有 state 时会提前 return，
@@ -377,15 +398,22 @@ func loadDeviceFanCurveStateForProfile(cfg *types.AppConfig, profile types.Devic
 	upgraded := upgradeBlackSharkGearProfiles(cfg, key, unit)
 
 	if state, ok := selectDeviceFanCurveStateForProfile(*cfg, profile, unit); ok {
+		if !allowLegacyFallback && state.ManualGearRPM == nil {
+			state.ManualGearRPM = types.CloneDefaultManualGearRPMForUnit(unit)
+		}
 		changed := applyDeviceFanCurveStateForUnit(cfg, state, unit)
 		changed = storeDeviceFanCurveStateForKeyAndUnit(cfg, key, *cfg, unit) || changed
 		// 迁移也改了配置 ⇒ 必须并进返回值，否则调用方不落盘（重启后又变回去）。
 		return changed || upgraded
 	}
-	return loadDeviceFanCurveStateForKey(cfg, key, unit, useCurrentIfMissing) || upgraded
+	return loadDeviceFanCurveStateForKeyWithFallback(cfg, key, unit, useCurrentIfMissing, allowLegacyFallback) || upgraded
 }
 
 func loadDeviceFanCurveStateForKey(cfg *types.AppConfig, key string, unit string, useCurrentIfMissing bool) bool {
+	return loadDeviceFanCurveStateForKeyWithFallback(cfg, key, unit, useCurrentIfMissing, true)
+}
+
+func loadDeviceFanCurveStateForKeyWithFallback(cfg *types.AppConfig, key string, unit string, useCurrentIfMissing, allowLegacyFallback bool) bool {
 	if cfg == nil {
 		return false
 	}
@@ -401,6 +429,9 @@ func loadDeviceFanCurveStateForKey(cfg *types.AppConfig, key string, unit string
 		if upgradeBlackSharkGearProfiles(cfg, key, unit) {
 			state = cfg.FanCurveProfilesByDevice[key]
 		}
+		if !allowLegacyFallback && state.ManualGearRPM == nil {
+			state.ManualGearRPM = types.CloneDefaultManualGearRPMForUnit(unit)
+		}
 		changed := applyDeviceFanCurveStateForUnit(cfg, state, unit)
 		changed = storeDeviceFanCurveStateForKeyAndUnit(cfg, key, *cfg, unit) || changed
 		return changed
@@ -412,9 +443,9 @@ func loadDeviceFanCurveStateForKey(cfg *types.AppConfig, key string, unit string
 	state, blackSharkSeeded := blackSharkDefaultFanCurveState(key)
 	if !blackSharkSeeded {
 		state = defaultDeviceFanCurveStateForUnit(unit)
-		if useCurrentIfMissing && (len(cfg.FanCurveProfiles) > 0 || len(cfg.FanCurve) > 0) {
+		if allowLegacyFallback && useCurrentIfMissing && (len(cfg.FanCurveProfiles) > 0 || len(cfg.FanCurve) > 0) {
 			state = captureDeviceFanCurveState(*cfg)
-		} else if manualGearRPMMapCompatibleWithUnit(cfg.ManualGearRPM, unit) && !manualGearRPMMapLooksDefaultForUnit(cfg.ManualGearRPM, unit) {
+		} else if allowLegacyFallback && manualGearRPMMapCompatibleWithUnit(cfg.ManualGearRPM, unit) && !manualGearRPMMapLooksDefaultForUnit(cfg.ManualGearRPM, unit) {
 			state.ManualGearRPM = cloneManualGearRPMMap(cfg.ManualGearRPM)
 		}
 	}

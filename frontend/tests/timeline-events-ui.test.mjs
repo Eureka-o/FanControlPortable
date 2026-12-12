@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-const curve = readFileSync(new URL('../src/app/components/FanCurve.tsx', import.meta.url), 'utf8');
+const curve = readFileSync(new URL('../src/app/components/FanCurveHistory.tsx', import.meta.url), 'utf8');
 // recharts 图表组件已拆进独立分包文件，图表内部实现断言读这份源码。
 const chart = readFileSync(new URL('../src/app/components/fan-curve-charts.tsx', import.meta.url), 'utf8');
 const store = readFileSync(new URL('../src/app/store/app-store.ts', import.meta.url), 'utf8');

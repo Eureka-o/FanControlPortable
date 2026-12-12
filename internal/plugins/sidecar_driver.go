@@ -9,6 +9,14 @@ import (
 	"github.com/Eureka-o/FanControlPortable/internal/driver"
 )
 
+const (
+	sidecarDriverConnectTimeout   = 10 * time.Second
+	sidecarDriverControlTimeout   = 1500 * time.Millisecond
+	sidecarDriverTelemetryTimeout = 2 * time.Second
+	sidecarDriverSettingsTimeout  = 2 * time.Second
+	sidecarDriverHealthTimeout    = time.Second
+)
+
 // SidecarDriverBridge adapts a SidecarRunner declaring a DriverManifestSpec into driver.DeviceDriver.
 type SidecarDriverBridge struct {
 	meta   driver.DriverMetadata
@@ -30,11 +38,17 @@ func (b *SidecarDriverBridge) invokeJSON(ctx context.Context, method string, req
 	if b == nil || b.runner == nil {
 		return fmt.Errorf("sidecar driver runner unavailable")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, b.operationTimeout(method))
+	defer cancel()
+
 	raw, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
-	out, err := b.runner.Invoke(ctx, method, raw)
+	out, err := b.runner.invokeDriverOperation(ctx, method, raw)
 	if err != nil {
 		return err
 	}
@@ -42,6 +56,29 @@ func (b *SidecarDriverBridge) invokeJSON(ctx context.Context, method string, req
 		return json.Unmarshal(out, resp)
 	}
 	return nil
+}
+
+func (b *SidecarDriverBridge) operationTimeout(method string) time.Duration {
+	switch method {
+	case "driver.connect":
+		return sidecarDriverConnectTimeout
+	case "driver.setTarget", "driver.disconnect":
+		return sidecarDriverControlTimeout
+	case "driver.keepalive":
+		timeout := time.Second
+		if b != nil && b.meta.KeepaliveInterval > 0 {
+			timeout = min(timeout, b.meta.KeepaliveInterval)
+		}
+		return timeout
+	case "driver.pollTelemetry":
+		return sidecarDriverTelemetryTimeout
+	case "driver.applySettings", "driver.onPowerEvent":
+		return sidecarDriverSettingsTimeout
+	case "driver.healthCheck":
+		return sidecarDriverHealthTimeout
+	default:
+		return sidecarDriverConnectTimeout
+	}
 }
 
 func (b *SidecarDriverBridge) Connect(ctx context.Context, target driver.DiscoveredEndpoint, settings map[string]any) (driver.ConnectResult, error) {

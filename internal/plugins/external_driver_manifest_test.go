@@ -143,3 +143,30 @@ func TestManifestV2ExternalSidecarDriverAndIsolation(t *testing.T) {
 		t.Fatal("sidecar with platform=any should be rejected")
 	}
 }
+
+func TestDeviceDriverManifestRejectsUnimplementedTransport(t *testing.T) {
+	for _, transport := range []string{"usb", "ble", "serial", "wifi", "sidecar"} {
+		t.Run(transport, func(t *testing.T) {
+			dir := t.TempDir()
+			manifest := `{
+  "id": "driver-demo",
+  "name": "Demo Cooler",
+  "version": "1.0.0",
+  "platform": "` + CurrentPlatform() + `",
+  "protocolVersion": 1,
+  "runtime": "lua-driver",
+  "entry": "driver.lua",
+  "driver": {"deviceFamily":"demo","transport":"` + transport + `","hardwareMatch":{"hid":[{"vid":"0x1234","pid":"0x5678"}]}}
+}`
+			if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "driver.lua"), []byte("return {}"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := InspectPluginDir(dir, CurrentPlatform(), "3.1.0"); err == nil {
+				t.Fatalf("transport %q should be rejected until its discovery path exists", transport)
+			}
+		})
+	}
+}

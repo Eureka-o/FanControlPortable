@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -44,12 +45,12 @@ type ManagedDeviceDriverInfo struct {
 
 // ActiveDeviceDriverView exposes the currently connected device driver's identity and settings schema.
 type ActiveDeviceDriverView struct {
-	Active          bool                  `json:"active"`
-	DriverID        string                `json:"driverId,omitempty"`
-	DisplayName     string                `json:"displayName,omitempty"`
-	FirmwareVersion string                `json:"firmwareVersion,omitempty"`
-	Endpoint        string                `json:"endpoint,omitempty"`
-	InstanceVersion uint64                `json:"instanceVersion,omitempty"`
+	Active             bool                  `json:"active"`
+	DriverID           string                `json:"driverId,omitempty"`
+	DisplayName        string                `json:"displayName,omitempty"`
+	FirmwareVersion    string                `json:"firmwareVersion,omitempty"`
+	Endpoint           string                `json:"endpoint,omitempty"`
+	InstanceVersion    uint64                `json:"instanceVersion,omitempty"`
 	ControlUnit        string                `json:"controlUnit,omitempty"`
 	TelemetryUnit      string                `json:"telemetryUnit,omitempty"`
 	MinActiveTarget    int                   `json:"minActiveTarget,omitempty"`
@@ -497,7 +498,7 @@ func (a *CoreApp) SaveDeviceDriverSettings(driverID, endpoint string, instanceVe
 	applied, applyErr := a.ApplyActivePluginDriverSettings(id, endpoint, instanceVersion, settings)
 	if applyErr != nil {
 		a.logError("保存设备驱动 %s 默认设置成功，但应用到当前活动设备失败: %v", id, applyErr)
-		return false, applyErr
+		return false, nil
 	}
 	return applied, nil
 }
@@ -706,7 +707,7 @@ func (a *CoreApp) ConnectDeviceDriver(ctx context.Context, driverID string) (boo
 		return false, fmt.Errorf("未检测到与驱动 %s 匹配的已连接硬件", id)
 	}
 	a.cancelReconnect()
-	selected := endpoints[0]
+	selected := a.preferredDeviceDriverEndpoint(id, endpoints)
 	a.arbiterOwnership().ClearEndpointCooldown(selected.ID)
 	generation, _ := a.connectDeviceDriverEndpoint(ctx, a.configManager.Get(), selected, true, false)
 	if generation == 0 {
@@ -715,6 +716,25 @@ func (a *CoreApp) ConnectDeviceDriver(ctx context.Context, driverID string) (boo
 	a.autoReconnectSuppressed.Store(false)
 	a.safeGo("connect-device-driver-monitoring", a.startTemperatureMonitoring)
 	return true, nil
+}
+
+func (a *CoreApp) preferredDeviceDriverEndpoint(driverID string, endpoints []driver.DiscoveredEndpoint) driver.DiscoveredEndpoint {
+	sort.Slice(endpoints, func(i, j int) bool {
+		return driver.NormalizeEndpointID(endpoints[i].ID) < driver.NormalizeEndpointID(endpoints[j].ID)
+	})
+
+	a.lastSuccessfulConnectionMu.Lock()
+	previous := a.lastSuccessfulConnection
+	if previous != nil && previous.pluginID == driverID {
+		for _, endpoint := range endpoints {
+			if driver.NormalizeEndpointID(endpoint.ID) == previous.pluginEndpointID {
+				a.lastSuccessfulConnectionMu.Unlock()
+				return endpoint
+			}
+		}
+	}
+	a.lastSuccessfulConnectionMu.Unlock()
+	return endpoints[0]
 }
 
 // onAnyHIDArrival handles any Windows HID interface arrival for built-in FlyDigi,

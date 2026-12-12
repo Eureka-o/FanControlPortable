@@ -281,10 +281,6 @@ namespace FanControl.TempBridge
         private const int InitRetryDelayMs = 2000;
         private const int ConsecutiveFailuresBeforeReinit = 5;
         private const int MaxReasonableTemperature = 150;
-        private const int MemoryTrimIntervalSeconds = 165;
-        private const int BatteryMemoryTrimIntervalSeconds = 360;
-        private const int StartupMemoryTrimDelaySeconds = 35;
-        private const int MemoryTrimDeferSeconds = 15;
         private const int IntelMsrRuntimeFailureThreshold = 3;
         private const int IntelMsrProbeRetryCooldownSeconds = 15;
         private const int IntelRaplProbeRetryCooldownSeconds = 30;
@@ -315,10 +311,8 @@ namespace FanControl.TempBridge
         private static int hardwareMonitorInitFailures;
         private static DateTime nextHardwareMonitorInitUtc = DateTime.MinValue;
         private static string lastHardwareMonitorError = string.Empty;
-        private static readonly DateTime startedUtc = DateTime.UtcNow;
-        private static DateTime lastMemoryTrimUtc = DateTime.MinValue;
-        private static DateTime memoryTrimDeferUntilUtc = DateTime.MinValue;
-        private static bool startupMemoryTrimmed = false;
+        private static readonly Stopwatch memoryTrimClock = Stopwatch.StartNew();
+        private static readonly MemoryTrimPolicy memoryTrimPolicy = new MemoryTrimPolicy(MemoryTrimPolicy.ReadProcessMemory);
         private static bool pendingGpuSleepMemoryTrim = false;
         private static bool lastCommandInteractive = false;
         private static bool lowPowerModeActive = false;
@@ -330,7 +324,6 @@ namespace FanControl.TempBridge
         private static HardwareProfile cachedHardwareProfile;
         private static int hardwareProfileSensorReconcileAttempted = 0;
         private static readonly GpuReadCoordinator gpuReadCoordinator = new GpuReadCoordinator();
-        private static readonly IntPtr TrimWorkingSetSentinel = new IntPtr(-1);
         private static IntelMsr intelMsrFallback;
         private static bool intelMsrProbeAttempted;
         private static string intelMsrDiagnostic = string.Empty;
@@ -376,9 +369,6 @@ namespace FanControl.TempBridge
             public uint BatteryLifeTime;
             public uint BatteryFullLifeTime;
         }
-
-        [DllImport("kernel32.dll")]
-        private static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr minimumWorkingSetSize, IntPtr maximumWorkingSetSize);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetProcessInformation(
@@ -459,6 +449,7 @@ namespace FanControl.TempBridge
             bool msrSelfTest = HasArg(args, "--self-test-msr");
             bool powerSelectionSelfTest = HasArg(args, "--self-test-power-selection");
             bool gpuActivitySelfTest = HasArg(args, "--self-test-gpu-activity");
+            bool gpuProbePolicySelfTest = HasArg(args, "--self-test-gpu-probe-policy");
             bool memoryTrimSelfTest = HasArg(args, "--self-test-memory-trim");
             bool jsonSelfTest = HasArg(args, "--self-test-json");
             bool diagnosticMode = ShouldRunDiagnosticMode(args);
@@ -483,7 +474,12 @@ namespace FanControl.TempBridge
                 if (gpuActivitySelfTest)
                 {
                     var gpuStatus = GpuActivityDetector.Detect();
-                    Console.WriteLine($"GPU activity self-test OK: hasDiscrete={gpuStatus.HasDiscreteGpu} active={gpuStatus.IsActive} detail={gpuStatus.Detail}");
+                    Console.WriteLine($"GPU activity self-test OK: hasDiscrete={gpuStatus.HasDiscreteGpu} active={gpuStatus.IsActive?.ToString() ?? "unknown"} detail={gpuStatus.Detail}");
+                    return;
+                }
+                if (gpuProbePolicySelfTest)
+                {
+                    GpuProbePolicySelfTest.Run();
                     return;
                 }
                 if (memoryTrimSelfTest)
@@ -519,7 +515,7 @@ namespace FanControl.TempBridge
             }
             catch (Exception ex)
             {
-                if (powerSelectionSelfTest || jsonSelfTest)
+                if (powerSelectionSelfTest || jsonSelfTest || gpuProbePolicySelfTest || memoryTrimSelfTest)
                 {
                     Console.Error.WriteLine(ex.Message);
                     Environment.ExitCode = 1;
@@ -1595,45 +1591,41 @@ namespace FanControl.TempBridge
 
         static void RunMemoryTrimSelfTest()
         {
-            DateTime t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-            bool compactGen2;
-            DateTime nextDefer;
+            const long mib = 1024 * 1024;
+            var sample = new MemoryTrimPolicy.MemorySnapshot(16 * mib, 64 * mib);
+            int reads = 0;
+            var policy = new MemoryTrimPolicy(() => { reads++; return sample; });
+            if (policy.ShouldTrim(34_999, false, false, false, false)
+                || !policy.ShouldTrim(35_000, false, false, false, false)
+                || !policy.ShouldTrim(35_000, true, false, true, false))
+                throw new InvalidOperationException("Memory trim must preserve startup and forced recovery");
 
-            if (EvaluateMemoryTrimDecision(t0.AddSeconds(StartupMemoryTrimDelaySeconds - 1), t0, DateTime.MinValue, DateTime.MinValue, false, false, false, false, out compactGen2, out nextDefer))
-                throw new InvalidOperationException("Memory trim must not run before StartupMemoryTrimDelaySeconds");
+            policy.RecordTrim(35_000);
+            if (policy.ShouldTrim(200_000, false, false, false, false)
+                || policy.ShouldTrim(229_999, false, false, false, false)
+                || reads != 2)
+                throw new InvalidOperationException("Stable memory must skip trim and avoid per-command sampling");
 
-            if (!EvaluateMemoryTrimDecision(t0.AddSeconds(StartupMemoryTrimDelaySeconds), t0, DateTime.MinValue, DateTime.MinValue, false, false, false, false, out compactGen2, out nextDefer) || !compactGen2)
-                throw new InvalidOperationException("Memory trim must compact Gen2 at startup delay");
+            sample = new MemoryTrimPolicy.MemorySnapshot(24 * mib, 64 * mib);
+            if (policy.ShouldTrim(230_000, false, false, true, false)
+                || policy.ShouldTrim(244_999, false, false, false, false)
+                || !policy.ShouldTrim(245_000, false, false, false, false))
+                throw new InvalidOperationException("Managed growth must wait until the busy deferral expires");
 
-            DateTime firstTrim = t0.AddSeconds(StartupMemoryTrimDelaySeconds);
-            DateTime periodicDue = firstTrim.AddSeconds(MemoryTrimIntervalSeconds);
-            if (EvaluateMemoryTrimDecision(periodicDue, t0, firstTrim, DateTime.MinValue, true, false, false, true, out compactGen2, out nextDefer))
-                throw new InvalidOperationException("Busy state must defer periodic memory trim");
-            if (nextDefer != periodicDue.AddSeconds(MemoryTrimDeferSeconds))
-                throw new InvalidOperationException($"Unexpected defer target: {nextDefer:O}");
+            policy.RecordTrim(245_000);
+            sample = new MemoryTrimPolicy.MemorySnapshot(24 * mib, 88 * mib);
+            if (policy.ShouldTrim(410_000, false, false, false, true)
+                || !policy.ShouldTrim(605_000, false, false, false, true))
+                throw new InvalidOperationException("Private memory growth must honor the low-power interval");
 
-            if (EvaluateMemoryTrimDecision(periodicDue.AddSeconds(5), t0, firstTrim, nextDefer, true, false, false, false, out compactGen2, out nextDefer))
-                throw new InvalidOperationException("Deferral window must hold before deadline");
+            policy.RecordTrim(605_000);
+            if (policy.ShouldTrim(606_000, false, true, true, false)
+                || !policy.ShouldTrim(621_000, false, true, false, false))
+                throw new InvalidOperationException("GPU sleep must trigger a trim once idle even without memory growth");
 
-            if (!EvaluateMemoryTrimDecision(nextDefer, t0, firstTrim, nextDefer, true, false, false, false, out compactGen2, out nextDefer) || !compactGen2 || nextDefer != DateTime.MinValue)
-                throw new InvalidOperationException("Memory trim must execute once deferral expires and idle resumes");
-
-            if (!EvaluateMemoryTrimDecision(firstTrim.AddSeconds(5), t0, firstTrim, DateTime.MinValue, true, true, false, false, out compactGen2, out nextDefer) || !compactGen2)
-                throw new InvalidOperationException("Pending discrete GPU sleep trim must run when idle");
-
-            if (EvaluateMemoryTrimDecision(firstTrim.AddSeconds(MemoryTrimIntervalSeconds), t0, firstTrim, DateTime.MinValue, true, false, false, false, out compactGen2, out nextDefer, true))
-                throw new InvalidOperationException("Low-power mode should extend periodic memory trim interval");
-
-            if (!EvaluateMemoryTrimDecision(firstTrim.AddSeconds(BatteryMemoryTrimIntervalSeconds), t0, firstTrim, DateTime.MinValue, true, false, false, false, out compactGen2, out nextDefer, true) || !compactGen2)
-                throw new InvalidOperationException("Low-power mode must run periodic memory trim once extended interval elapses");
-
-            if (!EvaluateMemoryTrimDecision(firstTrim, t0, firstTrim, DateTime.MinValue, true, false, true, true, out compactGen2, out nextDefer) || !compactGen2)
-                throw new InvalidOperationException("Forced trim must bypass schedule and busy guard");
-
-            var sw = Stopwatch.StartNew();
-            ExecuteMemoryTrim(true);
-            sw.Stop();
-            Console.WriteLine($"Memory trim self-test OK (liveTrimMs={sw.ElapsedMilliseconds})");
+            if (MemoryTrimPolicy.ReadProcessMemory().PrivateBytes.GetValueOrDefault() <= 0)
+                throw new InvalidOperationException("Private memory counter is unavailable");
+            Console.WriteLine("Memory trim self-test OK");
         }
 
         internal static bool IsGpuHardware(HardwareType hardwareType)
@@ -2108,108 +2100,28 @@ namespace FanControl.TempBridge
                 || Volatile.Read(ref hardwareMonitorReinitializeQueued) != 0;
         }
 
-        static bool EvaluateMemoryTrimDecision(
-            DateTime nowUtc,
-            DateTime started,
-            DateTime lastTrim,
-            DateTime deferUntil,
-            bool startupTrimmed,
-            bool pendingGpuSleepTrim,
-            bool force,
-            bool busy,
-            out bool compactGen2,
-            out DateTime nextDeferUntil,
-            bool lowPowerMode = false)
+        static void TrimWorkingSetIfIdle(bool force = false)
         {
             if (force)
-            {
-                compactGen2 = true;
-                nextDeferUntil = DateTime.MinValue;
-                return true;
-            }
-
-            bool startupDue = !startupTrimmed && (nowUtc - started).TotalSeconds >= StartupMemoryTrimDelaySeconds;
-            DateTime referenceUtc = lastTrim == DateTime.MinValue ? started : lastTrim;
-            int periodicIntervalSeconds = lowPowerMode ? BatteryMemoryTrimIntervalSeconds : MemoryTrimIntervalSeconds;
-            bool periodicDue = (nowUtc - referenceUtc).TotalSeconds >= periodicIntervalSeconds;
-
-            if (!startupDue && !pendingGpuSleepTrim && !periodicDue)
-            {
-                compactGen2 = false;
-                nextDeferUntil = DateTime.MinValue;
-                return false;
-            }
-
-            if (deferUntil != DateTime.MinValue && nowUtc < deferUntil)
-            {
-                compactGen2 = false;
-                nextDeferUntil = deferUntil;
-                return false;
-            }
-
-            if (busy)
-            {
-                compactGen2 = false;
-                nextDeferUntil = nowUtc.AddSeconds(MemoryTrimDeferSeconds);
-                return false;
-            }
-
-            compactGen2 = true;
-            nextDeferUntil = DateTime.MinValue;
-            return true;
-        }
-
-        static void TrimWorkingSetIfIdle(bool force = false, bool busy = false)
-        {
-            DateTime now = DateTime.UtcNow;
-            bool compactGen2;
-            DateTime nextDeferUntil;
-            if (!EvaluateMemoryTrimDecision(
-                now,
-                startedUtc,
-                lastMemoryTrimUtc,
-                memoryTrimDeferUntilUtc,
-                startupMemoryTrimmed,
-                pendingGpuSleepMemoryTrim,
-                force,
-                busy,
-                out compactGen2,
-                out nextDeferUntil,
-                lowPowerModeActive))
-            {
-                memoryTrimDeferUntilUtc = nextDeferUntil;
+                Monitor.Enter(lockObject);
+            else if (!Monitor.TryEnter(lockObject))
                 return;
-            }
-
-            startupMemoryTrimmed = true;
-            pendingGpuSleepMemoryTrim = false;
-            lastMemoryTrimUtc = now;
-            memoryTrimDeferUntilUtc = DateTime.MinValue;
-            ExecuteMemoryTrim(compactGen2);
-        }
-
-        static void ExecuteMemoryTrim(bool compactGen2)
-        {
             try
             {
-                if (compactGen2)
-                {
-                    System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                    GC.Collect(2, GCCollectionMode.Forced, true, true);
-                    GC.WaitForPendingFinalizers();
-                    GC.Collect(2, GCCollectionMode.Optimized, true, true);
-                }
-                else
-                {
-                    GC.Collect(0, GCCollectionMode.Optimized, true);
-                }
-                using (var currentProcess = Process.GetCurrentProcess())
-                {
-                    SetProcessWorkingSetSize(currentProcess.Handle, TrimWorkingSetSentinel, TrimWorkingSetSentinel);
-                }
+                if (!memoryTrimPolicy.ShouldTrim(memoryTrimClock.ElapsedMilliseconds,
+                    force, pendingGpuSleepMemoryTrim, !force && IsMemoryTrimBusy(), lowPowerModeActive))
+                    return;
+
+                MemoryTrimPolicy.TrimProcess();
+                memoryTrimPolicy.RecordTrim(memoryTrimClock.ElapsedMilliseconds);
+                pendingGpuSleepMemoryTrim = false;
             }
             catch
             {
+            }
+            finally
+            {
+                Monitor.Exit(lockObject);
             }
         }
 
@@ -2264,7 +2176,7 @@ namespace FanControl.TempBridge
                         running = false;
                         break;
                     }
-                    TrimWorkingSetIfIdle(false, IsMemoryTrimBusy());
+                    TrimWorkingSetIfIdle();
                 }
                 catch (Exception ex)
                 {

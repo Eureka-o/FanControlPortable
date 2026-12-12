@@ -33,21 +33,22 @@ type RequestType string
 
 const (
 	// 设备相关
-	ReqConnect                RequestType = "Connect"
-	ReqAutoScanDevices        RequestType = "AutoScanDevices"
-	ReqScanDeviceCandidates   RequestType = "ScanDeviceCandidates"
-	ReqConnectDeviceCandidate RequestType = "ConnectDeviceCandidate"
-	ReqConnectNativeDevice    RequestType = "ConnectNativeDevice"
-	ReqScanWiFiDevices        RequestType = "ScanWiFiDevices"
-	ReqControlWiFiScan        RequestType = "ControlWiFiScan"
-	ReqDisconnect             RequestType = "Disconnect"
-	ReqGetDeviceStatus        RequestType = "GetDeviceStatus"
-	ReqGetCurrentFanData      RequestType = "GetCurrentFanData"
-	ReqRefreshDeviceSettings  RequestType = "RefreshDeviceSettings"
-	ReqTransferDeviceImage    RequestType = "TransferDeviceImage"
-	ReqScanBLEDevices         RequestType = "ScanBLEDevices"
-	ReqProbeBLEGATT           RequestType = "ProbeBLEGATT"
-	ReqListSerialPorts        RequestType = "ListSerialPorts"
+	ReqConnect                 RequestType = "Connect"
+	ReqAutoScanDevices         RequestType = "AutoScanDevices"
+	ReqScanDeviceCandidates    RequestType = "ScanDeviceCandidates"
+	ReqConnectDeviceCandidate  RequestType = "ConnectDeviceCandidate"
+	ReqConnectNativeDevice     RequestType = "ConnectNativeDevice"
+	ReqScanWiFiDevices         RequestType = "ScanWiFiDevices"
+	ReqControlWiFiScan         RequestType = "ControlWiFiScan"
+	ReqDisconnect              RequestType = "Disconnect"
+	ReqGetDeviceStatus         RequestType = "GetDeviceStatus"
+	ReqGetCurrentFanData       RequestType = "GetCurrentFanData"
+	ReqRefreshDeviceSettings   RequestType = "RefreshDeviceSettings"
+	ReqTransferDeviceImage     RequestType = "TransferDeviceImage"
+	ReqScanBLEDevices          RequestType = "ScanBLEDevices"
+	ReqProbeBLEGATT            RequestType = "ProbeBLEGATT"
+	ReqListSerialPorts         RequestType = "ListSerialPorts"
+	ReqValidateLuaDriverSource RequestType = "ValidateLuaDriverSource"
 
 	// 配置相关
 	ReqGetConfig                  RequestType = "GetConfig"
@@ -1571,6 +1572,14 @@ type FinishPluginHotReloadParams struct {
 
 type DeviceDriverIDParams struct {
 	DriverID string `json:"driverId"`
+}
+
+// ValidateLuaDriverSourceParams carries already-read package content to Core.
+// The GUI never asks Core to open an arbitrary filesystem path.
+type ValidateLuaDriverSourceParams struct {
+	DriverID   string `json:"driverId"`
+	ScriptName string `json:"scriptName"`
+	Source     string `json:"source"`
 }
 
 type SetDeviceDriverEnabledParams struct {

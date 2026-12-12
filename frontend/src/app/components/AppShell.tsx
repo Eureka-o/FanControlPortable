@@ -58,6 +58,7 @@ import {
   getFanSpeedUnit,
   readTelemetryFanSpeed,
 } from "../lib/fan-speed";
+import { isBlackSharkBRB03Profile } from "../lib/blackshark-profile";
 import {
   Tooltip,
   TooltipContent,
@@ -391,7 +392,7 @@ function StatusBadges({
     config as any,
     runtimeDeviceProfile as any,
   );
-  const fanSpeed = telemetrySpeed.isSplitDomain
+  const fanSpeed = telemetrySpeed.isSplitDomain || isBlackSharkBRB03Profile(runtimeDeviceProfile?.id)
     ? telemetrySpeed.value
     : clampFanSpeedToRange(telemetrySpeed.value, fanSpeedRange);
   const fanSpeedLabel = fanSpeedUnitLabel(telemetrySpeed.unit);

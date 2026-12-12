@@ -48,9 +48,9 @@ func TestNativeBLEScanSelectsNonCoolingDiscoveredEndpoint(t *testing.T) {
 	second := profile
 	second.Connection.Endpoint = "AA:BB:CC:DD:EE:02"
 
-	selected, ok := nativeBLEAutoConnectProfileFromScan(profile, []map[string]string{
-		{"endpoint": first.Connection.Endpoint},
-		{"endpoint": second.Connection.Endpoint},
+	selected, ok := nativeBLEAutoConnectProfileFromScan(profile, []types.BLEDeviceInfo{
+		{Address: first.Connection.Endpoint},
+		{Address: second.Connection.Endpoint},
 	}, map[string]time.Time{nativeBLEAutoConnectCandidateKey(first): now}, now)
 	if !ok || selected.Connection.Endpoint != second.Connection.Endpoint {
 		t.Fatalf("selected endpoint = %q, ok=%v, want non-cooling %q", selected.Connection.Endpoint, ok, second.Connection.Endpoint)
@@ -149,6 +149,92 @@ func TestAutoConnectNativeBLEFailureDoesNotCoolOtherCandidate(t *testing.T) {
 	}
 	if !m.failedAutoBLEScans[nativeBLEAutoConnectCandidateKey(failed)].Equal(failedAt) {
 		t.Fatal("skipping a cooling-down candidate should not extend its cooldown")
+	}
+}
+
+func TestAutoConnectNativeBLEDiscoveryBatchesEligibleProfilesInPriorityOrder(t *testing.T) {
+	preferred := types.FlyDigiBS1Profile()
+	cooling := types.BlackSharkBRB02Profile()
+	lower := types.BlackSharkBRB03Profile()
+	unavailableAddress := preferred
+	unavailableAddress.Connection.Endpoint = "AA:00:00:00:00:01"
+	m := NewManager(nil)
+	m.activeProfile = preferred
+	now := time.Now()
+	m.failedAutoBLEScans = map[string]time.Time{
+		nativeBLEAutoConnectCandidateKey(unavailableAddress): now,
+		nativeBLEAutoConnectCandidateKey(cooling):            now,
+	}
+	scans := 0
+	m.bleScanner = deviceprofileexec.BLEScannerFunc(func(_ context.Context, params types.BLEScanParams) ([]types.BLEDeviceInfo, error) {
+		scans++
+		if params.OnlyMatched {
+			t.Fatal("automatic discovery can stop before the preferred device advertises")
+		}
+		var profileIDs []string
+		for _, profile := range params.Profiles {
+			profileIDs = append(profileIDs, profile.ID)
+		}
+		if want := []string{preferred.ID, lower.ID}; !reflect.DeepEqual(profileIDs, want) {
+			t.Fatalf("scanned profiles = %v, want %v", profileIDs, want)
+		}
+		return []types.BLEDeviceInfo{
+			{Address: "AA:00:00:00:00:03", Name: lower.Connection.BLENameFilter, RSSI: -5},
+			{Address: unavailableAddress.Connection.Endpoint, Name: preferred.Connection.BLENameFilter, RSSI: -10},
+			{Address: "AA:00:00:00:00:02", Name: preferred.Connection.BLENameFilter, RSSI: -40},
+		}, nil
+	})
+	m.bleConnector = deviceprofileexec.BLEConnectorFunc(func(_ context.Context, profile types.DeviceProfile) (deviceprofileexec.BLEClient, error) {
+		if profile.ID != preferred.ID || profile.Connection.Endpoint != "AA:00:00:00:00:02" {
+			t.Fatalf("connected profile = %q, endpoint = %q", profile.ID, profile.Connection.Endpoint)
+		}
+		return &managerFakeBLEClient{}, nil
+	})
+	t.Cleanup(m.DisconnectSilently)
+	if connected, _ := m.AutoConnectNativeProfiles(nil); !connected || scans != 1 {
+		t.Fatalf("connected = %v, scans = %d, want true and one shared scan", connected, scans)
+	}
+}
+
+func TestKnownBlackSharkRetryUsesOnlyMatchingUSBAndOriginalBLE(t *testing.T) {
+	for _, profiles := range []struct{ usb, ble types.DeviceProfile }{
+		{types.BlackSharkBRB02USBProfile(), types.BlackSharkBRB02Profile()},
+		{types.BlackSharkBRB03USBProfile(), types.BlackSharkBRB03Profile()},
+	} {
+		t.Run(profiles.ble.ID, func(t *testing.T) {
+			for _, previousTransport := range []string{types.DeviceTransportBLE, types.DeviceTransportUSB} {
+				t.Run(previousTransport, func(t *testing.T) {
+					const originalAddress = "AA:00:00:00:00:01"
+					m := NewManager(nil)
+					previous := profiles.ble
+					previous.Connection.Endpoint = originalAddress
+					if previousTransport == types.DeviceTransportUSB {
+						previous = profiles.usb
+						previous.Connection.Endpoint = "libusb:vid_e2b7&pid_7002"
+						m.blackSharkBLEEndpoints = map[string]string{profiles.ble.ID: originalAddress}
+					}
+					var attempts []string
+					connect := func(_ context.Context, profile types.DeviceProfile) (bool, map[string]string) {
+						attempts = append(attempts, profile.ID)
+						if profile.Transport == types.DeviceTransportUSB && profile.Connection.Endpoint != "" {
+							t.Fatalf("unexpected USB endpoint %q", profile.Connection.Endpoint)
+						}
+						if profile.Transport == types.DeviceTransportBLE && profile.Connection.Endpoint != originalAddress {
+							t.Fatalf("BLE endpoint = %q, want %s", profile.Connection.Endpoint, originalAddress)
+						}
+						return profile.Transport == types.DeviceTransportBLE, nil
+					}
+					paired := func(context.Context, types.DeviceProfile) (bool, map[string]string) {
+						t.Fatal("known address should skip the paired-address lookup")
+						return false, nil
+					}
+					ok, _ := m.connectKnownBlackSharkNative(context.Background(), previous, connect, paired)
+					if want := []string{profiles.usb.ID, profiles.ble.ID}; !ok || !reflect.DeepEqual(attempts, want) {
+						t.Fatalf("connected = %v, attempted = %v, want %v", ok, attempts, want)
+					}
+				})
+			}
+		})
 	}
 }
 

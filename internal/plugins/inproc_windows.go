@@ -30,6 +30,7 @@ type InprocRunner struct {
 	procOnFanData uintptr
 	procInvoke    uintptr
 	procShutdown  uintptr
+	invokeForTest func(method string, payload json.RawMessage) (json.RawMessage, error)
 }
 
 func NewInprocRunner(id, dllPath string) *InprocRunner {
@@ -146,7 +147,11 @@ func (r *InprocRunner) Invoke(method string, payload json.RawMessage) (json.RawM
 	r.mutex.Lock()
 	running := r.running
 	proc := r.procInvoke
+	invokeForTest := r.invokeForTest
 	r.mutex.Unlock()
+	if invokeForTest != nil {
+		return invokeForTest(method, payload)
+	}
 
 	if !running {
 		return nil, fmt.Errorf("进程内插件当前未运行")

@@ -56,6 +56,7 @@ type Manager struct {
 	connectionGen                     atomic.Uint64
 	lastAutoBLEScanAt                 time.Time // legacy config compatibility; no longer controls candidate cooldowns
 	failedAutoBLEScans                map[string]time.Time
+	blackSharkBLEEndpoints            map[string]string
 	blackSharkHostInfoFrame           atomic.Pointer[[]byte]
 	blackSharkHostInfoRefreshStop     chan struct{}
 
@@ -208,6 +209,10 @@ func (m *Manager) disconnectWithGeneration(notify bool, expected uint64) bool {
 		m.operationControl.cancelActive()
 		m.CancelPendingSpeedPush()
 		m.mutex.Lock()
+		if m.connectionGen.Load() != expected+1 {
+			m.mutex.Unlock()
+			return false
+		}
 	} else {
 		m.operationControl.cancelActive()
 		m.CancelPendingSpeedPush()
@@ -259,7 +264,7 @@ func (m *Manager) GetModelName() string {
 	defer m.mutex.RUnlock()
 	if m.deviceType == types.DeviceTransportHID || m.deviceType == types.DeviceTransportUSB {
 		if isBlackSharkProfileID(m.activeProfile.ID) {
-			return types.BlackSharkBRB02DisplayName
+			return m.activeProfile.DisplayName
 		}
 		return flyDigiHIDModelName(m.productID)
 	}
@@ -282,7 +287,12 @@ func (m *Manager) IsBS1() bool {
 }
 
 func (m *Manager) GetCurrentFanData() *types.FanData {
-	return m.currentFanData.Load()
+	data := m.currentFanData.Load()
+	if generation := m.link.brb03RXGeneration.Load(); generation != 0 &&
+		generation == m.connectionGen.Load() && data != nil && !m.brb03HeartbeatFresh() {
+		return nil
+	}
+	return data
 }
 
 func (m *Manager) SetPercentSpeed(percent int) bool {
@@ -328,6 +338,9 @@ func (m *Manager) SetTargetSpeed(value int, unit string) bool {
 		return written
 	}
 	if types.IsRPMSpeedUnit(unit) {
+		if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+			return m.setBRB03FixedSpeedLocked(0, value)
+		}
 		// 黑鲨不分传输：转速写入经 blackSharkFrameBackendLocked 选后端（BLE 优先、USB 兜底），
 		// BLE 与 USB 共用同一条主机侧调速实现；执行器侧的固定档位路径不经此处。
 		if isBlackSharkProfileID(m.activeProfile.ID) {
@@ -385,7 +398,12 @@ func (m *Manager) SetManualGear(gear, level string) bool {
 func (m *Manager) SetManualGearRPM(gear, level string, rpm int) bool {
 	m.mutex.RLock()
 	unit := types.NormalizeFanSpeedUnit(m.activeProfile.SpeedUnit)
+	brb03 := types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID)
 	m.mutex.RUnlock()
+	if brb03 {
+		index, ok := types.GearIndex(gear)
+		return ok && index < 3 && m.SetBlackSharkFixedSpeedForGear(index+1, rpm)
+	}
 	if m.GetDeviceType() == types.DeviceTransportHID || m.GetDeviceType() == types.DeviceTransportUSB {
 		m.mutex.RLock()
 		blackShark := isBlackSharkProfileID(m.activeProfile.ID)
@@ -527,9 +545,10 @@ func (m *Manager) QueryDeviceSettings() (types.DeviceSettings, error) {
 		source = m.deviceTransport
 	}
 	model := m.activeProfileDisplayNameLocked(wifiOnlyModelName)
+	brb03 := types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID)
 	m.mutex.RUnlock()
 
-	if source == types.DeviceTransportHID || source == types.DeviceTransportUSB {
+	if !brb03 && (source == types.DeviceTransportHID || source == types.DeviceTransportUSB) {
 		m.mutex.RLock()
 		blackShark := isBlackSharkProfileID(m.activeProfile.ID)
 		m.mutex.RUnlock()

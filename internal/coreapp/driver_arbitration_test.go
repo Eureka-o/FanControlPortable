@@ -2,7 +2,10 @@ package coreapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,18 +21,35 @@ import (
 type fakePluginDriver struct {
 	meta driver.DriverMetadata
 
-	mu             sync.Mutex
-	connected      bool
-	disconnected   bool
-	setCalls       []int
-	setUnit        string
-	keepaliveCalls []int
-	keepaliveUnits []string
-	keepaliveAt    []time.Time
-	keepaliveError error
-	powerEvents    []driver.PowerEventKind
-	appliedSetting map[string]any
-	pollRPM        atomic.Int32
+	mu                 sync.Mutex
+	connected          bool
+	disconnected       bool
+	setCalls           []int
+	setUnit            string
+	keepaliveCalls     []int
+	keepaliveUnits     []string
+	keepaliveAt        []time.Time
+	keepaliveError     error
+	applySettingsError error
+	powerEvents        []driver.PowerEventKind
+	appliedSetting     map[string]any
+	pollRPM            atomic.Int32
+	pollCalls          atomic.Int32
+}
+
+type blockingTelemetryDriver struct {
+	*fakePluginDriver
+	pollStarted    chan struct{}
+	pollCanceled   chan time.Time
+	pollStartOnce  sync.Once
+	pollCancelOnce sync.Once
+}
+
+func (f *blockingTelemetryDriver) PollTelemetry(ctx context.Context) (*driver.TelemetryFrame, error) {
+	f.pollStartOnce.Do(func() { close(f.pollStarted) })
+	<-ctx.Done()
+	f.pollCancelOnce.Do(func() { f.pollCanceled <- time.Now() })
+	return nil, ctx.Err()
 }
 
 func (f *fakePluginDriver) Meta() driver.DriverMetadata { return f.meta }
@@ -83,6 +103,7 @@ func (f *fakePluginDriver) SendKeepalive(_ context.Context, currentTarget int, u
 }
 
 func (f *fakePluginDriver) PollTelemetry(_ context.Context) (*driver.TelemetryFrame, error) {
+	f.pollCalls.Add(1)
 	return &driver.TelemetryFrame{
 		CurrentRPM:       int(f.pollRPM.Load()),
 		PhysicalRPMValid: true,
@@ -94,9 +115,9 @@ func (f *fakePluginDriver) PollTelemetry(_ context.Context) (*driver.TelemetryFr
 
 func (f *fakePluginDriver) ApplySettings(_ context.Context, settings map[string]any) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.appliedSetting = settings
-	f.mu.Unlock()
-	return nil
+	return f.applySettingsError
 }
 
 func (f *fakePluginDriver) OnPowerEvent(_ context.Context, ev driver.PowerEventKind) error {
@@ -230,6 +251,158 @@ func TestConnectPluginDriverRuntimeReadyKeepaliveAndPowerSealing(t *testing.T) {
 	}
 }
 
+func TestPluginTelemetryTimeoutLeavesTimeForKeepalive(t *testing.T) {
+	app := newTestCoreAppForArbitration(t)
+	base := &fakePluginDriver{meta: driver.DriverMetadata{
+		ID: "driver-poll-timeout", DisplayName: "Test", DeviceFamily: "test", Transport: "hid",
+		TransportPriority: driver.TransportPriorityHID, Role: driver.RolePrimaryCooler,
+		ControlUnit: driver.ControlUnitPercent1000, TelemetryUnit: driver.TelemetryUnitRPM,
+		HostControlsSpeed: true, SupportsZeroTarget: true,
+		KeepaliveInterval: 800 * time.Millisecond, TelemetryPoll: 80 * time.Millisecond,
+	}}
+	drv := &blockingTelemetryDriver{
+		fakePluginDriver: base,
+		pollStarted:      make(chan struct{}),
+		pollCanceled:     make(chan time.Time, 1),
+	}
+	ep := driver.DiscoveredEndpoint{
+		ID: "hid://poll-timeout", DeviceFamily: base.meta.DeviceFamily,
+		Transport: base.meta.Transport, Source: driver.EndpointSourceExternalPlugin,
+	}
+	if _, err := app.ConnectPluginDriver(context.Background(), drv, ep, nil, base.meta.ID, 1, false, false); err != nil {
+		t.Fatalf("ConnectPluginDriver failed: %v", err)
+	}
+	defer app.DisconnectPluginDriver(0, "test-cleanup")
+	if !app.setTargetSpeedWithMode(0, types.FanSpeedUnitPercent, false) {
+		t.Fatal("setTargetSpeedWithMode failed")
+	}
+	confirmed := app.arbiterWrite().ConfirmedTarget()
+	if !confirmed.Valid || confirmed.NextKeepaliveAt.IsZero() {
+		t.Fatalf("expected a confirmed keepalive deadline, got %+v", confirmed)
+	}
+
+	select {
+	case <-drv.pollStarted:
+	case <-time.After(time.Second):
+		t.Fatal("telemetry poll did not start")
+	}
+
+	var canceledAt time.Time
+	select {
+	case canceledAt = <-drv.pollCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked telemetry poll was not canceled")
+	}
+	if !canceledAt.Before(confirmed.NextKeepaliveAt) {
+		t.Fatalf("telemetry poll held the arbiter past keepalive deadline: canceled=%s deadline=%s", canceledAt, confirmed.NextKeepaliveAt)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		base.mu.Lock()
+		calls := append([]time.Time(nil), base.keepaliveAt...)
+		base.mu.Unlock()
+		if len(calls) > 0 {
+			if calls[0].After(confirmed.NextKeepaliveAt.Add(100 * time.Millisecond)) {
+				t.Fatalf("keepalive ran too late: at=%s deadline=%s", calls[0], confirmed.NextKeepaliveAt)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("keepalive was not dispatched after the telemetry timeout")
+}
+
+func TestConnectPluginDriverKeepsOwnershipOnLegacyLeaseRejection(t *testing.T) {
+	app := newTestCoreAppForArbitration(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/data" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"speed": 50, "targetSpeed": 50, "wifiTargetSpeed": 50,
+				"wifiControl": true, "controlMode": "wifi",
+			})
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/api/speed" {
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "controlMode": "wifi"})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	cfg := types.GetDefaultConfig(false)
+	cfg.FanControlDeviceIp = server.URL
+	cfg.WiFiCompatibilityEnabled = true
+	cfg.DeviceTransport = types.DeviceTransportWiFi
+	cfg.DeviceProfiles = []types.DeviceProfile{types.DefaultWiFiPercentProfile(server.URL)}
+	app.configManager.Set(cfg)
+	app.deviceManager.ConfigureProfile(types.DefaultWiFiPercentProfile(server.URL), server.URL)
+	if connected, _ := app.deviceManager.Connect(); !connected {
+		t.Fatal("connect legacy Wi-Fi device")
+	}
+	app.ensureArbiters()
+	legacyGeneration := app.activeConnectionGeneration()
+	app.arbiterWrite().SetGeneration(legacyGeneration)
+	lease, err := app.arbiterWrite().AcquireLease(legacyGeneration, "blackshark-image", driver.WireExclusiveLeaseScope(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	drv := &fakePluginDriver{meta: driver.DriverMetadata{
+		ID: "test.driver", DisplayName: "Test", DeviceFamily: "test", Transport: "hid",
+		TransportPriority: driver.TransportPriorityHID, Role: driver.RolePrimaryCooler,
+		ControlUnit: driver.ControlUnitRPM, TelemetryUnit: driver.TelemetryUnitRPM,
+	}}
+	endpoint := driver.DiscoveredEndpoint{ID: "hid://test", DriverID: drv.meta.ID, DeviceFamily: drv.meta.DeviceFamily,
+		Transport: "hid", Source: driver.EndpointSourceExternalPlugin}
+	if _, err := app.ConnectPluginDriver(context.Background(), drv, endpoint, nil, drv.meta.ID, 1, false, true); err == nil {
+		t.Fatal("expected plugin takeover to be rejected while the legacy wire is leased")
+	}
+	if active := app.arbiterOwnership().Active(); active != nil {
+		t.Fatalf("plugin takeover left ghost ownership session: %+v", active)
+	}
+	if !app.deviceManager.IsConnected() {
+		t.Fatal("legacy connection should remain active")
+	}
+	if !app.deviceManager.SetPercentSpeed(60) {
+		t.Fatal("legacy target write should still succeed after rejected plugin takeover")
+	}
+}
+
+func TestSaveDeviceDriverSettingsReportsSavedWhenLiveApplyFails(t *testing.T) {
+	app := newTestCoreAppForArbitration(t)
+	settingsErr := errors.New("device rejected settings")
+	drv := &fakePluginDriver{
+		meta: driver.DriverMetadata{
+			ID:            "driver-test",
+			DeviceFamily:  "test",
+			Transport:     "hid",
+			Role:          driver.RolePrimaryCooler,
+			ControlUnit:   driver.ControlUnitPercent,
+			TelemetryUnit: driver.TelemetryUnitNone,
+		},
+		applySettingsError: settingsErr,
+	}
+	endpoint := driver.DiscoveredEndpoint{ID: "hid://device", DriverID: "driver-test", DeviceFamily: "test", Transport: "hid"}
+	if _, err := app.ConnectPluginDriver(context.Background(), drv, endpoint, nil, "driver-test", 1, false, false); err != nil {
+		t.Fatal(err)
+	}
+	defer app.DisconnectPluginDriver(0, "test-cleanup")
+
+	applied, err := app.SaveDeviceDriverSettings("driver-test", endpoint.ID, 1, map[string]any{"mode": "quiet"})
+	if err != nil || applied {
+		t.Fatalf("SaveDeviceDriverSettings = (%v, %v), want saved defaults without live apply error", applied, err)
+	}
+	loaded, err := driver.LoadDriverSettings(app.pluginConfigDir(app.configManager.Get()), "driver-test", []driver.SettingField{{Key: "mode", Type: "string", Default: "balanced"}})
+	if err != nil || loaded["mode"] != "quiet" {
+		t.Fatalf("persisted settings = %#v, err=%v; want saved value after live apply failure", loaded, err)
+	}
+}
+
 func TestConnectPluginDriverBlockedByMonitorOnly(t *testing.T) {
 	app := newTestCoreAppForArbitration(t)
 	app.monitorOnly.Store(true)
@@ -299,4 +472,111 @@ func TestPluginAutomaticTargetAndFailedKeepaliveUseConfirmedWireUnit(t *testing.
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("keepalive did not retry")
+}
+
+func TestPluginKeepaliveWaitsForConfirmedTargetAndReschedulesLatestTarget(t *testing.T) {
+	app := newTestCoreAppForArbitration(t)
+	interval := 240 * time.Millisecond
+	d := &fakePluginDriver{meta: driver.DriverMetadata{
+		ID: "driver-test-no-telemetry", DisplayName: "Test", DeviceFamily: "test", Transport: "hid",
+		TransportPriority: driver.TransportPriorityHID, Role: driver.RolePrimaryCooler,
+		ControlUnit: driver.ControlUnitPercent, TelemetryUnit: driver.TelemetryUnitNone,
+		KeepaliveInterval: interval, TelemetryPoll: 10 * time.Millisecond,
+	}}
+	endpoint := driver.DiscoveredEndpoint{ID: "hid://no-telemetry", DeviceFamily: "test", Transport: "hid"}
+	if _, err := app.ConnectPluginDriver(context.Background(), d, endpoint, nil, d.meta.ID, 1, false, false); err != nil {
+		t.Fatal(err)
+	}
+	defer app.DisconnectPluginDriver(0, "test-cleanup")
+
+	// A driver declaring no telemetry must not start the poll loop.
+	time.Sleep(60 * time.Millisecond)
+	if calls := d.pollCalls.Load(); calls != 0 {
+		t.Fatalf("PollTelemetry called %d times for telemetryUnit=none", calls)
+	}
+	if confirmed := app.arbiterWrite().ConfirmedTarget(); confirmed.Valid {
+		t.Fatalf("connection without a target must not confirm one: %+v", confirmed)
+	}
+
+	if !app.setTargetSpeedWithMode(types.PercentToTicks(20), types.FanSpeedUnitPercent, false) {
+		t.Fatal("initial target write failed")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if !app.setTargetSpeedWithMode(types.PercentToTicks(65), types.FanSpeedUnitPercent, false) {
+		t.Fatal("updated target write failed")
+	}
+	confirmed := app.arbiterWrite().ConfirmedTarget()
+	if !confirmed.Valid || confirmed.Value != 65 {
+		t.Fatalf("latest target was not confirmed: %+v", confirmed)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		if len(d.keepaliveCalls) > 0 {
+			at, target := d.keepaliveAt[0], d.keepaliveCalls[0]
+			d.mu.Unlock()
+			if target != 65 {
+				t.Fatalf("keepalive used stale target %d, want 65", target)
+			}
+			if at.Before(confirmed.NextKeepaliveAt.Add(-20 * time.Millisecond)) {
+				t.Fatalf("keepalive used stale deadline: at=%s latestDeadline=%s", at, confirmed.NextKeepaliveAt)
+			}
+			return
+		}
+		d.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("keepalive was not sent for the confirmed target")
+}
+
+func TestPluginLeaseBlocksKeepaliveWithoutStarvingTelemetry(t *testing.T) {
+	app := newTestCoreAppForArbitration(t)
+	interval := 80 * time.Millisecond
+	d := &fakePluginDriver{meta: driver.DriverMetadata{
+		ID: "driver-lease-scope", DisplayName: "Test", DeviceFamily: "test", Transport: "hid",
+		TransportPriority: driver.TransportPriorityHID, Role: driver.RolePrimaryCooler,
+		ControlUnit: driver.ControlUnitPercent1000, TelemetryUnit: driver.TelemetryUnitRPM,
+		SupportsZeroTarget: true, KeepaliveInterval: interval, TelemetryPoll: 20 * time.Millisecond,
+	}}
+	endpoint := driver.DiscoveredEndpoint{ID: "hid://lease-scope", DeviceFamily: "test", Transport: "hid"}
+	if _, err := app.ConnectPluginDriver(context.Background(), d, endpoint, nil, d.meta.ID, 1, false, false); err != nil {
+		t.Fatal(err)
+	}
+	defer app.DisconnectPluginDriver(0, "test-cleanup")
+	if !app.setTargetSpeedWithMode(500, types.FanSpeedUnitPercent, false) {
+		t.Fatal("target write failed")
+	}
+
+	lease, err := app.arbiterWrite().AcquireLease(1, "test-telemetry-only", driver.LeaseScope{
+		AllowTelemetry: true, AllowKeepalive: false,
+	}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	time.Sleep(250 * time.Millisecond)
+	d.mu.Lock()
+	keepalivesDuringLease := len(d.keepaliveCalls)
+	d.mu.Unlock()
+	if keepalivesDuringLease != 0 {
+		t.Fatalf("keepalive retried while lease blocked it: %d calls", keepalivesDuringLease)
+	}
+	if calls := d.pollCalls.Load(); calls < 3 {
+		t.Fatalf("telemetry was starved by an expired keepalive deadline: %d polls", calls)
+	}
+
+	lease.Release()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		calls := len(d.keepaliveCalls)
+		d.mu.Unlock()
+		if calls > 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("keepalive did not resume after lease release")
 }

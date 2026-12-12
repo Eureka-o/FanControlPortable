@@ -392,6 +392,9 @@ func scoreBLEDevice(device types.BLEDeviceInfo, params types.BLEScanParams) type
 
 func scoreBLEDeviceForProfile(device types.BLEDeviceInfo, profile types.DeviceProfile) (int, []string, string, string) {
 	conn := profile.Connection
+	if types.IsBlackSharkBRB03ProfileID(profile.ID) && strings.TrimSpace(device.Name) != conn.BLENameFilter {
+		return 0, nil, "", ""
+	}
 	score, reasons := scoreBLEDeviceForFilters(
 		device,
 		conn.BLENameFilter,

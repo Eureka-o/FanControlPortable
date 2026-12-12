@@ -279,6 +279,59 @@ func TestControlWriteArbiterCoalesceCancelZeroTargetAndOutcomes(t *testing.T) {
 	}
 }
 
+func TestControlWriteArbiterGenerationNotificationsDoNotCrossSessions(t *testing.T) {
+	arb := NewControlWriteArbiter()
+	oldUpdates := arb.ConfirmedTargetUpdates()
+	arb.SetGeneration(1)
+	genOneUpdates := arb.ConfirmedTargetUpdates()
+	select {
+	case <-genOneUpdates:
+	default:
+	}
+	select {
+	case _, ok := <-oldUpdates:
+		if ok {
+			t.Fatal("old generation notification channel must be closed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("old generation notification channel was not closed")
+	}
+
+	arb.SetGeneration(2)
+	genTwoUpdates := arb.ConfirmedTargetUpdates()
+	select {
+	case <-genTwoUpdates:
+	default:
+	}
+	select {
+	case _, ok := <-genOneUpdates:
+		if ok {
+			t.Fatal("previous generation notification channel must be closed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("previous generation notification channel was not closed")
+	}
+
+	done := make(chan WriteResult, 1)
+	arb.Submit(WriteTask{
+		Priority:    PriorityManualOrSettings,
+		Generation:  2,
+		HasTarget:   true,
+		TargetValue: 400,
+		TargetUnit:  ControlUnitRPM,
+		Execute:     func(context.Context) (WriteOutcome, error) { return OutcomeWritten, nil },
+		OnDone:      func(r WriteResult) { done <- r },
+	})
+	if r := <-done; r.Outcome != OutcomeWritten {
+		t.Fatalf("target write failed: %+v", r)
+	}
+	select {
+	case <-genTwoUpdates:
+	case <-time.After(time.Second):
+		t.Fatal("current generation did not receive target confirmation")
+	}
+}
+
 func TestControlWriteArbiterPowerSealingSingleDeadlineAndNoDuplicateSend(t *testing.T) {
 	arb := NewControlWriteArbiter()
 	arb.SetGeneration(7)

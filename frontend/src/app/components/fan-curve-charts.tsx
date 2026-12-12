@@ -161,6 +161,7 @@ export const CurveEditorChart = memo(function CurveEditorChart({
   speedTicks,
   speedUnitSuffix,
   showCoupledCurve,
+  linear = false,
   learningActive = false,
   learningTargetTemp,
   learningComfortLow,
@@ -172,6 +173,7 @@ export const CurveEditorChart = memo(function CurveEditorChart({
   speedTicks: number[];
   speedUnitSuffix: string;
   showCoupledCurve: boolean;
+  linear?: boolean;
   learningActive?: boolean;
   learningTargetTemp?: number;
   learningComfortLow?: number;
@@ -264,8 +266,8 @@ export const CurveEditorChart = memo(function CurveEditorChart({
         {/* 纵轴从 0 起（与其它图表一致）；只是量程显示，不改数据。 */}
         <YAxis type="number" domain={[FAN_CURVE_AXIS_MIN_SPEED, speedMax]} ticks={speedTicks} tickLine={false} axisLine={CHART_AXIS_LINE} tick={CURVE_CHART_TICK_Y} label={{ value: yAxisLabel, angle: -90, position: 'insideLeft', fill: 'var(--chart-tick)', fontSize: 12 }} />
         <RechartsTooltip content={renderTooltipContent} />
-        <Area type="monotone" dataKey="rpm" stroke="none" fill="url(#curve-editor-area-grad)" baseValue={FAN_CURVE_AXIS_MIN_SPEED} tooltipType="none" isAnimationActive={false} />
-        <Line type="monotone" dataKey="rpm" stroke="var(--chart-primary)" strokeWidth={3} dot={customDot} activeDot={false} isAnimationActive={false} />
+        <Area type={linear ? 'linear' : 'monotone'} dataKey="rpm" stroke="none" fill="url(#curve-editor-area-grad)" baseValue={FAN_CURVE_AXIS_MIN_SPEED} tooltipType="none" isAnimationActive={false} />
+        <Line type={linear ? 'linear' : 'monotone'} dataKey="rpm" stroke="var(--chart-primary)" strokeWidth={3} dot={customDot} activeDot={false} isAnimationActive={false} />
         {showCoupledCurve && <Line type="monotone" dataKey="coupledRpm" stroke="#f59e0b" strokeWidth={2} strokeDasharray="5 4" dot={false} activeDot={false} isAnimationActive={false} />}
       </ComposedChart>
     </ResponsiveContainer>

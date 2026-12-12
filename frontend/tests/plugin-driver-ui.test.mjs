@@ -6,6 +6,7 @@ const controlPanel = readFileSync(new URL('../src/app/components/ControlPanel.ts
 const deviceStatus = readFileSync(new URL('../src/app/components/DeviceStatus.tsx', import.meta.url), 'utf8');
 const fanSpeedLib = readFileSync(new URL('../src/app/lib/fan-speed.ts', import.meta.url), 'utf8');
 const fanCurve = readFileSync(new URL('../src/app/components/FanCurve.tsx', import.meta.url), 'utf8');
+const fanCurveHistory = readFileSync(new URL('../src/app/components/FanCurveHistory.tsx', import.meta.url), 'utf8');
 const fanControlSection = readFileSync(new URL('../src/app/components/settings/FanControlSection.tsx', import.meta.url), 'utf8');
 const declarativeSettings = readFileSync(new URL('../src/app/components/settings/PluginDeclarativeSettings.tsx', import.meta.url), 'utf8');
 const pluginsSection = readFileSync(new URL('../src/app/components/settings/PluginsSection.tsx', import.meta.url), 'utf8');
@@ -103,8 +104,8 @@ test('Home page supports split-domain RPM/PWM display, startup floor hints, and 
   assert.match(appShell, /readTelemetryFanSpeed\(/);
   assert.match(fanControlSection, /driverStartupFloorHint/);
   assert.match(fanCurve, /fanCurve\.hints\.driverStartupFloor/);
-  assert.match(fanCurve, /historyFanSpeedRange/);
-  assert.match(fanCurve, /historyFanUnitSuffix/);
+  assert.match(fanCurveHistory, /historyFanSpeedRange/);
+  assert.match(fanCurveHistory, /historyFanUnitSuffix/);
   assert.match(advancedDevices, /connectDeviceDriver\(/);
   assert.match(advancedDevices, /if \(activeSubTab === 'discover'\)\s*\{\s*setDriverMarketRefreshNonce/);
   assert.match(marketplacePanel, /activeDeviceBusy/);

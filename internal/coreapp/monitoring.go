@@ -351,7 +351,7 @@ func (a *CoreApp) startTemperatureMonitoring() {
 
 	// 0x07 主机信息推送：节拍归 device 侧的推送循环（官方挂点也在"启动监控"这里）。
 	// 设 1 Hz 并立刻推一帧，免得 LCD 参数页要等到第一个 tick；同值会短路，重复启动安全。
-	if a.deviceManager != nil && a.deviceManager.IsBlackSharkProfileActive() {
+	if a.deviceManager != nil && (a.deviceManager.IsBlackSharkProfileActive() || a.deviceManager.IsBRB03Active()) {
 		if err := a.deviceManager.SetBlackSharkHostInfoRefreshInterval(
 			blackSharkSysInfoInterval, a.blackSharkHostInfoPushEntries); err != nil {
 			a.logError("启动 0x07 主机信息推送失败: %v", err)
@@ -858,7 +858,7 @@ func (a *CoreApp) startTemperatureMonitoring() {
 				// RampUpLimit 爬升，预测的提前量无法兑现，其 Boost 骤撤反而制造
 				// "目标冲高→回落"的摆动（摆动证据与数字见 docs/blackshark-design-notes.md）。
 				// 这里只关预测，学习、曲线插值与 RampLimit 保持原样。
-				blackSharkPredictionDisabled := a.deviceManager.IsBlackSharkActive()
+				blackSharkPredictionDisabled := a.deviceManager.IsBlackSharkActive() || a.deviceManager.IsBRB03Active()
 				decision := smartcontrol.EvaluateDecision(smartcontrol.DecisionInput{
 					ControlTemp:           controlTemp,
 					ControlSource:         temp.ControlSource,
@@ -940,8 +940,9 @@ func (a *CoreApp) startTemperatureMonitoring() {
 				// 强制下发、受控态首写（设备还没收过值）、设备侧跟随（主机不下发转速）
 				// 都不走去抖，同时把状态清零，避免旧方向残留到下一段受控态。
 				blackSharkHostDebounce := false
+				brb03DeviceCurve := a.deviceManager.IsBRB03Active() && a.autoControlActive()
 				switch {
-				case !a.deviceManager.IsBlackSharkActive() || !a.blackSharkHostControlsSpeed() || forceSend:
+				case brb03DeviceCurve, !a.deviceManager.IsBlackSharkActive() || !a.blackSharkHostControlsSpeed() || forceSend:
 					blackSharkHostDebounceSign, blackSharkHostDebounceStreak = 0, 0
 				default:
 					pushed := a.deviceManager.BlackSharkLastPushedTargetRPM()
@@ -952,13 +953,15 @@ func (a *CoreApp) startTemperatureMonitoring() {
 					}
 				}
 				noiseLeaseActive := a.noiseDiagnosticLeaseActive()
-				shouldWrite := targetValid && !noiseLeaseActive && !blackSharkHostDebounce && (forceSend || shouldSendTargetSpeedWithZero(targetRPM, prevTargetRPM, smartCfg.MinRPMChange, fanData, speedUnit, supportsZeroTarget))
+				shouldWrite := targetValid && !noiseLeaseActive && !brb03DeviceCurve && !blackSharkHostDebounce && (forceSend || shouldSendTargetSpeedWithZero(targetRPM, prevTargetRPM, smartCfg.MinRPMChange, fanData, speedUnit, supportsZeroTarget))
 				gateReason := "minimum-change"
 				switch {
 				case !targetValid:
 					gateReason = "no-target"
 				case noiseLeaseActive:
 					gateReason = "noise-diagnostic-active"
+				case brb03DeviceCurve:
+					gateReason = "device-curve-following"
 				case forceSend:
 					gateReason = "forced"
 				case blackSharkHostDebounce:
@@ -1036,13 +1039,13 @@ func (a *CoreApp) startTemperatureMonitoring() {
 				// 主机侧调速下每拍都真的写了转速、TargetRPM 就是新的 ⇒ 不需要这个显示补丁，给了反而与
 				// 设备层写的 TargetRPM 打架（"目标"一帧一个值）。
 				if a.autoControlActive() && targetRPM > 0 && types.IsRPMSpeedUnit(speedUnit) &&
-					a.deviceManager.IsBlackSharkActive() && !a.blackSharkHostControlsSpeed() {
+					(a.deviceManager.IsBlackSharkActive() && !a.blackSharkHostControlsSpeed() || a.deviceManager.IsBRB03Active()) {
 					a.deviceManager.SetBlackSharkCurveTargetDisplay(targetRPM, curveFollowingWorkModeLabel)
 				}
 
 				// 诊断（低频）：判定变化时记一条，用于排查黑鲨"目标在动却一直不写"。
 				// 只对黑鲨打，避免给其它设备增加日志噪声。
-				if gateReason != lastGateReason && a.deviceManager.IsBlackSharkActive() {
+				if gateReason != lastGateReason && (a.deviceManager.IsBlackSharkActive() || a.deviceManager.IsBRB03Active()) {
 					deviceTargetRPM := 0
 					deviceCurrentRPM := 0
 					if fanData != nil {

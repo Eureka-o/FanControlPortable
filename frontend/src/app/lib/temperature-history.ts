@@ -36,6 +36,22 @@ export const historyRetentionLimit = (hours: number) => (
   clampHistoryRetentionHours(hours) * Math.round((60 * 60 * 1000) / HISTORY_SAMPLE_INTERVAL_MS)
 );
 
+const findHistoryBoundary = (points: TemperatureHistoryPoint[], timestamp: number, afterEqual = false) => {
+  let low = 0;
+  let high = points.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    const time = points[mid].timestamp;
+    if (time < timestamp || (afterEqual && time === timestamp)) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+};
+
+export const getHistoryWindowIndices = (points: TemperatureHistoryPoint[], from: number, to: number) => (
+  [findHistoryBoundary(points, from), findHistoryBoundary(points, to, true)] as const
+);
+
 export const clipHistoryToRecentWindow = (
   points: TemperatureHistoryPoint[],
   windowMs = HOME_CHART_WINDOW_MS,
@@ -44,22 +60,20 @@ export const clipHistoryToRecentWindow = (
   const cutoff = points[points.length - 1].timestamp - windowMs;
   if (points[0].timestamp >= cutoff) return points;
 
-  let low = 0;
-  let high = points.length - 1;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (points[mid].timestamp < cutoff) low = mid + 1;
-    else high = mid;
-  }
-  return points.slice(low);
+  return points.slice(findHistoryBoundary(points, cutoff));
 };
 
-export const downsampleHistoryPoints = <T extends { timestamp: number }>(points: T[], maxPoints: number) => {
-  if (maxPoints <= 0 || points.length <= maxPoints) return points;
-  const stride = Math.ceil(points.length / maxPoints);
+export const downsampleHistoryPoints = <T extends { timestamp: number }>(
+  points: T[], maxPoints: number, start = 0, end = points.length,
+) => {
+  const length = end - start;
+  if (maxPoints <= 0 || length <= maxPoints) {
+    return start === 0 && end === points.length ? points : points.slice(start, end);
+  }
+  const stride = Math.ceil(length / maxPoints);
   const sampled: T[] = [];
-  for (let index = 0; index < points.length; index += stride) sampled.push(points[index]);
-  const last = points[points.length - 1];
+  for (let index = start; index < end; index += stride) sampled.push(points[index]);
+  const last = points[end - 1];
   if (sampled[sampled.length - 1] !== last) sampled.push(last);
   return sampled;
 };

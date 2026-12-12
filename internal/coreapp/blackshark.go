@@ -49,10 +49,28 @@ var blackSharkLocalOnlyRequests = map[ipc.RequestType]bool{
 }
 
 func (a *CoreApp) handleBlackSharkIPCRequest(req ipc.Request) (ipc.Response, bool) {
+	brb03 := a.deviceManager != nil && a.deviceManager.IsBRB03Active()
+	if brb03 {
+		switch req.Type {
+		case ipc.ReqGetBlackSharkInfo:
+			return a.dataResponse(a.deviceManager.BlackSharkInfo()), true
+		case ipc.ReqGetBlackSharkCurveTempRange:
+			return a.dataResponse(types.BlackSharkCurveTempRange{MinTempC: 0, MaxTempC: 110}), true
+		case ipc.ReqGetBlackSharkRgbCache:
+			return a.dataResponse(types.BlackSharkRgbLighting{}), true
+		case ipc.ReqGetBlackSharkRgbLighting:
+			return a.dataResponse(a.readBlackSharkRgbLighting()), true
+		case ipc.ReqSetBlackSharkOnOffVector, ipc.ReqSetBlackSharkLightingEnabled,
+			ipc.ReqGetBlackSharkRgbModeView, ipc.ReqSelectBlackSharkRgbMode, ipc.ReqSetBlackSharkRgbModeAll:
+			// Continue through the shared handlers. BRB03 bypasses the Pro snapshots.
+		default:
+			return a.errorResponse("风神标准版不支持此功能"), true
+		}
+	}
 	// 黑鲨命令与飞智共用同一个 HID 句柄，入口先按档案把非黑鲨设备挡在外面：
 	// 设备层那些方法只会静默返回零值，前端拿到后无法区分"设备不支持"与"写入失败"。
 	if !blackSharkLocalOnlyRequests[req.Type] {
-		if a.deviceManager == nil || !a.deviceManager.IsBlackSharkProfileActive() {
+		if a.deviceManager == nil || (!brb03 && !a.deviceManager.IsBlackSharkProfileActive()) {
 			return a.errorResponse("当前设备不是黑鲨 BRB02，无法执行该命令"), true
 		}
 	}
@@ -84,10 +102,12 @@ func (a *CoreApp) handleBlackSharkIPCRequest(req ipc.Request) (ipc.Response, boo
 			return a.errorResponse("解析参数失败: " + err.Error()), true
 		}
 		ok := a.deviceManager.SetBlackSharkLightingEnabled(params.Enabled)
-		a.afterBlackSharkSwitchWrite(ok, func(states *types.BlackSharkSwitchStates) {
-			states.LightingEnabled = params.Enabled
-			states.LightingKnown = true
-		})
+		if !brb03 {
+			a.afterBlackSharkSwitchWrite(ok, func(states *types.BlackSharkSwitchStates) {
+				states.LightingEnabled = params.Enabled
+				states.LightingKnown = true
+			})
+		}
 		return a.successResponse(ok), true
 
 	case ipc.ReqSetBlackSharkLcdScreenEnabled:
@@ -114,11 +134,13 @@ func (a *CoreApp) handleBlackSharkIPCRequest(req ipc.Request) (ipc.Response, boo
 		}
 		// 有读回：写 0x02 之后按 0x03 回读确认（见 device 层的 SetBlackSharkOnOffVector）。
 		ok := a.deviceManager.SetBlackSharkOnOffVector(params.SmartStartStop, params.PowerOnSelfStart)
-		a.afterBlackSharkSwitchWrite(ok, func(states *types.BlackSharkSwitchStates) {
-			states.SmartStartStop = params.SmartStartStop
-			states.PowerOnSelfStart = params.PowerOnSelfStart
-			states.OnOffVectorKnown = true
-		})
+		if !brb03 {
+			a.afterBlackSharkSwitchWrite(ok, func(states *types.BlackSharkSwitchStates) {
+				states.SmartStartStop = params.SmartStartStop
+				states.PowerOnSelfStart = params.PowerOnSelfStart
+				states.OnOffVectorKnown = true
+			})
+		}
 		return a.successResponse(ok), true
 
 	case ipc.ReqSetBlackSharkHostVariableSpeed:
@@ -283,7 +305,7 @@ func (a *CoreApp) handleBlackSharkIPCRequest(req ipc.Request) (ipc.Response, boo
 
 // syncBlackSharkTempSource 把本机「温度来源」同步给散热器的温控参照（0x22）。
 func (a *CoreApp) syncBlackSharkTempSource(cfg types.AppConfig) {
-	if a.deviceManager == nil || !a.deviceManager.IsBlackSharkActive() {
+	if a.deviceManager == nil || (!a.deviceManager.IsBRB03Active() && !a.deviceManager.IsBlackSharkActive()) {
 		return
 	}
 	var source uint8
@@ -302,7 +324,9 @@ func (a *CoreApp) syncBlackSharkTempSource(cfg types.AppConfig) {
 		a.logDebug("黑鲨温控参照同步失败（0x22=%d）", source)
 		return
 	}
-	a.rememberBlackSharkCoolingSource(source)
+	if !a.deviceManager.IsBRB03Active() {
+		a.rememberBlackSharkCoolingSource(source)
+	}
 	// 与监控循环那路共用同一个去重记录，避免两条路各写一次或互相打架。
 	a.blackSharkSourceWritten.Store(int32(source))
 	a.blackSharkSourceLastAt.Store(time.Now().UnixNano())
@@ -329,7 +353,7 @@ const (
 // max 只能由主机实现：设备只有两态（写 2/3 读回 1），而「把大值写进两个温度字段」会污染小屏
 // （0xC2 默认三项就是 id0/id1，官方帧也从没把两字段写相等）。唯一不污染显示的做法就是动态切参照源。
 func (a *CoreApp) syncBlackSharkCoolingSourceForMax(cfg types.AppConfig, cpuTemp, gpuTemp int) {
-	if a == nil || a.deviceManager == nil || !a.deviceManager.IsBlackSharkActive() {
+	if a == nil || a.deviceManager == nil || (!a.deviceManager.IsBRB03Active() && !a.deviceManager.IsBlackSharkActive()) {
 		return
 	}
 	if !a.autoControlActive() {
@@ -377,7 +401,9 @@ func (a *CoreApp) syncBlackSharkCoolingSourceForMax(cfg types.AppConfig, cpuTemp
 	}
 	a.blackSharkSourceWritten.Store(want)
 	a.blackSharkSourceLastAt.Store(time.Now().UnixNano())
-	a.rememberBlackSharkCoolingSource(uint8(want))
+	if !a.deviceManager.IsBRB03Active() {
+		a.rememberBlackSharkCoolingSource(uint8(want))
+	}
 	label := "CPU"
 	if want == 1 {
 		label = "GPU"
@@ -546,6 +572,9 @@ func (a *CoreApp) activeBlackSharkGear() int {
 // 判据一旦分叉就会出现"主机以为在写下发、设备以为在看曲线"的半套状态。
 func (a *CoreApp) blackSharkHostControlsSpeed() bool {
 	if a == nil || a.configManager == nil {
+		return false
+	}
+	if a.deviceManager != nil && a.deviceManager.IsBRB03Active() {
 		return false
 	}
 	// revision 缓存快照：只读顶层标量 BlackSharkHostVariableSpeed，
@@ -774,6 +803,9 @@ func (a *CoreApp) blackSharkDeviceCurvePoints(gear int) ([deviceproto.BlackShark
 		return out, false
 	}
 	curve := cfg.FanCurveProfiles[idx].Curve
+	if a.deviceManager != nil && a.deviceManager.IsBRB03Active() {
+		return brb03CurvePoints(curve)
+	}
 	if len(curve) != deviceproto.BlackSharkCurvePointCount {
 		a.logError("组装下发曲线失败：档位 %d 的方案有 %d 个点（需要 %d 个）",
 			gear, len(curve), deviceproto.BlackSharkCurvePointCount)
@@ -815,6 +847,13 @@ func (a *CoreApp) blackSharkDeviceCurvePoints(gear int) ([deviceproto.BlackShark
 func (a *CoreApp) applyBlackSharkGear(gear int) bool {
 	if a == nil || a.deviceManager == nil {
 		return false
+	}
+	if a.deviceManager.IsBRB03Active() {
+		if gear != deviceproto.BlackSharkGearCount || !a.autoControlActive() {
+			return false
+		}
+		points, ok := a.blackSharkDeviceCurvePoints(gear)
+		return ok && a.deviceManager.SetBlackSharkCoolingCurve(byte(gear), points)
 	}
 	if !types.IsBlackSharkDeviceProfileID(a.deviceManager.ActiveProfile().ID) {
 		return false // 不是黑鲨：一个字节都不发
@@ -920,7 +959,7 @@ func (a *CoreApp) reassertBlackSharkInverterGear(caller string) {
 	if a == nil || a.deviceManager == nil {
 		return
 	}
-	if !a.deviceManager.IsBlackSharkActive() || !a.autoControlActive() {
+	if (!a.deviceManager.IsBRB03Active() && !a.deviceManager.IsBlackSharkActive()) || !a.autoControlActive() {
 		return
 	}
 	gear := a.activeBlackSharkGear()
@@ -947,6 +986,9 @@ func (a *CoreApp) reassertBlackSharkInverterGear(caller string) {
 // upgradeBlackSharkGearProfiles 一次性迁移：黑鲨键下若还存着通用默认（只有一个「默认」方案），
 // 就地升级成四档 = 四个曲线方案。
 func upgradeBlackSharkGearProfiles(cfg *types.AppConfig, key, unit string) bool {
+	if isBRB03CurveScope(key) {
+		return false
+	}
 	if cfg == nil || !isBlackSharkCurveScopeKey(key) {
 		return false
 	}
@@ -1411,6 +1453,9 @@ func isBlackSharkCurveScopeKey(key string) bool {
 
 // blackSharkDefaultFanCurveState 为黑鲨构造「四档散热模式 = 四个默认曲线方案」的初始状态。
 func blackSharkDefaultFanCurveState(curveScopeKey string) (types.DeviceFanCurveProfilesState, bool) {
+	if isBRB03CurveScope(curveScopeKey) {
+		return brb03DefaultCurveState(), true
+	}
 	if !isBlackSharkCurveScopeKey(curveScopeKey) {
 		return types.DeviceFanCurveProfilesState{}, false
 	}
@@ -1478,7 +1523,16 @@ func (a *CoreApp) dispatchGearCurveWriteForCurveProfile(profileID string, _ []ty
 		return // 不是四档方案：不碰设备
 	}
 	a.safeGo("writeGearCurveForGear", func() {
-		if a.deviceManager == nil || !types.IsBlackSharkDeviceProfileID(a.deviceManager.ActiveProfile().ID) {
+		if a.deviceManager == nil {
+			return
+		}
+		if a.deviceManager.IsBRB03Active() {
+			if a.autoControlActive() && a.deviceManager.BlackSharkGearIsActive(gear) {
+				a.applyBlackSharkGear(gear)
+			}
+			return
+		}
+		if !types.IsBlackSharkDeviceProfileID(a.deviceManager.ActiveProfile().ID) {
 			return // 不是黑鲨：一个字节都不发
 		}
 		if !a.autoControlActive() {
@@ -1503,13 +1557,31 @@ func (a *CoreApp) dispatchGearCurveWriteForCurveProfile(profileID string, _ []ty
 	})
 }
 
+func canActivateBlackSharkCurveProfile(profileID string, gear int, automatic bool) bool {
+	if types.IsBlackSharkBRB03ProfileID(profileID) {
+		return automatic && gear == deviceproto.BlackSharkGearCount
+	}
+	return types.IsBlackSharkDeviceProfileID(profileID)
+}
+
 // activateDeviceGearForCurveProfile 把「切换曲线方案」翻译成「切换设备档位」：
 // 四档散热模式就是四个曲线方案，切方案即切档位（切档 = 写该档的 `0x24`）。
 func (a *CoreApp) activateDeviceGearForCurveProfile(gear int) {
 	if a == nil || a.deviceManager == nil {
 		return
 	}
-	if !types.IsBlackSharkDeviceProfileID(a.deviceManager.ActiveProfile().ID) {
+	if a.deviceManager.IsBRB03Active() {
+		if !canActivateBlackSharkCurveProfile(types.BlackSharkBRB03ProfileID, gear, a.autoControlActive()) {
+			return
+		}
+		if !a.applyBlackSharkGear(gear) {
+			a.logError("切换风神智享曲线失败：设备未能应用四点曲线")
+			return
+		}
+		a.logInfo("风神智享曲线已应用到设备")
+		return
+	}
+	if !canActivateBlackSharkCurveProfile(a.deviceManager.ActiveProfile().ID, gear, a.autoControlActive()) {
 		return // 不是黑鲨：一个字节都不发
 	}
 	if !a.applyBlackSharkGear(gear) {
@@ -1892,6 +1964,9 @@ func (a *CoreApp) blackSharkHostInfoPushEntries() []deviceproto.BlackSharkSystem
 	if a == nil || a.deviceManager == nil {
 		return nil
 	}
+	if a.deviceManager.IsBRB03Active() {
+		return a.brb03TemperatureEntries()
+	}
 	a.mutex.RLock()
 	temp := a.currentTemp
 	a.mutex.RUnlock()
@@ -1966,7 +2041,7 @@ const (
 
 	// blackSharkHostFxRetryInterval 是启动失败后多久再试一次：一次瞬时失败
 	// （比如默认音频设备正在切换）就会让功能永久不可用，重试间隔给恢复留窗口。
-	blackSharkHostFxRetryInterval = 20 * time.Second
+	blackSharkHostFxRetryInterval    = 20 * time.Second
 	blackSharkHostFxIdlePollInterval = 2 * time.Second
 
 	// blackSharkPressQueueSize 是键鼠事件队列长度：满了就丢，钩子线程绝不能阻塞；
@@ -2967,7 +3042,7 @@ func (a *CoreApp) ScreenPresetThumbnail(position int) (string, error) {
 	if position < 1 || position > len(presets) {
 		return "", fmt.Errorf("官方预设位置 %d 超出范围 1..%d", position, len(presets))
 	}
-	raw, err := screenimg.PresetPNG(presets[position-1].File)
+	raw, err := screenimg.PresetThumbnailPNG(presets[position-1].File)
 	if err != nil {
 		return "", err
 	}

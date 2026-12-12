@@ -266,6 +266,15 @@ jobs:
           FANCONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.build_version }}
         run: build.bat
 
+      - name: Test Go
+        env:
+          CGO_ENABLED: '0'
+        run: go test ./...
+
+      - name: Check frontend types
+        working-directory: frontend
+        run: npm run typecheck
+
       - name: Upload PR artifacts
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4

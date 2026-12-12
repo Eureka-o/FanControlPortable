@@ -95,7 +95,9 @@ func TestNativeAutoConnectCandidatesKeepUserNativeProfilesBeforeBuiltInFallbacks
 		userBLE.ID,
 		types.FlyDigiBS1ProfileID,
 		types.BlackSharkBRB02ProfileID,
+		types.BlackSharkBRB03ProfileID,
 		types.BlackSharkBRB02USBProfileID,
+		types.BlackSharkBRB03USBProfileID,
 		userHID.ID,
 		types.LegacyRPMProfileID,
 	}

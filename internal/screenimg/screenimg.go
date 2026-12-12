@@ -18,9 +18,14 @@ import (
 )
 
 const (
-	Width         = 428
-	Height        = 142
-	BytesPerPixel = 2
+	Width  = 428
+	Height = 142
+	// PresetThumbnailWidth / PresetThumbnailHeight are the compact preview
+	// dimensions used by the UI. They keep the native aspect ratio while
+	// avoiding a base64 copy of the upload source for every card.
+	PresetThumbnailWidth  = 320
+	PresetThumbnailHeight = 107
+	BytesPerPixel         = 2
 	// PayloadSize = 428 * 142 * 2；官方 .bin 素材恒为该长度。
 	PayloadSize = Width * Height * BytesPerPixel // 121552
 
@@ -403,6 +408,26 @@ func Presets() ([]Preset, error) {
 // PresetPNG 返回内嵌素材的原始 PNG 字节。
 func PresetPNG(file string) ([]byte, error) {
 	return presetFS.ReadFile(file)
+}
+
+// PresetThumbnailPNG returns a compact preview without changing the source
+// PNG used by PresetImage and the device CRC path.
+func PresetThumbnailPNG(file string) ([]byte, error) {
+	f, err := presetFS.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	img, err := png.Decode(f)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", file, err)
+	}
+	rgb, err := CoverToRGBWith(img, PresetThumbnailWidth, PresetThumbnailHeight, DefaultCrop())
+	if err != nil {
+		return nil, err
+	}
+	return PNGFromRGB(rgb, PresetThumbnailWidth, PresetThumbnailHeight)
 }
 
 // PresetImage 解码第 index 张（1..10）内置精选，并顺手给出它对应的设备字节与 CRC。

@@ -1,3 +1,5 @@
+import { isBlackSharkBRB03Profile } from './blackshark-profile.ts';
+
 export const FAN_SPEED_UNIT_PERCENT = 'percent';
 export const FAN_SPEED_UNIT_RPM = 'rpm';
 export const DEVICE_TRANSPORT_WIFI = 'wifi';
@@ -296,6 +298,11 @@ export function readCurrentFanSpeed(
   if ((config || runtimeProfile) && !isFanDataForConfiguredDevice(data as SpeedCarrier, config, runtimeProfile)) {
     return undefined;
   }
+  if (isBlackSharkBRB03Profile(runtimeProfile?.id)) {
+    return data.physicalRpmValid
+      ? sanitizeFanSpeed(data.physicalRpm ?? 0, FAN_SPEED_UNIT_RPM)
+      : undefined;
+  }
   return sanitizeFanSpeed(
     firstFiniteNumber(data.currentRpm, data.currentRPM, data.CurrentRPM, data.speed, data.fanSpeed),
     unit,
@@ -314,10 +321,11 @@ export function readTargetFanSpeed(
   }
   const curveTarget =
     typeof data.curveTargetRpm === 'number' && data.curveTargetRpm > 0 ? data.curveTargetRpm : undefined;
-  return sanitizeFanSpeed(
+  const target = sanitizeFanSpeed(
     firstFiniteNumber(curveTarget, data.targetRpm, data.targetRPM, data.TargetRPM, data.wifiTargetSpeed, data.targetSpeed),
     unit,
   );
+  return isBlackSharkBRB03Profile(runtimeProfile?.id) && target === 0 ? undefined : target;
 }
 
 export function fanSpeedUnitLabel(unit: FanSpeedUnit) {

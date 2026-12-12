@@ -156,6 +156,15 @@ func (e *BLEExecutor) Profile() types.DeviceProfile {
 	return e.profile
 }
 
+func (e *BLEExecutor) ConnectedAddress() string {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	if e.client == nil {
+		return ""
+	}
+	return e.lastAddress
+}
+
 func (e *BLEExecutor) SetConnectionLostCallback(callback func()) {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
@@ -204,6 +213,13 @@ func (e *BLEExecutor) Open(ctx context.Context) (*types.FanData, error) {
 		state := e.syntheticStateLocked(types.NewRPMSpeed(0))
 		e.lastState = cloneFanData(state)
 		return state, nil
+	}
+	if types.IsBlackSharkBRB03ProfileID(e.profile.ID) {
+		state, err := e.readBRB03HeartbeatLocked(ctx)
+		if err != nil {
+			e.invalidateClientLocked()
+		}
+		return state, err
 	}
 	if e.profile.ID == types.BlackSharkBRB02ProfileID {
 		return e.readBlackSharkStatusLocked(ctx)
@@ -622,7 +638,7 @@ func (e *BLEExecutor) observeWriteResultLocked(err error) {
 
 // shouldDetectWriteFailureStreak 报告是否需要为这个档案启用"连续写失败 ⇒ 判链路死"。
 func (e *BLEExecutor) shouldDetectWriteFailureStreak() bool {
-	return e.profile.ID == types.BlackSharkBRB02ProfileID
+	return e.profile.ID == types.BlackSharkBRB02ProfileID || types.IsBlackSharkBRB03ProfileID(e.profile.ID)
 }
 
 func (e *BLEExecutor) shouldReadSetResponse() bool {
@@ -728,7 +744,7 @@ func (e *BLEExecutor) ensureOpenLocked(ctx context.Context) error {
 	connectProfile := e.profile
 	cachedAddress := strings.TrimSpace(e.lastAddress)
 	if cachedAddress != "" && (e.profile.ID == types.FlyDigiBS1ProfileID ||
-		types.IsBlackSharkDeviceProfileID(e.profile.ID)) {
+		types.IsBlackSharkDeviceProfileID(e.profile.ID) || types.IsBlackSharkBRB03ProfileID(e.profile.ID)) {
 		connectProfile.Connection.Endpoint = cachedAddress
 	}
 	connect := func(profile types.DeviceProfile) (BLEClient, error) {
@@ -758,6 +774,8 @@ func (e *BLEExecutor) ensureOpenLocked(ctx context.Context) error {
 			notificationClient.SetBLENotificationCallback(e.handleBS1Notification)
 		case types.BlackSharkBRB02ProfileID:
 			notificationClient.SetBLENotificationCallback(e.handleBlackSharkNotification)
+		case types.BlackSharkBRB03ProfileID:
+			notificationClient.SetBLENotificationCallback(e.emitRawFrame)
 		}
 	}
 	e.startBS1HeartbeatLocked()
@@ -947,6 +965,12 @@ func (c DefaultBLEConnector) ConnectBLEDevice(ctx context.Context, profile types
 		_ = device.Disconnect()
 		return nil, err
 	}
+	if types.IsBlackSharkBRB03ProfileID(profile.ID) && strings.TrimSpace(profile.Connection.Endpoint) != "" {
+		if err := verifyBRB03GAPName(device, profile.Connection.BLENameFilter); err != nil {
+			_ = device.Disconnect()
+			return nil, err
+		}
+	}
 
 	client, err := discoverBLEClient(device, profile)
 	if err != nil {
@@ -978,6 +1002,14 @@ func (c DefaultBLEConnector) resolveAddress(ctx context.Context, profile types.D
 	})
 	if err != nil {
 		return bluetooth.Address{}, err
+	}
+	if types.IsBlackSharkBRB03ProfileID(profile.ID) {
+		for _, candidate := range devices {
+			if strings.TrimSpace(candidate.Name) == profile.Connection.BLENameFilter {
+				return parseBluetoothAddress(candidate.Address)
+			}
+		}
+		return bluetooth.Address{}, fmt.Errorf("no BLE advertisement with exact name %q", profile.Connection.BLENameFilter)
 	}
 	if len(devices) == 0 {
 		return bluetooth.Address{}, fmt.Errorf("no BLE device matched profile %q", profile.DisplayName)
@@ -1264,7 +1296,10 @@ func (c *realBLEClient) enqueueNotification(buf []byte) {
 		case <-c.notifications:
 		default:
 		}
-		c.notifications <- frame
+		select {
+		case c.notifications <- frame:
+		default:
+		}
 	}
 	c.notificationMutex.RLock()
 	callback := c.notificationCallback

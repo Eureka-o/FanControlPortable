@@ -190,6 +190,14 @@ func (a *CoreApp) SaveFanCurveProfile(params ipc.SaveFanCurveProfileParams) (typ
 	if err := cfgpkg.ValidateFanCurveForUnit(curve, unit); err != nil {
 		return types.FanCurveProfile{}, err
 	}
+	if isBRB03CurveScope(runtimeDeviceKey) {
+		if _, ok := brb03CurvePoints(curve); !ok {
+			return types.FanCurveProfile{}, fmt.Errorf("风神智享曲线需要 4 个点，温度在 0–110°C 内递增，转速在 1200–4000 RPM 内不下降")
+		}
+		if params.ID != types.BlackSharkGearCurveProfileID(4) {
+			return types.FanCurveProfile{}, fmt.Errorf("风神标准版只支持智享档曲线")
+		}
+	}
 
 	profileName := curveprofiles.NormalizeProfileName(params.Name, "新曲线")
 	profileID := strings.TrimSpace(params.ID)

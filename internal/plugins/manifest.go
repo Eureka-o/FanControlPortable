@@ -100,7 +100,7 @@ type HardwareMatchManifest struct {
 // DriverManifestSpec declares device-driver metadata inside plugin.json.
 type DriverManifestSpec struct {
 	DeviceFamily          string                `json:"deviceFamily"`
-	Transport             string                `json:"transport"` // hid | usb | ble | serial | wifi | sidecar
+	Transport             string                `json:"transport"` // hid
 	TransportPriority     int                   `json:"transportPriority,omitempty"`
 	ControlUnit           string                `json:"controlUnit,omitempty"`   // rpm | percent_1000 | percent | gear_only
 	TelemetryUnit         string                `json:"telemetryUnit,omitempty"` // rpm | percent | none
@@ -291,11 +291,11 @@ func IsValidPluginID(id string) bool {
 
 // Manifest describes an external plugin package stored under <install-dir>/plugins/<id>/plugin.json.
 type Manifest struct {
-	ID              string         `json:"id"`
-	Name            string         `json:"name"`
-	Version         string         `json:"version"`
-	Platform        string         `json:"platform"`
-	MinCoreVersion  string         `json:"minCoreVersion,omitempty"`
+	ID              string              `json:"id"`
+	Name            string              `json:"name"`
+	Version         string              `json:"version"`
+	Platform        string              `json:"platform"`
+	MinCoreVersion  string              `json:"minCoreVersion,omitempty"`
 	ProtocolVersion int                 `json:"protocolVersion"`
 	Runtime         string              `json:"runtime,omitempty"` // inproc-dll | sidecar | frontend-only | lua-driver
 	Role            string              `json:"role,omitempty"`    // primary-cooler | auxiliary-controller
@@ -577,6 +577,11 @@ func inspectExternalPluginDir(resolvedRoot, pluginDir, dirName, manifestPath, cu
 	if manifest.Driver != nil {
 		if strings.TrimSpace(manifest.Driver.DeviceFamily) == "" || strings.TrimSpace(manifest.Driver.Transport) == "" {
 			baseInfo.Reason = "设备驱动包必须声明 driver.deviceFamily 与 driver.transport"
+			return baseInfo, manifest
+		}
+		manifest.Driver.Transport = strings.ToLower(strings.TrimSpace(manifest.Driver.Transport))
+		if manifest.Driver.Transport != "hid" {
+			baseInfo.Reason = fmt.Sprintf("当前核心只支持 HID 设备驱动，不支持传输方式: %s", manifest.Driver.Transport)
 			return baseInfo, manifest
 		}
 		if manifest.Role == "" {

@@ -12,5 +12,8 @@ test('allows BlackShark BLE image transfer and warns before the slow path', () =
   assert.match(source, /bleSlowWarningDescription/);
   assert.match(source, /runImageTransfer\(\(\) => applyPreset/);
   assert.match(source, /runImageTransfer\(\(\) => applyCrop/);
+  assert.match(source, /IntersectionObserver/);
+  assert.match(source, /thumbRequestsRef/);
+  assert.doesNotMatch(source, /for \(const p of presets\)/);
   assert.match(zh, /"bleSlowWarningDescription"/);
 });

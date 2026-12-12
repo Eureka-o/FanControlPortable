@@ -1,4 +1,9 @@
-import { types } from '../../../wailsjs/go/models';
+import type { types } from '../../../wailsjs/go/models';
+import type { TemperatureHistoryPoint } from './temperature-history';
+
+type PowerSpoofConfig = Pick<types.AppConfig,
+  'cpuPowerSpoofPercent' | 'cpuPowerSpoofOffsetWatts' | 'gpuPowerSpoofPercent' | 'gpuPowerSpoofOffsetWatts'
+>;
 
 function spoofPower(value: number | undefined, percent: number, offset: number) {
   if (!Number.isFinite(value) || Number(value) <= 0) return value;
@@ -12,10 +17,9 @@ function spoofPowerSensors(sensors: types.PowerSensor[] | undefined, percent: nu
     : sensors;
 }
 
-function powerSpoofPair(config: types.AppConfig, kind: 'cpu' | 'gpu') {
-  const source = config as any;
-  const percentValue = kind === 'cpu' ? source.cpuPowerSpoofPercent : source.gpuPowerSpoofPercent;
-  const offsetValue = kind === 'cpu' ? source.cpuPowerSpoofOffsetWatts : source.gpuPowerSpoofOffsetWatts;
+function powerSpoofPair(config: PowerSpoofConfig | undefined, kind: 'cpu' | 'gpu') {
+  const percentValue = kind === 'cpu' ? config?.cpuPowerSpoofPercent : config?.gpuPowerSpoofPercent;
+  const offsetValue = kind === 'cpu' ? config?.cpuPowerSpoofOffsetWatts : config?.gpuPowerSpoofOffsetWatts;
   return {
     percent: Number.isFinite(Number(percentValue)) ? Number(percentValue) : 100,
     offset: Number.isFinite(Number(offsetValue)) ? Number(offsetValue) : 0,
@@ -26,7 +30,7 @@ export function applyPowerSpoofToTemperature(
   temperature: types.TemperatureData | null,
   config: types.AppConfig,
 ) {
-  if (!temperature || !(config as any).powerSpoofEnabled) return temperature;
+  if (!temperature || !config.powerSpoofEnabled) return temperature;
   const cpu = powerSpoofPair(config, 'cpu');
   const gpu = powerSpoofPair(config, 'gpu');
   return {
@@ -45,10 +49,10 @@ export function applyPowerSpoofToTemperature(
 }
 
 export function applyPowerSpoofToHistoryPoints(
-  points: types.TemperatureHistoryPoint[],
-  config: types.AppConfig,
+  points: TemperatureHistoryPoint[],
+  config: PowerSpoofConfig | undefined,
 ) {
-  if (!(config as any).powerSpoofEnabled) return points;
+  if (!config) return points;
   const cpu = powerSpoofPair(config, 'cpu');
   const gpu = powerSpoofPair(config, 'gpu');
   return points.map((point) => ({
@@ -56,4 +60,18 @@ export function applyPowerSpoofToHistoryPoints(
     cpuPowerWatts: spoofPower(point.cpuPowerWatts, cpu.percent, cpu.offset),
     gpuPowerWatts: spoofPower(point.gpuPowerWatts, gpu.percent, gpu.offset),
   }));
+}
+
+export function hasHistoryCpuPower(
+  points: TemperatureHistoryPoint[],
+  config: PowerSpoofConfig | undefined,
+  minimumWatts: number,
+) {
+  const cpu = powerSpoofPair(config, 'cpu');
+  for (let index = points.length - 1; index >= 0; index--) {
+    const raw = points[index].cpuPowerWatts;
+    const power = config ? spoofPower(raw, cpu.percent, cpu.offset) : raw;
+    if (Number(power || 0) >= minimumWatts) return true;
+  }
+  return false;
 }

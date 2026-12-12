@@ -6,14 +6,14 @@ import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { types } from '../../../../wailsjs/go/models';
 import { useLocale } from '../../lib/i18n';
+import { applyPowerSpoofToTemperature } from '../../lib/power-spoof';
 import { apiService } from '../../services/api';
-import { useAppStore } from '../../store/app-store';
+import { selectTemperature, useAppStore } from '../../store/app-store';
 import { Button, Select } from '../ui';
 import { SelectionField } from './SettingLayout';
 
 interface TemperatureBaselineSectionProps {
   config: types.AppConfig;
-  temperature: types.TemperatureData | null;
   loadingStates: Record<string, boolean>;
   isActive?: boolean;
   onTempSourceChange: (source: string) => void | Promise<void>;
@@ -71,7 +71,6 @@ function translateControlSource(
 
 export default function TemperatureBaselineSection({
   config,
-  temperature,
   loadingStates,
   isActive = true,
   onTempSourceChange,
@@ -82,6 +81,11 @@ export default function TemperatureBaselineSection({
 }: TemperatureBaselineSectionProps) {
   const { t } = useTranslation();
   const { locale } = useLocale();
+  const rawTemperature = useAppStore(selectTemperature);
+  const temperature = useMemo(
+    () => applyPowerSpoofToTemperature(rawTemperature, config),
+    [config, rawTemperature],
+  );
 
   const currentTempSource = normalizeTemperatureSource((((config as any).tempSource as string) || 'max'));
   const configuredGpuReadMode = ((config as any).gpuReadMode as string) || (((config as any).gpuLowPowerProtection === false) ? 'always' : 'auto');

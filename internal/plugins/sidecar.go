@@ -22,6 +22,8 @@ const (
 	defaultHandshakeTimeout = 3 * time.Second
 	defaultInvokeTimeout    = 10 * time.Second
 	defaultSuspendGrace     = 2 * time.Second
+	hostEventQueueSize      = 32
+	hostEventWriteTimeout   = 250 * time.Millisecond
 	defaultHeartbeatPeriod  = 30 * time.Second
 	maxSidecarLineBytes     = 1 << 20
 	maxSidecarLogLines      = 100
@@ -49,6 +51,11 @@ type sidecarEnvelope struct {
 	OK              bool            `json:"ok,omitempty"`
 	Error           string          `json:"error,omitempty"`
 	Payload         json.RawMessage `json:"payload,omitempty"`
+}
+
+type sidecarHostEvent struct {
+	generation uint64
+	envelope   sidecarEnvelope
 }
 
 // SidecarOptions configures a managed out-of-process plugin instance.
@@ -83,12 +90,14 @@ type SidecarRunner struct {
 	lastError      string
 	capabilities   []string
 
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	writeMu sync.Mutex
-	job     *jobObjectHandle
-	runStop chan struct{}
-	loopDone chan struct{}
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	writeMu       sync.Mutex
+	job           *jobObjectHandle
+	runStop       chan struct{}
+	loopDone      chan struct{}
+	hostEvents    chan sidecarHostEvent
+	fanDataEvents chan sidecarHostEvent
 
 	pendingMu sync.Mutex
 	pending   map[string]chan sidecarEnvelope
@@ -169,6 +178,8 @@ func (r *SidecarRunner) Stop() error {
 	r.job = nil
 	r.runStop = nil
 	r.loopDone = nil
+	r.hostEvents = nil
+	r.fanDataEvents = nil
 	r.mutex.Unlock()
 
 	if runStop != nil {
@@ -210,7 +221,7 @@ func (r *SidecarRunner) Suspend(grace time.Duration) error {
 
 	if wasRunning {
 		ctx, cancel := context.WithTimeout(context.Background(), grace)
-		_, _ = r.invokeInternal(ctx, "prepare-suspend", json.RawMessage(`{}`), true)
+		_, _ = r.invokeInternal(ctx, "prepare-suspend", json.RawMessage(`{}`), true, false)
 		cancel()
 	}
 
@@ -224,6 +235,8 @@ func (r *SidecarRunner) Suspend(grace time.Duration) error {
 	r.job = nil
 	r.runStop = nil
 	r.running = false
+	r.hostEvents = nil
+	r.fanDataEvents = nil
 	r.suspending = false
 	r.suspended = true
 	r.state = StateSuspended
@@ -267,15 +280,21 @@ func (r *SidecarRunner) Resume() {
 }
 
 func (r *SidecarRunner) Invoke(ctx context.Context, method string, payload json.RawMessage) (json.RawMessage, error) {
-	return r.invokeInternal(ctx, method, payload, false)
+	return r.invokeInternal(ctx, method, payload, false, false)
+}
+
+func (r *SidecarRunner) invokeDriverOperation(ctx context.Context, method string, payload json.RawMessage) (json.RawMessage, error) {
+	return r.invokeInternal(ctx, method, payload, false, true)
 }
 
 func (r *SidecarRunner) SendHostEvent(event string, payload any) error {
 	r.mutex.Lock()
 	running := r.running && !r.suspending && !r.suspended && !r.stopping
-	stdin := r.stdin
+	gen := r.generation
+	events := r.hostEvents
+	fanData := r.fanDataEvents
 	r.mutex.Unlock()
-	if !running || stdin == nil {
+	if !running || events == nil || fanData == nil {
 		return nil
 	}
 
@@ -283,11 +302,33 @@ func (r *SidecarRunner) SendHostEvent(event string, payload any) error {
 	if err != nil {
 		return err
 	}
-	return r.writeLine(stdin, sidecarEnvelope{
+	hostEvent := sidecarHostEvent{generation: gen, envelope: sidecarEnvelope{
 		Type:    "host-event",
 		Event:   event,
 		Payload: rawPayload,
-	})
+	}}
+	if event == "fan-data" {
+		select {
+		case fanData <- hostEvent:
+		default:
+			select {
+			case <-fanData:
+			default:
+			}
+			select {
+			case fanData <- hostEvent:
+			default:
+			}
+		}
+		return nil
+	}
+	select {
+	case events <- hostEvent:
+		return nil
+	default:
+		r.appendLog("host-event %s 已跳过：发送队列已满", event)
+		return fmt.Errorf("sidecar host-event queue is full")
+	}
 }
 
 func (r *SidecarRunner) StateSnapshot() (state string, running bool, supported bool, reason, lastError string, caps []string) {
@@ -303,15 +344,19 @@ func (r *SidecarRunner) Logs() []string {
 	return append([]string(nil), r.logLines...)
 }
 
-func (r *SidecarRunner) invokeInternal(ctx context.Context, method string, payload json.RawMessage, allowDuringSuspend bool) (json.RawMessage, error) {
+func (r *SidecarRunner) invokeInternal(ctx context.Context, method string, payload json.RawMessage, allowDuringSuspend, retireOnResponseTimeout bool) (json.RawMessage, error) {
 	trimmedMethod := strings.TrimSpace(method)
 	if trimmedMethod == "" {
 		return nil, fmt.Errorf("方法名不能为空")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	r.mutex.Lock()
 	running := r.running
 	stdin := r.stdin
+	gen := r.generation
 	blocked := r.stopping || r.suspended || (r.suspending && !allowDuringSuspend)
 	r.mutex.Unlock()
 
@@ -353,6 +398,10 @@ func (r *SidecarRunner) invokeInternal(ctx context.Context, method string, paylo
 		Method:  trimmedMethod,
 		Payload: payload,
 	}); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			r.appendLog("插件调用 %s 写入超时，终止 sidecar 以释放管道", trimmedMethod)
+			r.terminateStalledProcess(gen, stdin)
+		}
 		return nil, err
 	}
 
@@ -377,9 +426,20 @@ func (r *SidecarRunner) invokeInternal(ctx context.Context, method string, paylo
 		}
 		return resp.Payload, nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		err := ctx.Err()
+		if retireOnResponseTimeout && errors.Is(err, context.DeadlineExceeded) {
+			r.appendLog("插件调用 %s 响应超时，终止 sidecar 以释放请求", trimmedMethod)
+			r.terminateStalledProcess(gen, stdin)
+		}
+		return nil, err
 	case <-timer.C:
-		return nil, fmt.Errorf("插件调用超时 (%s)", trimmedMethod)
+		err := fmt.Errorf("插件调用超时 (%s)", trimmedMethod)
+		if retireOnResponseTimeout {
+			err = fmt.Errorf("插件调用超时 (%s): %w", trimmedMethod, context.DeadlineExceeded)
+			r.appendLog("插件调用 %s 响应超时，终止 sidecar 以释放请求", trimmedMethod)
+			r.terminateStalledProcess(gen, stdin)
+		}
+		return nil, err
 	}
 }
 
@@ -560,15 +620,24 @@ func (r *SidecarRunner) runOnce(gen uint64, attempt int) (retry bool, nextAttemp
 		return r.handleProcessFailure(gen, attempt, hsErr)
 	}
 
+	hostEvents := make(chan sidecarHostEvent, hostEventQueueSize)
+	fanDataEvents := make(chan sidecarHostEvent, 1)
+	started := false
 	r.mutex.Lock()
 	if gen == r.generation && r.desiredEnabled && !r.stopping && !r.suspended && !r.suspending {
 		r.running = true
 		r.state = StateReady
 		r.lastError = ""
 		r.reason = ""
+		r.hostEvents = hostEvents
+		r.fanDataEvents = fanDataEvents
+		started = true
 	}
 	r.mutex.Unlock()
 	r.notifyChange()
+	if started {
+		go r.dispatchHostEvents(gen, stdinPipe, runStop, hostEvents, fanDataEvents)
+	}
 
 	if len(r.opts.InitialSettings) > 0 {
 		_ = r.SendHostEvent("settings-changed", r.opts.InitialSettings)
@@ -679,7 +748,7 @@ func (r *SidecarRunner) heartbeatLoop(gen uint64, runStop <-chan struct{}) {
 				return
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_, _ = r.invokeInternal(ctx, "ping", json.RawMessage(`{}`), false)
+			_, _ = r.invokeInternal(ctx, "ping", json.RawMessage(`{}`), false, false)
 			cancel()
 		}
 	}
@@ -742,8 +811,61 @@ func (r *SidecarRunner) clearProcessRefs(gen uint64) {
 		r.cmd = nil
 		r.stdin = nil
 		r.running = false
+		r.hostEvents = nil
+		r.fanDataEvents = nil
 	}
 	r.mutex.Unlock()
+}
+
+func (r *SidecarRunner) dispatchHostEvents(gen uint64, stdin io.WriteCloser, runStop <-chan struct{}, events, fanData <-chan sidecarHostEvent) {
+	for {
+		select {
+		case <-runStop:
+			return
+		case event := <-events:
+			if event.generation != gen || r.writeHostEvent(gen, stdin, event.envelope) != nil {
+				return
+			}
+		case event := <-fanData:
+			if event.generation != gen || r.writeHostEvent(gen, stdin, event.envelope) != nil {
+				return
+			}
+		}
+	}
+}
+
+func (r *SidecarRunner) writeHostEvent(gen uint64, stdin io.WriteCloser, event sidecarEnvelope) error {
+	r.mutex.Lock()
+	current := gen == r.generation && r.stdin == stdin && r.running && !r.suspending && !r.suspended && !r.stopping
+	r.mutex.Unlock()
+	if !current {
+		return context.Canceled
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), hostEventWriteTimeout)
+	defer cancel()
+	err := r.writeLineContext(ctx, stdin, event)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		r.appendLog("host-event %s 写入超时，终止 sidecar 以释放管道", event.Event)
+		r.terminateStalledProcess(gen, stdin)
+	}
+	return err
+}
+
+func (r *SidecarRunner) terminateStalledProcess(gen uint64, stdin io.WriteCloser) {
+	r.mutex.Lock()
+	if gen != r.generation || r.stdin != stdin {
+		r.mutex.Unlock()
+		return
+	}
+	cmd := r.cmd
+	r.mutex.Unlock()
+	_ = stdin.Close()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
 }
 
 func (r *SidecarRunner) writeLine(stdin io.WriteCloser, msg sidecarEnvelope) error {

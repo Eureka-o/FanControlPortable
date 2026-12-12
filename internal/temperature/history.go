@@ -3,12 +3,12 @@ package temperature
 import (
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Eureka-o/FanControlPortable/internal/types"
@@ -22,11 +22,17 @@ const (
 	historyBinaryMagic                  = "THST"
 	historyBinaryVersionV1       uint16 = 1
 	historyBinaryVersionV2       uint16 = 2
+	historyBinaryVersionV3       uint16 = 3
 	historyBinaryVersion         uint16 = historyBinaryVersionV2
+	historySequenceMarker        uint8  = 1
+	historyJournalVersion        uint16 = 1
 	historyEnabledFlag           uint8  = 1
 	historyHeaderSize                   = len(historyBinaryMagic) + 20
 	historyV1PointSize                  = 20
 	historyV2PointSize                  = 36
+	historyJournalHeaderSize            = len(historyJournalMagic) + 16
+	historyJournalMagic                 = "THJR"
+	maxHistoryJournalBytes       int64  = 512 * 1024
 
 	dirtyFlushThreshold = 60
 	dirtyFlushInterval  = 60 * time.Second
@@ -36,6 +42,7 @@ type HistoryRecorder struct {
 	mutex          sync.RWMutex
 	logger         types.Logger
 	filePath       string
+	journalPath    string
 	enabled        bool
 	capacity       int
 	sampleInterval time.Duration
@@ -44,14 +51,16 @@ type HistoryRecorder struct {
 	filled         bool
 	lastSampleAt   int64
 
-	dirtyCount     int
-	lastFlushAt    time.Time
-	flushMutex     sync.Mutex // 串行化磁盘写入，与 mutex 互不持有
-	flushSeq       atomic.Uint64
-	latestFlushSeq atomic.Uint64
-	asyncMu        sync.Mutex
-	asyncCount     int
-	asyncIdle      chan struct{}
+	// The ring is also the pending queue. Only one worker may wait for disk.
+	dirtyCount  int
+	lastFlushAt time.Time
+	asyncIdle   chan struct{}
+
+	// Writers take flushMutex before mutex and release mutex before disk I/O.
+	flushMutex    sync.Mutex
+	journalSeq    uint64
+	journalBytes  int64
+	needsSnapshot bool
 }
 
 func NewHistoryRecorder(filePath string, capacity int, sampleInterval time.Duration, logger types.Logger) *HistoryRecorder {
@@ -65,6 +74,7 @@ func NewHistoryRecorder(filePath string, capacity int, sampleInterval time.Durat
 	recorder := &HistoryRecorder{
 		logger:         logger,
 		filePath:       filePath,
+		journalPath:    historyJournalPath(filePath),
 		capacity:       capacity,
 		sampleInterval: sampleInterval,
 		enabled:        true,
@@ -76,21 +86,23 @@ func NewHistoryRecorder(filePath string, capacity int, sampleInterval time.Durat
 	return recorder
 }
 
+func historyJournalPath(filePath string) string {
+	if filePath == "" {
+		return ""
+	}
+	return filePath + ".journal"
+}
+
 func (r *HistoryRecorder) SetEnabled(enabled bool) error {
+	r.flushMutex.Lock()
+	defer r.flushMutex.Unlock()
 	r.mutex.Lock()
 	r.enabled = enabled
 	if !enabled {
 		r.clearLocked()
 	}
-	payload, err := r.serializeLocked()
-	seq := r.flushSeq.Add(1)
 	r.mutex.Unlock()
-	if err != nil {
-		return err
-	}
-	writeErr := r.writeFileSeq(seq, payload)
-	r.waitAsyncFlushes()
-	return writeErr
+	return r.persistLocked(true)
 }
 
 func (r *HistoryRecorder) IsEnabled() bool {
@@ -119,6 +131,8 @@ func (r *HistoryRecorder) RetentionHours() int {
 
 func (r *HistoryRecorder) SetRetentionHours(hours int) error {
 	hours = types.NormalizeTemperatureHistoryRetentionHours(hours)
+	r.flushMutex.Lock()
+	defer r.flushMutex.Unlock()
 
 	r.mutex.Lock()
 	newCapacity := r.pointsPerHourLocked() * hours
@@ -132,36 +146,26 @@ func (r *HistoryRecorder) SetRetentionHours(hours int) error {
 	r.next = 0
 	r.filled = false
 	r.applyLoadedPointsLocked(ordered)
-	payload, err := r.serializeLocked()
-	seq := r.flushSeq.Add(1)
 	r.mutex.Unlock()
-	if err != nil {
-		return err
-	}
-	writeErr := r.writeFileSeq(seq, payload)
-	r.waitAsyncFlushes()
-	return writeErr
+	return r.persistLocked(true)
 }
 
 func (r *HistoryRecorder) Flush() error {
-	r.mutex.Lock()
-	if r.dirtyCount == 0 {
-		r.mutex.Unlock()
-		r.waitAsyncFlushes()
+	// Auto flushes append a small journal. Drain it before writing a compact
+	// snapshot so a shutdown leaves one self-contained file.
+	r.waitAsyncFlushes()
+	r.flushMutex.Lock()
+	r.mutex.RLock()
+	dirty := r.dirtyCount > 0
+	r.mutex.RUnlock()
+	if !dirty && r.journalBytes == 0 && !r.needsSnapshot {
+		r.flushMutex.Unlock()
 		return nil
 	}
-	payload, err := r.serializeLocked()
-	seq := r.flushSeq.Add(1)
-	r.dirtyCount = 0
-	r.lastFlushAt = time.Now()
-	r.mutex.Unlock()
-	if err != nil {
-		r.waitAsyncFlushes()
-		return err
-	}
-	writeErr := r.writeFileSeq(seq, payload)
+	err := r.persistLocked(true)
+	r.flushMutex.Unlock()
 	r.waitAsyncFlushes()
-	return writeErr
+	return err
 }
 
 func (r *HistoryRecorder) Add(temp types.TemperatureData, fanData *types.FanData) (types.TemperatureHistoryPoint, bool) {
@@ -195,9 +199,6 @@ func (r *HistoryRecorder) Add(temp types.TemperatureData, fanData *types.FanData
 		GPUPowerWatts: normalizePowerWatts(gpuPowerWatts),
 	}
 
-	var flushPayload []byte
-	var flushSeq uint64
-
 	r.mutex.Lock()
 	if !r.enabled {
 		r.mutex.Unlock()
@@ -221,6 +222,19 @@ func (r *HistoryRecorder) Add(temp types.TemperatureData, fanData *types.FanData
 			point.GapBeforeSeconds = int(gapMillis / 1000)
 		}
 	}
+	r.pushPointLocked(point)
+	if r.filePath != "" {
+		r.dirtyCount++
+		if r.asyncIdle == nil && r.flushDueLocked() {
+			r.asyncIdle = make(chan struct{})
+			go r.runAsyncFlushes()
+		}
+	}
+	r.mutex.Unlock()
+	return point, true
+}
+
+func (r *HistoryRecorder) pushPointLocked(point types.TemperatureHistoryPoint) {
 	if !r.filled {
 		r.points = append(r.points, point)
 		if len(r.points) == r.capacity {
@@ -233,26 +247,7 @@ func (r *HistoryRecorder) Add(temp types.TemperatureData, fanData *types.FanData
 		r.points[r.next] = point
 		r.next = (r.next + 1) % r.capacity
 	}
-	r.lastSampleAt = timestamp
-
-	r.dirtyCount++
-	now := time.Now()
-	if r.dirtyCount >= dirtyFlushThreshold || now.Sub(r.lastFlushAt) >= dirtyFlushInterval {
-		if payload, err := r.serializeLocked(); err == nil {
-			flushPayload = payload
-			flushSeq = r.flushSeq.Add(1)
-			r.dirtyCount = 0
-			r.lastFlushAt = now
-		} else {
-			r.logError("序列化温度历史失败: %v", err)
-		}
-	}
-	r.mutex.Unlock()
-
-	if flushPayload != nil {
-		r.startAsyncFlush(flushSeq, flushPayload)
-	}
-	return point, true
+	r.lastSampleAt = point.Timestamp
 }
 
 func (r *HistoryRecorder) Snapshot() types.TemperatureHistoryPayload {
@@ -282,10 +277,74 @@ func (r *HistoryRecorder) load() {
 		return
 	}
 
-	if err := r.loadBinaryFile(r.filePath); err == nil {
-		return
-	} else if !os.IsNotExist(err) {
+	if err := r.loadBinaryFile(r.filePath); err != nil && !os.IsNotExist(err) {
 		r.logError("解析温度历史文件失败: %v", err)
+	}
+	if err := r.loadJournalFile(r.journalPath); err != nil && !os.IsNotExist(err) {
+		r.needsSnapshot = true
+		r.logError("解析温度历史增量文件失败: %v", err)
+	}
+}
+
+func (r *HistoryRecorder) loadJournalFile(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	// Startup only. Replay each verified batch directly into the bounded ring.
+	pos := 0
+	for pos < len(data) {
+		if len(data)-pos < historyJournalHeaderSize {
+			break
+		}
+		if string(data[pos:pos+len(historyJournalMagic)]) != historyJournalMagic {
+			break
+		}
+		off := pos + len(historyJournalMagic)
+		if binary.LittleEndian.Uint16(data[off:off+2]) != historyJournalVersion {
+			break
+		}
+		count := binary.LittleEndian.Uint32(data[off+4 : off+8])
+		seq := binary.LittleEndian.Uint64(data[off+8 : off+16])
+		if count == 0 {
+			break
+		}
+		pointBytes := uint64(count) * uint64(historyV2PointSize)
+		recordBytes := uint64(historyJournalHeaderSize) + pointBytes + 4
+		if recordBytes > uint64(len(data)-pos) {
+			break
+		}
+		payloadEnd := pos + historyJournalHeaderSize + int(pointBytes)
+		if crc32.ChecksumIEEE(data[pos:payloadEnd]) != binary.LittleEndian.Uint32(data[payloadEnd:payloadEnd+4]) {
+			break
+		}
+		if seq > r.journalSeq {
+			if r.enabled {
+				for i := pos + historyJournalHeaderSize; i < payloadEnd; i += historyV2PointSize {
+					r.pushPointLocked(decodeHistoryPoint(data[i : i+historyV2PointSize]))
+				}
+			}
+			r.journalSeq = seq
+		}
+		pos += int(recordBytes)
+	}
+	r.journalBytes = int64(pos)
+	if pos < len(data) {
+		if err := os.Truncate(path, int64(pos)); err != nil {
+			return fmt.Errorf("truncate invalid history journal tail: %w", err)
+		}
+	}
+	return nil
+}
+
+func decodeHistoryPoint(data []byte) types.TemperatureHistoryPoint {
+	return types.TemperatureHistoryPoint{
+		Timestamp:     int64(binary.LittleEndian.Uint64(data[0:8])),
+		CPUTemp:       int(int32(binary.LittleEndian.Uint32(data[8:12]))),
+		GPUTemp:       int(int32(binary.LittleEndian.Uint32(data[12:16]))),
+		FanRPM:        int(int32(binary.LittleEndian.Uint32(data[16:20]))),
+		CPUPowerWatts: normalizePowerWatts(math.Float64frombits(binary.LittleEndian.Uint64(data[20:28]))),
+		GPUPowerWatts: normalizePowerWatts(math.Float64frombits(binary.LittleEndian.Uint64(data[28:36]))),
 	}
 }
 
@@ -310,15 +369,13 @@ func (r *HistoryRecorder) loadBinaryData(data []byte) error {
 
 	off := len(historyBinaryMagic)
 	version := binary.LittleEndian.Uint16(data[off : off+2])
-	if version != historyBinaryVersionV1 && version != historyBinaryVersionV2 {
+	if version != historyBinaryVersionV1 && version != historyBinaryVersionV2 && version != historyBinaryVersionV3 {
 		return fmt.Errorf("unsupported history version: %d", version)
 	}
 
 	flags := data[off+2]
-	_ = data[off+3]
 	sampleIntervalSeconds := binary.LittleEndian.Uint32(data[off+4 : off+8])
 	count := binary.LittleEndian.Uint32(data[off+8 : off+12])
-	_ = binary.LittleEndian.Uint64(data[off+12 : off+20])
 
 	pointSize := historyV1PointSize
 	if version >= historyBinaryVersionV2 {
@@ -361,6 +418,10 @@ func (r *HistoryRecorder) loadBinaryData(data []byte) error {
 	defer r.mutex.Unlock()
 
 	r.enabled = flags&historyEnabledFlag != 0
+	// Older V2 snapshots used these eight bytes for a timestamp, ignored by readers.
+	if version == historyBinaryVersionV3 || (version == historyBinaryVersionV2 && data[off+3] == historySequenceMarker) {
+		r.journalSeq = binary.LittleEndian.Uint64(data[off+12 : off+20])
+	}
 	r.applyLoadedPointsLocked(points)
 	return nil
 }
@@ -422,44 +483,43 @@ func (r *HistoryRecorder) pointCountLocked() int {
 	return r.next
 }
 
-func (r *HistoryRecorder) serializeLocked() ([]byte, error) {
-	if r.filePath == "" {
-		return nil, nil
+// Snapshots and journal records share the V2 point representation. Serialize
+// just the last count entries, including batches that wrap around the ring.
+func (r *HistoryRecorder) serializeLocked(snapshot bool, count int) []byte {
+	buf := make([]byte, 0, historyHeaderSize+count*historyV2PointSize)
+	if snapshot {
+		var flags uint8
+		if r.enabled {
+			flags = historyEnabledFlag
+		}
+		buf = append(buf, historyBinaryMagic...)
+		buf = binary.LittleEndian.AppendUint16(buf, historyBinaryVersion)
+		buf = append(buf, flags, historySequenceMarker)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(r.sampleInterval/time.Second))
+	} else {
+		buf = append(buf, historyJournalMagic...)
+		buf = binary.LittleEndian.AppendUint16(buf, historyJournalVersion)
+		buf = binary.LittleEndian.AppendUint16(buf, 0)
 	}
-	pointCount := r.pointCountLocked()
-	var flags uint8
-	if r.enabled {
-		flags |= historyEnabledFlag
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(count))
+	buf = binary.LittleEndian.AppendUint64(buf, r.journalSeq)
+	start := r.next - count
+	if start < 0 {
+		start += r.capacity
 	}
-	// header 24B + 每点 36B（v2: timestamp + CPU/GPU温度 + 风扇 + CPU/GPU功耗）
-	buf := make([]byte, 0, len(historyBinaryMagic)+24+pointCount*36)
-	buf = append(buf, historyBinaryMagic...)
-	buf = binary.LittleEndian.AppendUint16(buf, historyBinaryVersion)
-	buf = append(buf, flags, 0) // flags + reserved
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(r.sampleInterval/time.Second))
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(pointCount))
-	buf = binary.LittleEndian.AppendUint64(buf, uint64(time.Now().UnixMilli()))
-	appendPoint := func(p types.TemperatureHistoryPoint) {
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(normalizeTimestampMillis(p.Timestamp)))
+	for i := 0; i < count; i++ {
+		p := r.points[(start+i)%r.capacity]
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(p.Timestamp))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(int32(p.CPUTemp)))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(int32(p.GPUTemp)))
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(int32(p.FanRPM)))
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(normalizePowerWatts(p.CPUPowerWatts)))
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(normalizePowerWatts(p.GPUPowerWatts)))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(p.CPUPowerWatts))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(p.GPUPowerWatts))
 	}
-	if r.filled {
-		for _, p := range r.points[r.next:] {
-			appendPoint(p)
-		}
-		for _, p := range r.points[:r.next] {
-			appendPoint(p)
-		}
-	} else {
-		for _, p := range r.points[:r.next] {
-			appendPoint(p)
-		}
+	if !snapshot {
+		buf = binary.LittleEndian.AppendUint32(buf, crc32.ChecksumIEEE(buf))
 	}
-	return buf, nil
+	return buf
 }
 
 func normalizePowerWatts(value float64) float64 {
@@ -469,80 +529,129 @@ func normalizePowerWatts(value float64) float64 {
 	return value
 }
 
-func (r *HistoryRecorder) startAsyncFlush(seq uint64, payload []byte) {
-	r.asyncMu.Lock()
-	if r.asyncIdle == nil {
-		r.asyncIdle = make(chan struct{})
-	}
-	r.asyncCount++
-	r.asyncMu.Unlock()
+func (r *HistoryRecorder) flushDueLocked() bool {
+	return r.dirtyCount >= dirtyFlushThreshold || (r.dirtyCount > 0 && time.Since(r.lastFlushAt) >= dirtyFlushInterval)
+}
 
-	go func() {
-		defer func() {
-			r.asyncMu.Lock()
-			r.asyncCount--
-			if r.asyncCount == 0 && r.asyncIdle != nil {
-				close(r.asyncIdle)
-				r.asyncIdle = nil
-			}
-			r.asyncMu.Unlock()
-		}()
-		if err := r.writeFileSeq(seq, payload); err != nil {
+func (r *HistoryRecorder) runAsyncFlushes() {
+	for {
+		r.flushMutex.Lock()
+		err := r.persistLocked(false)
+		r.flushMutex.Unlock()
+		if err != nil {
 			r.logError("保存温度历史失败: %v", err)
 		}
-	}()
+		r.mutex.Lock()
+		if err != nil || !r.flushDueLocked() {
+			close(r.asyncIdle)
+			r.asyncIdle = nil
+			r.mutex.Unlock()
+			return
+		}
+		r.mutex.Unlock()
+	}
 }
 
 func (r *HistoryRecorder) waitAsyncFlushes() {
-	for {
-		r.asyncMu.Lock()
-		idle := r.asyncIdle
-		r.asyncMu.Unlock()
-		if idle == nil {
-			return
-		}
+	r.mutex.RLock()
+	idle := r.asyncIdle
+	r.mutex.RUnlock()
+	if idle != nil {
 		<-idle
 	}
 }
 
-func (r *HistoryRecorder) writeFileSeq(seq uint64, payload []byte) error {
-	if payload == nil || r.filePath == "" {
+// persistLocked runs under flushMutex. The next write after any failure uses
+// a full snapshot, so a partial append cannot hide subsequent valid batches.
+func (r *HistoryRecorder) persistLocked(snapshot bool) error {
+	if r.filePath == "" {
 		return nil
 	}
-	r.flushMutex.Lock()
-	defer r.flushMutex.Unlock()
-
-	if seq < r.latestFlushSeq.Load() {
+	r.mutex.Lock()
+	count := r.dirtyCount
+	if !snapshot && count == 0 {
+		r.mutex.Unlock()
 		return nil
 	}
-	r.latestFlushSeq.Store(seq)
-	return r.writeFileLocked(payload)
-}
+	if r.needsSnapshot || count > r.pointCountLocked() ||
+		r.journalBytes+int64(historyJournalHeaderSize+count*historyV2PointSize+4) >= maxHistoryJournalBytes {
+		snapshot = true
+	}
+	if snapshot {
+		count = r.pointCountLocked()
+	}
+	r.journalSeq++
+	payload := r.serializeLocked(snapshot, count)
+	r.dirtyCount = 0
+	r.lastFlushAt = time.Now()
+	r.mutex.Unlock()
 
-// writeFile 在锁外执行磁盘 IO。flushMutex 串行化多次并发 Flush 调用。
-func (r *HistoryRecorder) writeFile(payload []byte) error {
-	if payload == nil || r.filePath == "" {
-		return nil
+	r.needsSnapshot = true
+	if snapshot {
+		if err := writeFileAtomically(r.filePath, payload); err != nil {
+			return err
+		}
+		// If interrupted here, the sequence in the snapshot suppresses replay
+		// of the already incorporated journal records on the next launch.
+		if err := os.Remove(r.journalPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		r.journalBytes = 0
+	} else {
+		if err := r.appendJournal(payload); err != nil {
+			return err
+		}
+		r.journalBytes += int64(len(payload))
 	}
-	r.flushMutex.Lock()
-	defer r.flushMutex.Unlock()
-	return r.writeFileLocked(payload)
-}
-
-func (r *HistoryRecorder) writeFileLocked(payload []byte) error {
-	if err := os.MkdirAll(filepath.Dir(r.filePath), 0755); err != nil {
-		return err
-	}
-	tmpPath := r.filePath + ".tmp"
-	if err := os.WriteFile(tmpPath, payload, 0644); err != nil {
-		return err
-	}
-	_ = os.Remove(r.filePath)
-	if err := os.Rename(tmpPath, r.filePath); err != nil {
-		_ = os.Remove(tmpPath)
-		return os.WriteFile(r.filePath, payload, 0644)
-	}
+	r.needsSnapshot = false
 	return nil
+}
+
+func (r *HistoryRecorder) appendJournal(payload []byte) error {
+	if err := os.MkdirAll(filepath.Dir(r.journalPath), 0755); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(r.journalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(payload)
+	if err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func writeFileAtomically(path string, payload []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".history-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := file.Name()
+	defer os.Remove(tmpPath)
+	if err := file.Chmod(0644); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if _, err := file.Write(payload); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func (r *HistoryRecorder) clearLocked() {

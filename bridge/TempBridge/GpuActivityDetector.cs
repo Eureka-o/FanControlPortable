@@ -13,7 +13,7 @@ namespace FanControl.TempBridge
     internal sealed class GpuActivityStatus
     {
         public bool HasDiscreteGpu { get; set; }
-        public bool IsActive { get; set; }
+        public bool? IsActive { get; set; }
         public string Detail { get; set; }
 
         public GpuActivityStatus()
@@ -285,10 +285,16 @@ namespace FanControl.TempBridge
             public long[] ScratchTimes = Array.Empty<long>();
         }
 
-        public static GpuActivityStatus Detect()
+        public static GpuActivityStatus Detect(GpuProbeTiming timing = null, GpuWmiFallback wmiFallback = null)
         {
             var status = new GpuActivityStatus();
+            timing?.BeginStage("DXGI");
             var adapters = GetCachedDxgiAdapters();
+            if (adapters.Count == 0)
+            {
+                status.Detail = "GPU activity unavailable: no DXGI adapters";
+                return status;
+            }
             var discreteLuids = new HashSet<string>(
                 adapters.Where(adapter => adapter.Discrete && !string.IsNullOrWhiteSpace(adapter.Luid)).Select(adapter => adapter.Luid),
                 StringComparer.OrdinalIgnoreCase);
@@ -296,47 +302,64 @@ namespace FanControl.TempBridge
             status.HasDiscreteGpu = discreteLuids.Count > 0;
             if (!status.HasDiscreteGpu)
             {
+                status.IsActive = false;
                 status.Detail = "no discrete GPU";
                 return status;
             }
 
+            timing?.BeginStage("D-state");
             string sleepDetail;
             if (IsDiscreteDisplaySleepingViaDState(adapters, out sleepDetail))
             {
-                DisposePdhOnly();
+                DisposePdhOnly(timing);
                 status.IsActive = false;
                 status.Detail = sleepDetail;
                 return status;
             }
 
+            timing?.BeginStage("D3DKMT");
             bool d3dkmtIdle;
             string d3dkmtDetail;
             if (TryCheckDiscreteGpuIdleViaD3dkmt(adapters, out d3dkmtIdle, out d3dkmtDetail) && d3dkmtIdle)
             {
+                DisposePdhOnly(timing);
                 status.IsActive = false;
                 status.Detail = d3dkmtDetail;
                 return status;
             }
 
-            List<string> activeEngines;
-            if (!TryReadActiveGpuEngineLuidsPdh(discreteLuids, out activeEngines))
+            timing?.BeginStage("PDH");
+            if (TryReadActiveGpuEngineLuidsPdh(discreteLuids, out var activeEngines))
             {
-                activeEngines = ReadActiveGpuEngineLuidsWmi(discreteLuids);
+                wmiFallback?.Reset();
+            }
+            else
+            {
+                timing?.BeginStage("WMI");
+                if (!(wmiFallback ?? new GpuWmiFallback()).TryRead(
+                    () => ReadActiveGpuEngineLuidsWmi(discreteLuids), out activeEngines, out string unavailableDetail))
+                {
+                    DisposePdhOnly(timing);
+                    status.Detail = unavailableDetail;
+                    return status;
+                }
             }
 
-            status.IsActive = activeEngines.Count > 0;
-            if (!status.IsActive)
+            bool active = activeEngines.Count > 0;
+            status.IsActive = active;
+            if (!active)
             {
-                DisposePdhOnly();
+                DisposePdhOnly(timing);
             }
-            status.Detail = status.IsActive
+            status.Detail = active
                 ? "active discrete GPU: " + string.Join(", ", activeEngines.Take(3))
                 : "discrete GPU idle";
             return status;
         }
 
-        private static void DisposePdhOnly()
+        private static void DisposePdhOnly(GpuProbeTiming timing = null)
         {
+            timing?.BeginStage("PDH cleanup");
             lock (pdhLock)
             {
                 ClosePdhQueryLocked();
@@ -650,7 +673,6 @@ namespace FanControl.TempBridge
 
             if (!needsInstantConfirm)
             {
-                DisposePdhOnly();
                 isIdle = true;
                 detail = "discrete GPU idle (D3DKMT)";
                 return true;
@@ -666,7 +688,6 @@ namespace FanControl.TempBridge
 
             if (isIdle)
             {
-                DisposePdhOnly();
                 detail = "discrete GPU idle (D3DKMT)";
             }
             return true;

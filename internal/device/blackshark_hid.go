@@ -38,6 +38,11 @@ func (m *Manager) setBlackSharkCurveLocked(
 	points [deviceproto.BlackSharkCurvePointCount]deviceproto.BlackSharkCurvePoint,
 	current deviceproto.BlackSharkGearConfig,
 ) bool {
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		return m.writeBRB03CoolingLocked(deviceproto.BlackSharkGearConfig{
+			Source: current.Source, Form: deviceproto.BlackSharkFormCurve, Gear: gear, Curve: points,
+		})
+	}
 	// 写 `0x24` 这个动作本身就是切档，所以只写目标档，绝不逐档写。
 	// 参照源按 current 当前值写两份：设备按 (gear, form, src) 存配置，只写一个 src 会让
 	// 另一个 src 缺这份曲线（换源后读不到）；次序由 BlackSharkCoolingSourceWriteOrder 定，
@@ -164,6 +169,9 @@ func (m *Manager) SetBlackSharkFixedSpeedForGear(gear int, rpm int) bool {
 	}
 	// 切档/手动挡位是"重要写入"：作废还排着队的例行目标，否则例行的旧目标随后会把挡位值盖回曲线态。
 	m.CancelPendingSpeedPush()
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		return m.setBRB03FixedSpeedLocked(byte(gear), rpm)
+	}
 	setpoint := deviceproto.BlackSharkSetpointForRPM(types.ClampRPM(rpm))
 	if setpoint < deviceproto.BlackSharkMinSetpoint {
 		setpoint = deviceproto.BlackSharkMinSetpoint
@@ -417,6 +425,21 @@ func (m *Manager) setBlackSharkSwitchLocked(setCmd, getCmd byte, enabled bool, l
 	// 总线的排他由 m.link.wire 负责，与 m.mutex 无关。
 	m.mutex.Lock()
 	canWrite := m.blackSharkCanWriteLocked()
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		defer m.mutex.Unlock()
+		payload := deviceproto.BlackSharkSwitchPayload(enabled)
+		var query []byte
+		if setCmd == deviceproto.BlackSharkCmdRGBEnable {
+			payload = append([]byte{0}, payload...)
+			query = []byte{0}
+		}
+		if !canWrite || !m.blackSharkWriteAndAwaitAckLocked(setCmd, payload...) {
+			return false
+		}
+		frame, ok := m.blackSharkQueryLocked(getCmd, query)
+		return ok && len(frame.Payload) == 1 && frame.Payload[0] <= 1 &&
+			(frame.Payload[0] == 1) == enabled
+	}
 	var ex *blackSharkExchange
 	if canWrite {
 		// 写 + 等**写 ACK**：把 awaitCmd 挂成 setCmd（而不是 getCmd），
@@ -511,6 +534,10 @@ func (m *Manager) blackSharkWriteAndAwaitAckLocked(cmd byte, payload ...byte) bo
 	ex, ok := m.blackSharkBeginExchangeLocked(cmd, payload, blackSharkWriteReadTimeout, true)
 	if !ok {
 		return false
+	}
+	if ex.brb03 {
+		frame, received := m.blackSharkFinishExchangeUnlocked(ex)
+		return received && len(frame.Payload) == 1 && frame.Payload[0] == 0
 	}
 	// 等待在锁外，理由见 blackSharkQueryWithTimeoutLocked。
 	m.mutex.Unlock()
@@ -608,7 +635,11 @@ func (m *Manager) SetBlackSharkOnOffVector(smartStartStop, powerOnSelfStart bool
 	if !m.blackSharkCanWriteLocked() {
 		return false
 	}
-	if err := m.blackSharkWriteFrameLocked(deviceproto.BlackSharkCmdSetOnOffVector, payload...); err != nil {
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		if !m.blackSharkWriteAndAwaitAckLocked(deviceproto.BlackSharkCmdSetOnOffVector, payload...) {
+			return false
+		}
+	} else if err := m.blackSharkWriteFrameLocked(deviceproto.BlackSharkCmdSetOnOffVector, payload...); err != nil {
 		m.logError("黑鲨开关向量下发失败: %v", err)
 		return false
 	}
@@ -662,9 +693,11 @@ func (m *Manager) BlackSharkSwitchStates() types.BlackSharkSwitchStates {
 		states.LightingEnabled = deviceproto.BlackSharkSwitchEnabled(state)
 		states.LightingKnown = true
 	}
-	if state, ok := m.blackSharkReadSwitchPublic(deviceproto.BlackSharkCmdGetLcdScreenSwitch); ok {
-		states.LcdScreenEnabled = deviceproto.BlackSharkSwitchEnabled(state)
-		states.LcdScreenKnown = true
+	if !m.IsBRB03Active() {
+		if state, ok := m.blackSharkReadSwitchPublic(deviceproto.BlackSharkCmdGetLcdScreenSwitch); ok {
+			states.LcdScreenEnabled = deviceproto.BlackSharkSwitchEnabled(state)
+			states.LcdScreenKnown = true
+		}
 	}
 	// 冷却参照源不再单独发 0x23：它就在配置回复的第 0 字节里（0x25 / 0x26 同形状），由调用方经
 	// applyBlackSharkCoolingSource 顺手填，本函数只负责不读它。
@@ -691,7 +724,11 @@ func (m *Manager) BlackSharkSwitchStates() types.BlackSharkSwitchStates {
 // （锁只覆盖准备与发出，等待在锁外，见 blackSharkQueryPublic）。
 func (m *Manager) blackSharkReadSwitchPublic(getCmd byte) (uint8, bool) {
 	// 调用方本就不持锁，整段持锁会白挡面板读 / 0x07 推送 / 健康监控。
-	frame, ok := m.blackSharkQueryPublic(getCmd, nil, blackSharkQueryTimeout)
+	var payload []byte
+	if getCmd == deviceproto.BlackSharkCmdRGBStatus && m.IsBRB03Active() {
+		payload = []byte{0}
+	}
+	frame, ok := m.blackSharkQueryPublic(getCmd, payload, blackSharkQueryTimeout)
 	if !ok {
 		return 0, false
 	}
@@ -797,7 +834,7 @@ func (m *Manager) blackSharkBLESenderLocked() *deviceprofileexec.BLEExecutor {
 	if m.bleExecutor == nil || !m.bleExecutor.IsConnected() {
 		return nil
 	}
-	if !types.IsBlackSharkDeviceProfileID(m.activeProfile.ID) {
+	if !isBlackSharkProfileID(m.activeProfile.ID) {
 		return nil
 	}
 	if m.deviceTransport != types.DeviceTransportBLE && m.deviceType != types.DeviceTransportBLE {
@@ -830,31 +867,26 @@ func (m *Manager) BlackSharkBluetoothAvailable() bool {
 	return bluetooth.DefaultAdapter.Enable() == nil
 }
 
-// BlackSharkUSBInterfacePresent 报告 BRB02 的 USB 接口此刻能否枚举到（存在性探针，不建会话）。
-//
-// 用的是与设备扫描同一个枚举探针（打开后立刻关闭，过程中会短暂占用接口），所以
-// **调用方不得持有 m.mutex**，也不要在 USB 会话正在进行时调用。
-// 非 Windows 构建恒为 false。
-func (m *Manager) BlackSharkUSBInterfacePresent() bool {
-	if m == nil {
-		return false
+func (m *Manager) BlackSharkBLEConnectionGeneration() uint64 {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	if !m.isConnected || m.deviceType != types.DeviceTransportBLE || !isBlackSharkProfileID(m.activeProfile.ID) {
+		return 0
 	}
-	path, err := scanBlackSharkUSBDevice()
-	return err == nil && strings.TrimSpace(path) != ""
+	return m.connectionGen.Load()
 }
 
-// ConnectBlackSharkBLEDirect 按已配对地址直连黑鲨 BLE，跳过名称扫描。
-//
-// BRB02 配对后空闲时不广播，名称扫描扫不到（同一次扫描里其它广播者都在），只能按地址连；
-// 地址取自 Windows 配对表。取不到或连不上返回 false，调用方回落候选表。
-func (m *Manager) ConnectBlackSharkBLEDirect(ctx context.Context) (bool, map[string]string) {
-	if !m.BlackSharkBluetoothAvailable() {
-		m.logWarn("黑鲨 BLE：本机蓝牙适配器不可用，跳过直连")
+// Pairing can leave a cooler connectable without advertising.
+func (m *Manager) connectPairedBlackSharkBLE(ctx context.Context, profile types.DeviceProfile) (bool, map[string]string) {
+	if ctx != nil && ctx.Err() != nil {
 		return false, nil
 	}
-	profile := types.BlackSharkBRB02Profile()
 	address := strings.TrimSpace(blackSharkPairedBLEAddress(profile.Connection.BLENameFilter))
 	if address == "" {
+		return false, nil
+	}
+	if !m.BlackSharkBluetoothAvailable() {
+		m.logWarn("黑鲨 BLE：本机蓝牙适配器不可用，跳过直连")
 		return false, nil
 	}
 	// PrepareRuntimeProfile 会用内置档案的规范值覆盖除 Connection 以外的字段，
@@ -998,6 +1030,12 @@ func (w *blackSharkWire) tryAcquire() bool {
 }
 
 type blackSharkLink struct {
+	brb03RXMu         sync.Mutex
+	brb03RX           deviceproto.BlackSharkBRB03Framer
+	brb03RXGen        uint64
+	brb03RXGeneration atomic.Uint64
+	brb03Heartbeat    atomic.Int64
+	brb03FailedGen    atomic.Uint64
 	// awaitCmd 是当前正在等待应答的 cmd（0 = 没人等）。读协程只投递匹配的帧，
 	// 设备主动上报（0x06/0x07 空应答等）一律不占通道。
 	awaitCmd atomic.Uint32
@@ -1177,8 +1215,13 @@ func (m *Manager) ensureBlackSharkBLERXHook(sender *deviceprofileexec.BLEExecuto
 	if m.link.bleRXHookFor.Load() == sender && m.link.bleRXHookGeneration.Load() == expectedGeneration {
 		return
 	}
+	brb03 := types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID)
 	sender.SetRawFrameCallback(func(raw []byte) {
 		if m.connectionGen.Load() != expectedGeneration {
+			return
+		}
+		if brb03 {
+			m.handleBRB03RX(expectedGeneration, types.DeviceTransportBLE, raw, m.link.blackSharkResp)
 			return
 		}
 		m.blackSharkHandleRXLocked(expectedGeneration, raw, m.link.blackSharkResp)
@@ -1478,6 +1521,9 @@ func (m *Manager) blackSharkWriteFrameOnWireLocked(cmd byte, payload ...byte) er
 	if err := m.blackSharkWriteGuard(cmd); err != nil {
 		return err
 	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) && !m.brb03CommandAllowedLocked(cmd, payload) {
+		return fmt.Errorf("BRB03 command 0x%02X is unavailable", cmd)
+	}
 	backend := m.blackSharkFrameBackendLocked()
 	if backend == nil {
 		return fmt.Errorf("黑鲨设备不可写，命令 0x%02X 未发出", cmd)
@@ -1520,6 +1566,9 @@ func (m *Manager) blackSharkQueryWithTimeoutLocked(cmd byte, payload []byte, tim
 	if !ok {
 		return deviceproto.BlackSharkFrame{}, false
 	}
+	if ex.brb03 {
+		return m.blackSharkFinishExchangeUnlocked(ex)
+	}
 	// 等待在锁外：1 Hz 的 0x07 推送入口要取同一把锁，占着它等 2~3 s 会把设备唯一的主机输入整段饿掉。
 	// 让出锁不会让别的交换插进来 —— 交换的排他由 m.link.wire 负责，m.mutex 只保护状态；
 	// Finish 先放 wire 再由这里重新取锁，锁序仍是 m.mutex → m.link.wire。
@@ -1537,9 +1586,11 @@ func (m *Manager) blackSharkQueryWithTimeoutLocked(cmd byte, payload []byte, tim
 // 拆开是为了把等待移出 m.mutex：否则 1 Hz 推送、面板读、状态推送、健康监控都被排队到一次交换结束。
 // 锁序仍统一为 m.mutex → m.link.wire（Finish 不持 m.mutex 就释放 wire，不会形成反向边）。
 type blackSharkExchange struct {
-	resp    chan deviceproto.BlackSharkFrame
-	cmd     byte
-	timeout time.Duration
+	resp       chan deviceproto.BlackSharkFrame
+	cmd        byte
+	timeout    time.Duration
+	brb03      bool
+	generation uint64
 	// hit 非 nil = 已在迟到暂存里命中，无需发送与等待（此路径**未持有** wire）。
 	hit *deviceproto.BlackSharkFrame
 }
@@ -1548,6 +1599,11 @@ type blackSharkExchange struct {
 // 返回 (ex, true) 时 wire **已被本函数持有**，必须由 blackSharkFinishExchangeUnlocked 释放。
 // writePath=true 走写路径（过写闸门、且**不查**迟到暂存）；false 走查询路径。
 func (m *Manager) blackSharkBeginExchangeLocked(cmd byte, payload []byte, timeout time.Duration, writePath bool) (*blackSharkExchange, bool) {
+	brb03 := types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID)
+	generation := m.connectionGen.Load()
+	if brb03 && !m.brb03CommandAllowedLocked(cmd, payload) {
+		return nil, false
+	}
 	if writePath {
 		// 写闸门（危险命令黑名单 / 悬挂期禁写）必须在**碰总线之前**过。
 		if err := m.blackSharkWriteGuard(cmd); err != nil {
@@ -1561,10 +1617,20 @@ func (m *Manager) blackSharkBeginExchangeLocked(cmd byte, payload []byte, timeou
 	m.ensureBlackSharkRXLocked()
 	// 从排空到"声明这次交换"整段独占：awaitCmd 只有一个槽，并发交换会互相吃掉对方的应答。
 	m.link.wire.acquire()
+	if brb03 && (m.connectionGen.Load() != generation || m.writesBlocked.Load() || !m.brb03CommandAllowedLocked(cmd, payload)) {
+		m.link.wire.release()
+		return nil, false
+	}
 	resp := m.link.blackSharkResp
+	if brb03 {
+		timeout = time.Second
+		m.link.brb03RXMu.Lock()
+		m.link.brb03RX.Reset()
+		m.link.brb03RXMu.Unlock()
+	}
 	deviceproto.DrainBlackSharkFrames(resp)
 	// 迟到暂存只认同 cmd；写路径刻意不查 —— 协议帧不带序号，旧 ACK 证明不了它响应的是哪一次写。
-	if !writePath {
+	if !writePath && !brb03 {
 		if late, ok := m.takeLateBlackSharkResponse(cmd, payload); ok {
 			m.logInfo("黑鲨查询 0x%02X 命中迟到应答暂存（跳过重发）", cmd)
 			m.link.wire.release() // 本轮没用到总线
@@ -1593,7 +1659,7 @@ func (m *Manager) blackSharkBeginExchangeLocked(cmd byte, payload []byte, timeou
 		m.link.wire.release()
 		return nil, false
 	}
-	return &blackSharkExchange{resp: resp, cmd: cmd, timeout: timeout}, true
+	return &blackSharkExchange{resp: resp, cmd: cmd, timeout: timeout, brb03: brb03, generation: generation}, true
 }
 
 // blackSharkFinishExchangeUnlocked **不需要 m.mutex**：等应答、记账、收尾、释放总线。
@@ -1606,9 +1672,13 @@ func (m *Manager) blackSharkFinishExchangeUnlocked(ex *blackSharkExchange) (devi
 		return *ex.hit, true
 	}
 	res, ok := m.blackSharkWaitResponseLocked(ex.cmd, ex.timeout)
+	if ex.brb03 && !ok {
+		m.link.brb03FailedGen.Store(ex.generation)
+		go m.disconnectWithGeneration(true, ex.generation)
+	}
 	m.endBlackSharkExchangeLocked()
 	m.link.wire.release()
-	return res, ok
+	return res, ok && (!ex.brb03 || m.connectionGen.Load() == ex.generation)
 }
 
 // blackSharkQueryPublic 是 blackSharkQueryLocked 的**自取锁**版本：
@@ -1739,6 +1809,9 @@ func (m *Manager) blackSharkReadCoolingConfigLocked() (deviceproto.BlackSharkGea
 	if !ok {
 		return deviceproto.BlackSharkGearConfig{}, false
 	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		return deviceproto.ParseBlackSharkBRB03CoolingConfig(frame)
+	}
 	return deviceproto.DecodeBlackSharkGearConfig(frame.Payload)
 }
 
@@ -1750,10 +1823,18 @@ func (m *Manager) BlackSharkGearConfig(form, gear byte) (deviceproto.BlackSharkG
 	if !m.blackSharkLinkReadyLocked() {
 		return deviceproto.BlackSharkGearConfig{}, false
 	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) &&
+		form == deviceproto.BlackSharkFormCurve && gear != 4 {
+		return deviceproto.BlackSharkGearConfig{}, false
+	}
 	payload := deviceproto.EncodeBlackSharkGearQueryPayload(form, gear)
 	frame, ok := m.blackSharkQueryLocked(deviceproto.BlackSharkCmdGetAnyCoolingConfig, payload)
 	if !ok {
 		return deviceproto.BlackSharkGearConfig{}, false
+	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		cfg, valid := deviceproto.ParseBlackSharkBRB03CoolingConfig(frame)
+		return cfg, valid && cfg.Form == form && cfg.Gear == gear
 	}
 	return deviceproto.DecodeBlackSharkGearConfig(frame.Payload)
 }
@@ -1769,7 +1850,13 @@ func isLegacyBlackSharkHIDProfileID(id string) bool {
 // isBlackSharkProfileID 转发到 types 的单一判据，本包不再自己列一份 ID。
 // 同一个事实只放在一处：判据分散就难免改一处漏一处。
 func isBlackSharkProfileID(id string) bool {
-	return types.IsBlackSharkDeviceProfileID(id)
+	return types.IsBlackSharkFamilyProfileID(id)
+}
+
+func pairedBLENameMatches(name, nameFilter string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	nameFilter = strings.ToLower(strings.TrimSpace(nameFilter))
+	return name != "" && nameFilter != "" && strings.Contains(name, nameFilter)
 }
 
 // ---- 运行时判定与诊断命令 ----
@@ -1787,7 +1874,9 @@ func (m *Manager) usesBlackSharkTransport() bool {
 func (m *Manager) IsBlackSharkActive() bool {
 	// 语义 = 能和黑鲨换帧（不是"档案 ID 对得上"）：调用方里有直接摸 m.link / await 状态机的代码，
 	// 链路不通时那些路径只能空跑。只按档案判的场合用 IsBlackSharkProfileActive。
-	return m.usesBlackSharkTransport()
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	return types.IsBlackSharkDeviceProfileID(m.activeProfile.ID) && m.blackSharkLinkReadyLocked()
 }
 
 // IsBlackSharkProfileActive 当前连接的设备是不是任意一条黑鲨档案（HID / BLE / USB）。
@@ -1843,9 +1932,9 @@ func (m *Manager) sendBlackSharkHIDDebugCommand(input string, waitMs int) (types
 	startSeq := m.currentDebugSeq()
 
 	m.mutex.Lock()
-	if !m.blackSharkCanWriteLocked() {
+	if !m.blackSharkCanWriteLocked() || types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
 		m.mutex.Unlock()
-		return types.DeviceDebugCommandResult{}, fmt.Errorf("blackshark device is not connected")
+		return types.DeviceDebugCommandResult{}, fmt.Errorf("raw debug writes require a connected BRB02")
 	}
 	// 封装按当前传输装（判据取句柄）⇒ 必须在锁内，见 blackSharkBuildReportLocked。
 	report, err := m.blackSharkBuildReportLocked(frame)
@@ -1971,14 +2060,30 @@ func (m *Manager) SendBlackSharkHostInfoFrame(entries []deviceproto.BlackSharkSy
 	if !m.usesBlackSharkTransport() {
 		return false
 	}
-	payload := deviceproto.BuildBlackSharkSystemInfoPayload(entries)
-	if payload == nil {
-		m.logWarn("系统信息推送载荷非法（%d 项），已放弃本次推送", len(entries))
-		return false
-	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	if !m.blackSharkCanWriteLocked() {
+		return false
+	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		var cpuC, gpuC int
+		for _, entry := range entries {
+			switch entry.ID {
+			case deviceproto.BlackSharkSysInfoCPUTemp:
+				cpuC = int(entry.Value)
+			case deviceproto.BlackSharkSysInfoGPUTemp:
+				gpuC = int(entry.Value)
+			}
+		}
+		payload := deviceproto.BuildBlackSharkBRB03TemperaturePayload(cpuC, gpuC)
+		if len(payload) == 0 {
+			return true
+		}
+		return m.blackSharkTryWriteFrameLocked(deviceproto.BlackSharkCmdNotify, payload...) == nil
+	}
+	payload := deviceproto.BuildBlackSharkSystemInfoPayload(entries)
+	if payload == nil {
+		m.logWarn("系统信息推送载荷非法（%d 项），已放弃本次推送", len(entries))
 		return false
 	}
 	err := m.blackSharkTryWriteFrameLocked(deviceproto.BlackSharkCmdNotify, payload...)
@@ -2047,13 +2152,20 @@ func (m *Manager) NotifyMouseKeyPress() bool {
 // 返回里只有 current.Index 那项 Known=true。
 func (m *Manager) BlackSharkRgbModeCatalog(current types.BlackSharkRgbMode, currentKnown bool) []types.BlackSharkRgbMode {
 	modes := make([]types.BlackSharkRgbMode, 0, deviceproto.BlackSharkRgbEffectCount)
+	brb03 := m.IsBRB03Active()
 	for idx := 1; idx <= deviceproto.BlackSharkRgbEffectCount; idx++ {
+		if brb03 && (idx == 6 || idx == 7) {
+			continue
+		}
 		if currentKnown && current.Index == idx {
 			modes = append(modes, current)
 			continue
 		}
 		var mode types.BlackSharkRgbMode
 		blackSharkRgbModeStaticMeta(&mode, idx)
+		if brb03 {
+			brb03RGBModeMeta(&mode)
+		}
 		// Known 保持 false：这一槽的参数值还没读过（名称/量程等静态项已经填好）。
 		modes = append(modes, mode)
 	}
@@ -2078,8 +2190,29 @@ func (m *Manager) BlackSharkRgbModeCatalogAll(current types.BlackSharkRgbMode, c
 	return catalog
 }
 
+func (m *Manager) brb03CurrentRgbMode() (types.BlackSharkRgbMode, bool) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if !m.blackSharkLinkReadyLocked() || !types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		return types.BlackSharkRgbMode{}, false
+	}
+	frame, ok := m.blackSharkQueryLocked(deviceproto.BlackSharkCmdGetLighting, nil)
+	if !ok {
+		return types.BlackSharkRgbMode{}, false
+	}
+	mode, ok := m.blackSharkRgbModeFromFrameLocked(frame)
+	if ok {
+		mode.Current = true
+		m.blackSharkActiveRgbSlot.Store(int32(mode.Index))
+	}
+	return mode, ok
+}
+
 // BlackSharkCurrentRgbMode 读取当前生效的灯效模式（CMD 0x13，空载荷）。
 func (m *Manager) BlackSharkCurrentRgbMode() (types.BlackSharkRgbMode, bool) {
+	if m.IsBRB03Active() {
+		return m.brb03CurrentRgbMode()
+	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	if !m.blackSharkLinkReadyLocked() {
@@ -2160,6 +2293,10 @@ func blackSharkRgbModeStaticMeta(mode *types.BlackSharkRgbMode, idx int) {
 
 // blackSharkRgbModeFromFrameLocked 把 0x13/0x14 的回复帧转成展示结构。
 func (m *Manager) blackSharkRgbModeFromFrameLocked(frame deviceproto.BlackSharkFrame) (types.BlackSharkRgbMode, bool) {
+	brb03 := types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID)
+	if brb03 && len(frame.Payload) != 8 {
+		return types.BlackSharkRgbMode{}, false
+	}
 	eff, ok := deviceproto.DecodeBlackSharkRgbEffects(frame.Payload)
 	if !ok {
 		return types.BlackSharkRgbMode{}, false
@@ -2182,6 +2319,9 @@ func (m *Manager) blackSharkRgbModeFromFrameLocked(frame deviceproto.BlackSharkF
 	// 前端色相滑块用它初始化，从而"滑杆反映设备颜色"且"只切单色/彩色不会连颜色一起改"。
 	mode.Hue = deviceproto.BlackSharkRGBToHue(r, g, b)
 	mode.Known = true
+	if brb03 {
+		brb03RGBModeMeta(&mode)
+	}
 	return mode, true
 }
 
@@ -2195,8 +2335,14 @@ func (m *Manager) blackSharkQueryRgbBlockLocked(idx int) (deviceproto.BlackShark
 	frame, ok := m.blackSharkQueryWithTimeoutLocked(
 		deviceproto.BlackSharkCmdGetAnyRgbEffects, payload, blackSharkWriteReadTimeout)
 	if ok {
+		if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) && (len(frame.Payload) != 8 || int(frame.Payload[0]&0x0F) != idx) {
+			return deviceproto.BlackSharkFrame{}, false
+		}
 		m.rememberRgbBlockLocked(idx, frame.Payload)
 		return frame, true
+	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		return deviceproto.BlackSharkFrame{}, false
 	}
 	// 读失败不中止，回落缓存里同一模式的那份块（对齐官方"超时非致命 + 从内存写"）。
 	// 安全前提：缓存键是模式索引，且只在同一代连接内有效（见 rememberRgbBlockLocked）；
@@ -2252,6 +2398,9 @@ func (m *Manager) SelectBlackSharkRgbMode(idx int) bool {
 	if !m.blackSharkCanWriteLocked() {
 		return false
 	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) && (idx == 6 || idx == 7) {
+		return false
+	}
 	// 1) 读目标模式的原始块（不自己构造载荷）
 	frame, ok := m.blackSharkQueryRgbBlockLocked(idx)
 	if !ok {
@@ -2271,6 +2420,10 @@ func (m *Manager) SelectBlackSharkRgbMode(idx int) bool {
 	if acked := m.blackSharkWriteAndAwaitAckLocked(deviceproto.BlackSharkCmdSetLighting, payload...); !acked {
 		m.logError("黑鲨灯效模式 %d 切换未获写 ACK（cmd=0x12），无法确认设备已受理", idx)
 		return false
+	}
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		back, ok := m.blackSharkQueryLocked(deviceproto.BlackSharkCmdGetLighting, nil)
+		return ok && bytes.Equal(back.Payload, payload)
 	}
 	// 刚写进去的 8 字节就是该模式当前的块 ⇒ 顺手更新读缓存（**零成本**）：同一模式再点选时
 	// 连那次 0x14 读都能省掉（缓存命中优先，见 blackSharkQueryRgbBlockLocked）。
@@ -2333,6 +2486,9 @@ func (m *Manager) SetBlackSharkRgbModeAll(idx int, edit BlackSharkRgbModeEdit) (
 	}
 
 	target := current
+	if types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID) {
+		return m.editBRB03RGBLocked(idx, current, edit)
+	}
 	if edit.Speed >= 0 || edit.Brightness >= 0 {
 		speed, brightness := target.Speed(), target.Brightness()
 		if edit.Speed >= 0 {
@@ -2712,6 +2868,7 @@ func (m *Manager) BlackSharkInfo() types.BlackSharkInfo {
 	// profileActive 是档案级（与 IPC 入口同一判据）：若这里反过来判"未连接"，界面会显示
 	// "未连接黑鲨设备"而设备其实连着。linkReady 是链路级，决定下面各字段能不能读。
 	profileActive := m.isConnected && isBlackSharkProfileID(m.activeProfile.ID)
+	brb03 := types.IsBlackSharkBRB03ProfileID(m.activeProfile.ID)
 	linkReady := m.blackSharkLinkReadyLocked()
 	if profileActive && !linkReady {
 		// 诊断：连接正常但读判据不成立时，把每条判据的取值一次打全，
@@ -2726,9 +2883,11 @@ func (m *Manager) BlackSharkInfo() types.BlackSharkInfo {
 	}
 	info.Available = true
 
-	info.Firmware = types.BlackSharkFirmwareStatus{UpdateMethod: "official-tool"}
-	if status, ok := m.CachedBlackSharkFirmwareStatus(); ok {
-		info.Firmware = status
+	if !brb03 {
+		info.Firmware = types.BlackSharkFirmwareStatus{UpdateMethod: "official-tool"}
+		if status, ok := m.CachedBlackSharkFirmwareStatus(); ok {
+			info.Firmware = status
+		}
 	}
 	info.Switches = m.BlackSharkSwitchStates()
 
@@ -2744,10 +2903,14 @@ func (m *Manager) BlackSharkInfo() types.BlackSharkInfo {
 		if cfg, ok := m.BlackSharkGearConfig(deviceproto.BlackSharkFormCurve, byte(gear)); ok {
 			row.CurveKnown = true
 			for _, pt := range cfg.Curve {
+				actualRPM := deviceproto.BlackSharkCurveRPMForField(int(pt.RPM))
+				if brb03 {
+					actualRPM = int(pt.RPM)
+				}
 				row.Curve = append(row.Curve, types.BlackSharkCurvePointView{
 					TempC:           pt.TempC,
 					FieldRPM:        pt.RPM,
-					ApproxActualRPM: deviceproto.BlackSharkCurveRPMForField(int(pt.RPM)),
+					ApproxActualRPM: actualRPM,
 				})
 			}
 			applyBlackSharkCoolingSource(&info.Switches, cfg)
@@ -2756,6 +2919,13 @@ func (m *Manager) BlackSharkInfo() types.BlackSharkInfo {
 	}
 
 	fillBlackSharkDerivedInfo(&info)
+	if brb03 {
+		info.CurveMinRPM = deviceproto.BlackSharkBRB03MinRPM
+		info.CurveMaxRPM = deviceproto.BlackSharkBRB03MaxRPM
+		info.FixedMinRPM = deviceproto.BlackSharkBRB03MinRPM
+		info.FixedMaxRPM = deviceproto.BlackSharkBRB03MaxRPM
+		info.CurveCalibration = nil
+	}
 	return info
 }
 

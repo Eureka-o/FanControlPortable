@@ -196,28 +196,24 @@ func shouldSkipDeviceHealthCheck(systemSuspended, resumeRecoveryRunning, reconne
 // 健康检查本身 30 s 一拍，这里再留一档冷却，避免 USB 在但连不上时反复触发重连。
 const blackSharkUSBTakeoverProbeInterval = 2 * time.Minute
 
-// blackSharkShouldTakeOverUSB 报告"此刻该不该为了 USB 切换传输"。
-//
-// 只有"已连接且正走 BLE"才需要接管：没连上时该走的是启动/重连路径，而那条路本来就 USB 优先，
-// 这里再插一脚只会多一次重连。
-func (a *CoreApp) blackSharkShouldTakeOverUSB() bool {
-	if a == nil || a.deviceManager == nil {
-		return false
-	}
-	if a.stopping.Load() || a.systemSuspended.Load() || a.reconnectInProgress.Load() {
-		return false
-	}
-	if !a.deviceManager.IsConnected() {
-		return false
-	}
-	return a.deviceManager.ActiveProfile().ID == types.BlackSharkBRB02ProfileID
+func (a *CoreApp) blackSharkUSBTakeoverAllowed() bool {
+	return a.blackSharkConnectionAllowed() && !a.reconnectInProgress.Load()
+}
+
+func (a *CoreApp) blackSharkConnectionAllowed() bool {
+	return a != nil && a.deviceManager != nil && !a.stopping.Load() && !a.systemSuspended.Load() &&
+		!a.autoReconnectSuppressed.Load() && !a.monitorOnlyActive()
 }
 
 // maybeTakeOverBlackSharkUSB 是 USB 到达事件的**兜底**：通知可能没送到（或被系统丢弃），
 // 且"设备一直插着、而我们在注册通知之前就连上了 BLE"只有它能覆盖。
 // 主路径是 onBlackSharkUSBArrival（事件级，立即切）。
 func (a *CoreApp) maybeTakeOverBlackSharkUSB() {
-	if !a.blackSharkShouldTakeOverUSB() {
+	if !a.blackSharkUSBTakeoverAllowed() {
+		return
+	}
+	generation := a.deviceManager.BlackSharkBLEConnectionGeneration()
+	if generation == 0 {
 		return
 	}
 	now := time.Now()
@@ -226,10 +222,7 @@ func (a *CoreApp) maybeTakeOverBlackSharkUSB() {
 		return
 	}
 	atomic.StoreInt64(&a.lastBlackSharkUSBProbeUnix, now.UnixNano())
-	if !a.deviceManager.BlackSharkUSBInterfacePresent() {
-		return
-	}
-	a.takeOverBlackSharkUSB("blackshark-usb-takeover", "黑鲨：检测到 USB 接口，切换至 USB（当前走 BLE）")
+	a.takeOverBlackSharkUSB(generation, "blackshark-usb-takeover")
 }
 
 func healthReconnectBackoff(failures int32) time.Duration {

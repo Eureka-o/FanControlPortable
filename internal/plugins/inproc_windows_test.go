@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -26,6 +28,131 @@ func findTestGCC() string {
 		return path
 	}
 	return ""
+}
+
+func TestNotifySettingsChangedCoalescesLatestInprocPayload(t *testing.T) {
+	manager := NewManager(nil)
+	t.Cleanup(manager.StopAll)
+	runner := NewInprocRunner("test", "")
+	runner.running = true
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{}, 2)
+	var mutex sync.Mutex
+	var payloads []string
+	runner.invokeForTest = func(method string, payload json.RawMessage) (json.RawMessage, error) {
+		if method != "settings-changed" {
+			t.Errorf("unexpected invoke method: %s", method)
+		}
+		mutex.Lock()
+		payloads = append(payloads, string(payload))
+		call := len(payloads)
+		mutex.Unlock()
+		if call == 1 {
+			close(entered)
+			<-release
+		}
+		finished <- struct{}{}
+		return nil, nil
+	}
+	manager.mutex.Lock()
+	manager.inprocs[runner.id] = runner
+	manager.mutex.Unlock()
+	manager.settingsWorker(runner.id).bind(runner)
+
+	manager.NotifySettingsChanged(runner.id, map[string]any{"value": 1})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("first settings invocation did not start")
+	}
+	manager.NotifySettingsChanged(runner.id, map[string]any{"value": 2})
+	manager.NotifySettingsChanged(runner.id, map[string]any{"value": 3})
+	manager.NotifySettingsChanged(runner.id, map[string]any{"value": 4})
+	mutex.Lock()
+	gotWhileBlocked := len(payloads)
+	mutex.Unlock()
+	if gotWhileBlocked != 1 {
+		t.Fatalf("got %d calls while first invocation was blocked, want 1", gotWhileBlocked)
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Fatal("coalesced settings invocation did not finish")
+		}
+	}
+	mutex.Lock()
+	defer mutex.Unlock()
+	if len(payloads) != 2 || payloads[1] != `{"value":4}` {
+		t.Fatalf("got payloads %v, want first call plus latest payload", payloads)
+	}
+}
+
+func TestStopAndRebindDropsPendingOldInprocSettings(t *testing.T) {
+	manager := NewManager(nil)
+	t.Cleanup(manager.StopAll)
+	oldRunner := NewInprocRunner("test", "")
+	newRunner := NewInprocRunner("test", "")
+	oldRunner.running = true
+	newRunner.running = true
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	newCall := make(chan string, 1)
+	var mutex sync.Mutex
+	var oldPayloads []string
+	oldRunner.invokeForTest = func(_ string, payload json.RawMessage) (json.RawMessage, error) {
+		mutex.Lock()
+		oldPayloads = append(oldPayloads, string(payload))
+		call := len(oldPayloads)
+		mutex.Unlock()
+		if call == 1 {
+			close(entered)
+			<-release
+		}
+		return nil, nil
+	}
+	newRunner.invokeForTest = func(_ string, payload json.RawMessage) (json.RawMessage, error) {
+		newCall <- string(payload)
+		return nil, nil
+	}
+	manager.mutex.Lock()
+	manager.inprocs[oldRunner.id] = oldRunner
+	manager.mutex.Unlock()
+	worker := manager.settingsWorker(oldRunner.id)
+	worker.bind(oldRunner)
+
+	manager.NotifySettingsChanged(oldRunner.id, map[string]any{"value": "running-old"})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("first settings invocation did not start")
+	}
+	manager.NotifySettingsChanged(oldRunner.id, map[string]any{"value": "pending-old"})
+	manager.StopAll()
+	manager.mutex.Lock()
+	manager.inprocs[oldRunner.id] = newRunner
+	manager.mutex.Unlock()
+	worker = manager.settingsWorker(oldRunner.id)
+	worker.bind(newRunner)
+	manager.NotifySettingsChanged(newRunner.id, map[string]any{"value": "new-generation"})
+	close(release)
+
+	select {
+	case payload := <-newCall:
+		if payload != `{"value":"new-generation"}` {
+			t.Fatalf("new generation got stale payload %s", payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new generation settings invocation did not start")
+	}
+	time.Sleep(20 * time.Millisecond)
+	mutex.Lock()
+	defer mutex.Unlock()
+	if len(oldPayloads) != 1 {
+		t.Fatalf("old generation received pending payloads: %v", oldPayloads)
+	}
 }
 
 func TestInprocDLLLoadInvokeAndTelemetry(t *testing.T) {

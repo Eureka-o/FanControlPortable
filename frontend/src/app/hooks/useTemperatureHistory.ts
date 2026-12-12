@@ -1,9 +1,7 @@
 'use client';
 
-import { useMemo } from 'react';
-import { types } from '../../../wailsjs/go/models';
+import { useShallow } from 'zustand/react/shallow';
 import { selectTemperatureHistoryPoints, useAppStore } from '../store/app-store';
-import { applyPowerSpoofToHistoryPoints } from '../lib/power-spoof';
 
 export function useTemperatureHistory() {
   const points = useAppStore(selectTemperatureHistoryPoints);
@@ -14,14 +12,8 @@ export function useTemperatureHistory() {
   const loadTemperatureHistory = useAppStore((state) => state.loadTemperatureHistory);
   const setEnabled = useAppStore((state) => state.setTemperatureHistoryEnabled);
   const setRetentionHours = useAppStore((state) => state.setTemperatureHistoryRetentionHours);
-  const config = useAppStore((state) => state.config);
-  const displayPoints = useMemo(
-    () => applyPowerSpoofToHistoryPoints(points, config || ({} as types.AppConfig)),
-    [config, points],
-  );
-
   return {
-    points: displayPoints,
+    points,
     enabled,
     retentionHours,
     loading,
@@ -31,4 +23,15 @@ export function useTemperatureHistory() {
     source: enabled ? 'core' as const : 'session' as const,
     reload: () => loadTemperatureHistory(true),
   };
+}
+
+export function useHistoryPowerSpoofConfig() {
+  return useAppStore(useShallow(({ config }) => (
+    config?.powerSpoofEnabled ? {
+      cpuPowerSpoofPercent: config.cpuPowerSpoofPercent,
+      cpuPowerSpoofOffsetWatts: config.cpuPowerSpoofOffsetWatts,
+      gpuPowerSpoofPercent: config.gpuPowerSpoofPercent,
+      gpuPowerSpoofOffsetWatts: config.gpuPowerSpoofOffsetWatts,
+    } : undefined
+  )));
 }

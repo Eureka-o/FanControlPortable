@@ -5,6 +5,7 @@ import test from 'node:test';
 const source = readFileSync(new URL('../src/app/components/ControlPanel.tsx', import.meta.url), 'utf8');
 const appShellSource = readFileSync(new URL('../src/app/components/AppShell.tsx', import.meta.url), 'utf8');
 const fanCurveSource = readFileSync(new URL('../src/app/components/FanCurve.tsx', import.meta.url), 'utf8');
+const fanCurveHistorySource = readFileSync(new URL('../src/app/components/FanCurveHistory.tsx', import.meta.url), 'utf8');
 const fanControlSource = readFileSync(new URL('../src/app/components/settings/FanControlSection.tsx', import.meta.url), 'utf8');
 const deviceFeatureSource = readFileSync(new URL('../src/app/components/settings/DeviceFeaturePanel.tsx', import.meta.url), 'utf8');
 const systemSettingsSource = readFileSync(new URL('../src/app/components/settings/SystemSettingsSection.tsx', import.meta.url), 'utf8');
@@ -136,7 +137,7 @@ test('unifies settings section grouping, typography hierarchy, power spoof butto
   assert.match(systemSettingsSource, /controlPanel\.system\.groups\.appearance/);
   assert.match(systemSettingsSource, /controlPanel\.system\.groups\.monitoringAndHotkeys/);
   assert.match(systemSettingsSource, /controlPanel\.system\.groups\.startupAndConnection/);
-  assert.match(source, /device:\s*\([\s\S]*?<BlackSharkPanel \/>/);
+  assert.match(source, /device:\s*\([\s\S]*?<BlackSharkPanel\b/);
   assert.match(layoutSource, /text-\[15px\] font-semibold tracking-\[-0\.01em\] text-foreground/);
   assert.match(layoutSource, /text-\[13px\] leading-\[1\.45\] text-muted-foreground/);
   assert.match(fanControlSource, /powerSpoofConfigure/);
@@ -160,11 +161,11 @@ test('synchronizes persistent history controls across System Settings and Curve 
   assert.match(systemSettingsSource, /controlPanel\.system\.temperatureHistoryTitle/);
   assert.match(systemSettingsSource, /controlPanel\.system\.temperatureHistoryRetentionTitle/);
 
-  const historySectionStart = fanCurveSource.indexOf('data-theme-card="curve-history"');
-  const displayDialogStart = fanCurveSource.indexOf('data-theme-ui="history-display-dialog"');
+  const historySectionStart = fanCurveHistorySource.indexOf('data-theme-card="curve-history"');
+  const displayDialogStart = fanCurveHistorySource.indexOf('data-theme-ui="history-display-dialog"');
   assert.ok(historySectionStart >= 0 && displayDialogStart > historySectionStart);
-  const historyHeaderAndSummary = fanCurveSource.slice(historySectionStart, displayDialogStart);
-  const displayDialogBody = fanCurveSource.slice(displayDialogStart);
+  const historyHeaderAndSummary = fanCurveHistorySource.slice(historySectionStart, displayDialogStart);
+  const displayDialogBody = fanCurveHistorySource.slice(displayDialogStart);
 
   assert.match(historyHeaderAndSummary, /fanCurve\.history\.retention\.label/);
   assert.match(historyHeaderAndSummary, /HISTORY_RETENTION_HOUR_OPTIONS/);

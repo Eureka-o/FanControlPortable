@@ -31,6 +31,34 @@ func TestBlackSharkBLEProfileDisablesSendIntervalGate(t *testing.T) {
 	}
 }
 
+func TestBlackSharkBRB03ProfilesUseModelSpecificConnectionAndCapabilities(t *testing.T) {
+	for id, transport := range map[string]string{
+		BlackSharkBRB03ProfileID:    DeviceTransportBLE,
+		BlackSharkBRB03USBProfileID: DeviceTransportUSB,
+	} {
+		profile, ok := BuiltInDeviceProfileByID(id)
+		if !ok || !profile.BuiltIn || !IsBuiltInDeviceProfileID(id) || !IsBlackSharkBRB03ProfileID(id) {
+			t.Fatalf("%s is not a built-in BRB03 profile", id)
+		}
+		if IsBlackSharkDeviceProfileID(id) {
+			t.Fatalf("%s would incorrectly enter the Pro-only path", id)
+		}
+		caps := profile.Capabilities
+		if profile.Transport != transport || profile.SpeedUnit != FanSpeedUnitRPM ||
+			profile.SpeedRange != (DeviceSpeedRange{Min: 1200, Max: 4000, Step: 1}) ||
+			!caps.SupportsCustomSpeed || caps.SupportsScreen || caps.SupportsScreenImageTransfer {
+			t.Fatalf("unexpected BRB03 profile: %+v", profile)
+		}
+		if transport == DeviceTransportBLE {
+			ble := profile.Connection
+			if ble.BLENameFilter != "BS BRB03 Cooler" || ble.BLEServiceUUID != "ae30" ||
+				ble.BLEWriteCharacteristic != "ae10" || ble.BLENotifyCharacteristic != "ae04" || !ble.BLEWriteWithResponse {
+				t.Fatalf("unexpected BRB03 BLE profile: %+v", ble)
+			}
+		}
+	}
+}
+
 // TestBlackSharkImageTransferBudgetPerTransport 图传预算必须按通路取，且必须覆盖量到的成本。
 func TestBlackSharkImageTransferBudgetPerTransport(t *testing.T) {
 	if got := BlackSharkImageTransferBudget(DeviceTransportUSB); got != BlackSharkImageTransferTimeoutUSB {

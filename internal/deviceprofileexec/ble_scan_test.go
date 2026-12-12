@@ -287,6 +287,38 @@ func TestMatchedBLEAdvertisementStopsScanWithoutWaitingForTimeout(t *testing.T) 
 	}
 }
 
+func TestFullBLEDiscoveryCollectsLaterHigherPriorityAdvertisement(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	preferred := types.FlyDigiBS1Profile()
+	lower := types.BlackSharkBRB03Profile()
+	stopped := make(chan struct{})
+	devices, err := scanBLEAdvertisements(
+		ctx,
+		types.BLEScanParams{Profiles: []types.DeviceProfile{preferred, lower}},
+		func(report func(types.BLEDeviceInfo)) error {
+			report(types.BLEDeviceInfo{Address: "AA:00:00:00:00:03", Name: lower.Connection.BLENameFilter})
+			select {
+			case <-stopped:
+				return errors.New("discovery stopped at the first lower-priority advertisement")
+			default:
+			}
+			report(types.BLEDeviceInfo{Address: "AA:00:00:00:00:02", Name: preferred.Connection.BLENameFilter})
+			cancel()
+			select {
+			case <-stopped:
+				return nil
+			case <-time.After(time.Second):
+				return errors.New("discovery did not stop on cancellation")
+			}
+		},
+		func() error { close(stopped); return nil },
+	)
+	if err != nil || len(devices) != 2 {
+		t.Fatalf("full discovery returned %d advertisements, error %v", len(devices), err)
+	}
+}
+
 func TestBLEScanStopsWhenContextIsCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

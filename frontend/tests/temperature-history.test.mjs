@@ -8,10 +8,18 @@ import {
   SESSION_HISTORY_LIMIT,
   SESSION_HISTORY_RETENTION_MS,
   clampHistoryRetentionHours,
+  clipHistoryToRecentWindow,
+  downsampleHistoryPoints,
+  getHistoryWindowIndices,
   historyRetentionLimit,
   normalizeHistoryPoints,
   resolveHistoryRetentionHours,
 } from '../src/app/lib/temperature-history.ts';
+import { applyPowerSpoofToHistoryPoints, hasHistoryCpuPower } from '../src/app/lib/power-spoof.ts';
+
+const powerPoint = (timestamp, cpuPowerWatts, gpuPowerWatts) => ({
+  timestamp, cpuTemp: 60, gpuTemp: 55, fanRpm: 1500, cpuPowerWatts, gpuPowerWatts,
+});
 
 test('keeps the full rolling hour at the five-second core cadence', () => {
   const start = 1_800_000_000_000;
@@ -46,14 +54,61 @@ test('keeps 5-minute session fallback and renders full retained homepage history
 
   const statusSource = readFileSync(new URL('../src/app/components/DeviceStatus.tsx', import.meta.url), 'utf8');
   const panelStart = statusSource.indexOf('const TemperatureHistoryPanel = memo');
-  const panelEnd = statusSource.indexOf('/* ── Main component ── */');
+  const panelEnd = statusSource.indexOf('function resolveGpuReadMode');
   assert.ok(panelStart >= 0 && panelEnd > panelStart);
   const panelSource = statusSource.slice(panelStart, panelEnd);
 
-  assert.match(panelSource, /downsampleHistoryPoints\(retainedPoints,\s*600\)/);
+  assert.match(panelSource, /applyPowerSpoofToHistoryPoints\(downsampleHistoryPoints\(retainedPoints,\s*600\), powerSpoofConfig\)/);
   assert.doesNotMatch(panelSource, /clipHistoryToRecentWindow/);
   assert.match(panelSource, /fanCurve\.history\.retention\.hours[\s\S]*?count:\s*retentionHours/);
   assert.match(statusSource, /retentionHours=\{historyRetentionHours\}/);
+});
+
+test('binary history windows include both timestamp bounds and retain the prior sampling stride', () => {
+  const points = [0, 5, 5, 10, 15, 20, 20, 25].map((time, index) => powerPoint(time, index + 1));
+  const [start, end] = getHistoryWindowIndices(points, 5, 20);
+  assert.deepEqual([start, end], [1, 7]);
+  assert.deepEqual(
+    downsampleHistoryPoints(points, 3, start, end),
+    downsampleHistoryPoints(points.filter(({ timestamp }) => timestamp >= 5 && timestamp <= 20), 3),
+  );
+  assert.deepEqual(getHistoryWindowIndices(points, 5, 5), [1, 3]);
+  assert.deepEqual(getHistoryWindowIndices(points, 26, 30), [8, 8]);
+  assert.deepEqual(getHistoryWindowIndices(points, -5, -1), [0, 0]);
+  assert.deepEqual(getHistoryWindowIndices([], 5, 20), [0, 0]);
+  assert.equal(downsampleHistoryPoints(points, 100), points);
+});
+
+test('power spoofing after history windowing and sampling gives the same displayed samples', () => {
+  const points = Object.freeze([
+    Object.freeze(powerPoint(0, 2, 40)),
+    Object.freeze(powerPoint(5, 0)),
+    Object.freeze(powerPoint(10, 20, 5)),
+    Object.freeze(powerPoint(15, 10, 1)),
+    Object.freeze(powerPoint(20, 4, 8)),
+  ]);
+  const spoof = {
+    cpuPowerSpoofPercent: 150, cpuPowerSpoofOffsetWatts: -4,
+    gpuPowerSpoofPercent: 50, gpuPowerSpoofOffsetWatts: 2,
+  };
+  const select = (history) => downsampleHistoryPoints(clipHistoryToRecentWindow(history, 15), 2);
+  const display = applyPowerSpoofToHistoryPoints(select(points), spoof);
+  assert.deepEqual(display, select(applyPowerSpoofToHistoryPoints(points, spoof)));
+  assert.deepEqual(display.map(({ cpuPowerWatts, gpuPowerWatts }) => [cpuPowerWatts, gpuPowerWatts]), [
+    [0, undefined], [11, 2.5], [2, 6],
+  ]);
+  assert.equal(points[3].cpuPowerWatts, 10);
+  assert.equal(applyPowerSpoofToHistoryPoints(points, undefined), points);
+});
+
+test('monitor availability uses transformed watts across the entire retained history', () => {
+  const points = [powerPoint(0, 0.04), powerPoint(65_000, 0), powerPoint(125_000)];
+  const spoof = { cpuPowerSpoofPercent: 200, cpuPowerSpoofOffsetWatts: 0 };
+  const latestMinute = clipHistoryToRecentWindow(points, 60_000);
+  assert.equal(hasHistoryCpuPower(latestMinute, spoof, 0.05), false);
+  assert.equal(hasHistoryCpuPower(points, spoof, 0.05), true);
+  assert.equal(hasHistoryCpuPower(points, undefined, 0.05), false);
+  assert.equal(hasHistoryCpuPower(points, { ...spoof, cpuPowerSpoofOffsetWatts: -1 }, 0.05), false);
 });
 
 test('hydrates and syncs persisted temperatureHistoryEnabled without locking init on error', () => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const statusSource = readFileSync(new URL('../src/app/components/DeviceStatus.tsx', import.meta.url), 'utf8');
-const curveSource = readFileSync(new URL('../src/app/components/FanCurve.tsx', import.meta.url), 'utf8');
+const curveSource = readFileSync(new URL('../src/app/components/FanCurveHistory.tsx', import.meta.url), 'utf8');
 // recharts 图表组件已拆进独立分包文件，图表内部实现断言读这份源码。
 const chartSource = readFileSync(new URL('../src/app/components/fan-curve-charts.tsx', import.meta.url), 'utf8');
 const preferencesSource = readFileSync(new URL('../src/app/hooks/useHistoryDisplayPreferences.ts', import.meta.url), 'utf8');
@@ -96,7 +96,7 @@ test('keeps independent home chart visibility and supports total power in the th
 
 test('keeps raw history values and relies on monotone rendering for light smoothing', () => {
   assert.doesNotMatch(curveSource, /smoothHistoryChartData/);
-  assert.equal((curveSource.match(/data=\{historyDisplayData\}/g) || []).length, 2);
+  assert.equal((curveSource.match(/data=\{zoomedHistoryChartData\}/g) || []).length, 2);
   assert.equal((chartSource.match(/type="monotone"/g) || []).length >= 4, true);
   assert.match(curveSource, /for \(const point of zoomedHistoryChartData\)/);
   assert.doesNotMatch(curveSource, /detectAbruptHistoryPoints|historyAbruptPoints|-abrupt-/);

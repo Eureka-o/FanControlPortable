@@ -24,6 +24,7 @@ type Manager struct {
 	reloadLocks          map[string]*sync.Mutex
 	sidecars             map[string]*SidecarRunner
 	inprocs              map[string]*InprocRunner
+	settingsWorkers      map[string]*inprocSettingsWorker
 	pendingRst           map[string]bool
 	pluginsDir           string
 	configDir            string
@@ -48,6 +49,7 @@ func NewManager(logger types.Logger) *Manager {
 		reloadLocks:      make(map[string]*sync.Mutex),
 		sidecars:         make(map[string]*SidecarRunner),
 		inprocs:          make(map[string]*InprocRunner),
+		settingsWorkers:  make(map[string]*inprocSettingsWorker),
 		pendingRst:       make(map[string]bool),
 	}
 }
@@ -499,7 +501,125 @@ func (m *Manager) startInprocOnStartup(info PluginInfo, manifest Manifest) error
 
 	settingsMap, _ := LoadPluginSettings(configDir, info.ID, manifest.Settings)
 	settingsBytes, _ := json.Marshal(settingsMap)
-	return existing.LoadAndStart(settingsBytes)
+	if err := existing.LoadAndStart(settingsBytes); err != nil {
+		return err
+	}
+	m.settingsWorker(info.ID).bind(existing)
+	return nil
+}
+
+type inprocSettingsWorker struct {
+	mutex      sync.Mutex
+	runner     *InprocRunner
+	generation uint64
+	pending    json.RawMessage
+	wake       chan struct{}
+	done       chan struct{}
+	stopRunner *InprocRunner
+	inFlight   bool
+	stopped    bool
+	onStop     func(error)
+}
+
+func newInprocSettingsWorker(onStop func(error)) *inprocSettingsWorker {
+	w := &inprocSettingsWorker{wake: make(chan struct{}, 1), done: make(chan struct{}), onStop: onStop}
+	go w.run()
+	return w
+}
+
+func (w *inprocSettingsWorker) bind(runner *InprocRunner) {
+	w.mutex.Lock()
+	if w.stopped {
+		w.mutex.Unlock()
+		return
+	}
+	w.generation++
+	w.runner = runner
+	w.pending = nil
+	w.mutex.Unlock()
+}
+
+func (w *inprocSettingsWorker) stop() *InprocRunner {
+	w.mutex.Lock()
+	if w.stopped {
+		w.mutex.Unlock()
+		return nil
+	}
+	w.stopped = true
+	w.generation++
+	runner := w.runner
+	w.runner = nil
+	w.pending = nil
+	close(w.done)
+	if w.inFlight {
+		w.stopRunner = runner
+		runner = nil
+	}
+	w.mutex.Unlock()
+	return runner
+}
+
+func (w *inprocSettingsWorker) notify(payload json.RawMessage) {
+	w.mutex.Lock()
+	if w.stopped {
+		w.mutex.Unlock()
+		return
+	}
+	w.pending = append(w.pending[:0], payload...)
+	w.mutex.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *inprocSettingsWorker) run() {
+	for {
+		select {
+		case <-w.done:
+			return
+		case <-w.wake:
+		}
+		w.mutex.Lock()
+		runner, generation := w.runner, w.generation
+		payload := append(json.RawMessage(nil), w.pending...)
+		w.pending = nil
+		current := !w.stopped && runner != nil && payload != nil && w.generation == generation
+		if current {
+			w.inFlight = true
+		}
+		w.mutex.Unlock()
+		if !current {
+			continue
+		}
+		_, _ = runner.Invoke("settings-changed", payload)
+		w.mutex.Lock()
+		w.inFlight = false
+		stopRunner := w.stopRunner
+		w.stopRunner = nil
+		w.mutex.Unlock()
+		if stopRunner != nil {
+			if err := stopRunner.Stop(); err != nil && w.onStop != nil {
+				w.onStop(err)
+			}
+		}
+	}
+}
+
+func (m *Manager) settingsWorker(pluginID string) *inprocSettingsWorker {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if m.settingsWorkers == nil {
+		m.settingsWorkers = make(map[string]*inprocSettingsWorker)
+	}
+	worker := m.settingsWorkers[pluginID]
+	if worker == nil {
+		worker = newInprocSettingsWorker(func(err error) {
+			m.logError("inproc plugin stop failed: %v", err)
+		})
+		m.settingsWorkers[pluginID] = worker
+	}
+	return worker
 }
 
 // SetExternalEnabled applies enable/disable for an external plugin:
@@ -651,9 +771,13 @@ func (m *Manager) NotifySettingsChanged(pluginID string, values map[string]any) 
 	if inproc != nil {
 		payload, err := json.Marshal(values)
 		if err == nil {
-			go func(runner *InprocRunner, raw json.RawMessage) {
-				_, _ = runner.Invoke("settings-changed", raw)
-			}(inproc, payload)
+			worker := m.settingsWorker(pluginID)
+			worker.mutex.Lock()
+			bound := worker.runner == inproc
+			worker.mutex.Unlock()
+			if bound {
+				worker.notify(payload)
+			}
 		}
 	}
 }
@@ -853,9 +977,20 @@ func (m *Manager) StopAll() {
 	for _, r := range m.inprocs {
 		inprocs = append(inprocs, r)
 	}
+	workersByID := m.settingsWorkers
+	m.settingsWorkers = make(map[string]*inprocSettingsWorker)
 	m.ctx = nil
 	m.cancel = nil
 	m.mutex.Unlock()
+	stoppedInproc := make(map[string]bool, len(workersByID))
+	for id, w := range workersByID {
+		stoppedInproc[id] = true
+		if runner := w.stop(); runner != nil {
+			if err := runner.Stop(); err != nil {
+				m.logError("inproc plugin stop failed: %v", err)
+			}
+		}
+	}
 
 	for _, r := range sidecars {
 		if err := r.Stop(); err != nil {
@@ -863,6 +998,9 @@ func (m *Manager) StopAll() {
 		}
 	}
 	for _, r := range inprocs {
+		if stoppedInproc[r.id] {
+			continue
+		}
 		if err := r.Stop(); err != nil {
 			m.logError("inproc plugin stop failed: %v", err)
 		}

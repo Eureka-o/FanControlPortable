@@ -806,8 +806,8 @@ func (a *CoreApp) connectLastSuccessfulForReconnect(ctx context.Context, cfg typ
 	defer leavePhase()
 	connected, info, handled := a.reconnectLastSuccessfulDevice(ctx, cfg, func(profile types.DeviceProfile) (bool, map[string]string) {
 		if types.IsNativeDeviceTransport(profile.Transport) {
-			if types.IsBlackSharkDeviceProfileID(profile.ID) {
-				return a.deviceManager.ConnectBlackSharkPreferredNative(ctx)
+			if types.IsBlackSharkFamilyProfileID(profile.ID) {
+				return a.deviceManager.ConnectKnownBlackSharkNative(ctx, profile)
 			}
 			return a.deviceManager.ConnectNativeProfileContext(ctx, profile)
 		}
@@ -904,7 +904,7 @@ func shouldTryBlackSharkFirst(activeProfileID string) bool {
 	if strings.TrimSpace(activeProfileID) == "" {
 		return true
 	}
-	return types.IsBlackSharkDeviceProfileID(activeProfileID)
+	return types.IsBlackSharkFamilyProfileID(activeProfileID)
 }
 
 func reconnectTransport(
@@ -1139,37 +1139,44 @@ func (a *CoreApp) onSupportedBLEArrival(devicePath string) {
 	a.requestReconnect("ble-interface-arrival", []time.Duration{0})
 }
 
-// onBlackSharkUSBArrival 是 USB 设备接口到达的通知回调（注册点见 lifecycle.go）。
-//
-// 官方靠 USB 热插拔回调做到"插上即接管"（见 docs/blackshark-brb02-access-notes.md），
-// 这条就是它对应的实现：与上面两条"还没连上才重连"的回调相反，这里**已连着**才是要切的前提，
-// 所以判据用 blackSharkShouldTakeOverUSB 而不是 shouldReconnectOnNativeArrival。
-// 通知本身不带 VID/PID 过滤（走 WinUSB 的设备不会触发 HID 那条），故再用存在性探针确认一次。
-func (a *CoreApp) onBlackSharkUSBArrival(devicePath string) {
-	if !a.blackSharkShouldTakeOverUSB() {
+// WinUSB arrivals do not generate HID notifications.
+func (a *CoreApp) onBlackSharkUSBArrival(_ string) {
+	if !a.blackSharkUSBTakeoverAllowed() {
 		return
 	}
-	if !a.deviceManager.BlackSharkUSBInterfacePresent() {
+	generation := a.deviceManager.BlackSharkBLEConnectionGeneration()
+	if generation == 0 {
+		if !a.deviceManager.IsConnected() {
+			a.requestReconnect("blackshark-usb-arrival", []time.Duration{0})
+		}
 		return
 	}
-	a.takeOverBlackSharkUSB("blackshark-usb-arrival", "黑鲨：USB 接口到达，切换至 USB（原走 BLE）: "+devicePath)
+	a.takeOverBlackSharkUSB(generation, "blackshark-usb-arrival")
 }
 
-func (a *CoreApp) takeOverBlackSharkUSB(reason, logMsg string) {
-	if a == nil {
-		return
-	}
+func (a *CoreApp) takeOverBlackSharkUSB(generation uint64, reason string) {
 	a.safeGo("blackshark-usb-takeover@"+reason, func() {
 		a.connectMutex.Lock()
-		if !a.blackSharkShouldTakeOverUSB() || !a.deviceManager.BlackSharkUSBInterfacePresent() {
-			a.connectMutex.Unlock()
+		defer a.connectMutex.Unlock()
+		if !a.blackSharkUSBTakeoverAllowed() {
 			return
 		}
-		a.logInfo("%s", logMsg)
-		newDeviceConnectionFlow(a).disconnectForSwitch()
-		a.connectMutex.Unlock()
-
-		a.requestReconnect(reason, []time.Duration{0})
+		replacement, info := a.deviceManager.TakeOverBlackSharkUSB(generation, a.blackSharkConnectionAllowed)
+		if replacement == 0 || a.deviceManager.ConnectionGeneration() != replacement {
+			return
+		}
+		if !a.blackSharkConnectionAllowed() {
+			a.deviceManager.DisconnectIfConnectionGeneration(replacement)
+			return
+		}
+		if info == nil || !a.deviceManager.IsConnected() {
+			a.onDeviceDisconnect()
+			return
+		}
+		a.finishSuccessfulDeviceConnection(info, reason)
+		if a.configManager.Get().IgnoreDeviceOnReconnect {
+			a.reapplyConfigAfterReconnect()
+		}
 	})
 }
 
@@ -1393,15 +1400,24 @@ func (a *CoreApp) finishSuccessfulDeviceConnection(deviceInfo map[string]string,
 	if _, _, err := a.applyConnectedRuntimeCurveState(); err != nil {
 		a.logError("sync runtime device curve failed: %v", err)
 	}
+	if a.deviceManager.IsBRB03Active() {
+		if err := a.deviceManager.SetBlackSharkHostInfoRefreshInterval(blackSharkSysInfoInterval, a.blackSharkHostInfoPushEntries); err != nil {
+			a.logError("启动风神温度同步失败: %v", err)
+		}
+	}
 
 	// 连上后延后一拍再记档案并同步设备温控参照源：这两件事必须放在连接流程之外，
 	// 否则 1500ms 的等待会拖住连接响应。
 	rememberID := strings.TrimSpace(deviceInfo["profileId"])
 	rememberTransport := strings.TrimSpace(deviceInfo["transport"])
+	generation := a.deviceManager.ConnectionGeneration()
 	a.safeGo("postConnectSync@"+caller, func() {
 		// 1500ms：连接刚建立时设备侧还在初始化（回读通道也可能刚开），太早发会打空；
 		// 这个节奏与下面 startTemperatureMonitoring 一致。
 		time.Sleep(1500 * time.Millisecond)
+		if a.deviceManager.ConnectionGeneration() != generation {
+			return
+		}
 		if rememberID != "" {
 			a.rememberConnectedDeviceProfile(rememberID, rememberTransport)
 		}

@@ -9,20 +9,32 @@ namespace FanControl.TempBridge
     {
         private const int ProbeIntervalSeconds = 10;
         private const int DeepIdleProbeIntervalSeconds = 30;
-        private const int ActiveSamplesToWake = 1;
         private const int IdleSamplesToSleep = 3;
         private const int DeepIdleSamplesThreshold = IdleSamplesToSleep * 2;
         private const long SlowProbeLogThresholdMs = 200;
 
         private readonly object stateLock = new object();
-        private DateTime lastProbeUtc = DateTime.MinValue;
-        private int activeSamples;
+        private readonly Func<long> timestamp;
+        private readonly Func<WaitCallback, bool> queueProbe;
+        private readonly Func<GpuProbeTiming, GpuActivityStatus> detect;
+        private long? lastProbeAt;
         private int idleSamples;
         private bool gpuPollingActive;
         private bool lastHasDiscreteGpu;
         private string lastDetail = string.Empty;
         private bool probeRunning;
         private int probeGeneration;
+
+        internal GpuReadCoordinator(
+            Func<long> timestamp = null,
+            Func<WaitCallback, bool> queueProbe = null,
+            Func<GpuProbeTiming, GpuActivityStatus> detect = null)
+        {
+            this.timestamp = timestamp ?? Stopwatch.GetTimestamp;
+            this.queueProbe = queueProbe ?? ThreadPool.QueueUserWorkItem;
+            var wmiFallback = new GpuWmiFallback();
+            this.detect = detect ?? (timing => GpuActivityDetector.Detect(timing, wmiFallback));
+        }
 
         public bool ShouldPollGpu(HardwareProfile profile, Action<string> log)
         {
@@ -31,12 +43,14 @@ namespace FanControl.TempBridge
             {
                 lock (stateLock)
                 {
-                    probeGeneration++;
-                    probeRunning = false;
+                    if (lastHasDiscreteGpu)
+                    {
+                        probeGeneration++;
+                        lastProbeAt = null;
+                    }
                     lastHasDiscreteGpu = false;
                     lastDetail = "integrated GPU profile";
                     gpuPollingActive = true;
-                    activeSamples = 0;
                     idleSamples = 0;
                 }
                 return true;
@@ -45,16 +59,17 @@ namespace FanControl.TempBridge
             bool shouldQueueProbe = false;
             bool cachedGpuPollingActive;
             int generation = 0;
-            DateTime now = DateTime.UtcNow;
+            long now = timestamp();
             lock (stateLock)
             {
                 lastHasDiscreteGpu = true;
                 int probeIntervalSeconds = (!gpuPollingActive && idleSamples >= DeepIdleSamplesThreshold)
                     ? DeepIdleProbeIntervalSeconds
                     : ProbeIntervalSeconds;
-                if (!probeRunning && (now - lastProbeUtc).TotalSeconds >= probeIntervalSeconds)
+                if (!probeRunning && (!lastProbeAt.HasValue
+                    || now - lastProbeAt.Value >= probeIntervalSeconds * Stopwatch.Frequency))
                 {
-                    lastProbeUtc = now;
+                    lastProbeAt = now;
                     probeRunning = true;
                     generation = probeGeneration;
                     shouldQueueProbe = true;
@@ -64,7 +79,21 @@ namespace FanControl.TempBridge
 
             if (shouldQueueProbe)
             {
-                ThreadPool.QueueUserWorkItem(_ => ProbeGpuActivity(log, true, generation));
+                bool queued = false;
+                try
+                {
+                    queued = queueProbe(_ => ProbeGpuActivity(log, generation));
+                }
+                finally
+                {
+                    if (!queued)
+                    {
+                        lock (stateLock)
+                        {
+                            probeRunning = false;
+                        }
+                    }
+                }
             }
 
             return cachedGpuPollingActive;
@@ -103,76 +132,59 @@ namespace FanControl.TempBridge
             }
         }
 
-        private void ProbeGpuActivity(Action<string> log, bool expectDiscreteGpu, int generation)
+        private void ProbeGpuActivity(Action<string> log, int generation)
         {
-            var stopwatch = Stopwatch.StartNew();
+            lock (stateLock)
+            {
+                if (generation != probeGeneration)
+                {
+                    probeRunning = false;
+                    return;
+                }
+            }
+
+            GpuProbeTiming timing = null;
             GpuActivityStatus status;
             try
             {
-                status = GpuActivityDetector.Detect();
+                timing = log != null ? new GpuProbeTiming() : null;
+                status = detect(timing);
             }
             catch (Exception ex)
             {
                 status = new GpuActivityStatus
                 {
                     HasDiscreteGpu = true,
-                    IsActive = false,
-                    Detail = "GPU activity probe failed: " + ex.Message
+                    Detail = "GPU activity unavailable: " + ex.Message
                 };
             }
 
             bool changed = false;
             bool pollingActive = false;
             string detail = status.Detail ?? string.Empty;
+            string timingDetail = timing?.Finish(SlowProbeLogThresholdMs);
             lock (stateLock)
             {
-                if (generation != probeGeneration)
-                {
-                    return;
-                }
-
                 probeRunning = false;
-                lastHasDiscreteGpu = status.HasDiscreteGpu || expectDiscreteGpu;
-                lastDetail = detail;
-
-                if (!status.HasDiscreteGpu)
+                if (generation == probeGeneration)
                 {
-                    bool wasActiveWithoutDiscrete = gpuPollingActive;
-                    if (expectDiscreteGpu)
-                    {
-                        RecordIdleSampleLocked();
-                    }
-                    else
-                    {
-                        gpuPollingActive = true;
-                        activeSamples = 0;
-                        idleSamples = 0;
-                    }
-                    changed = wasActiveWithoutDiscrete != gpuPollingActive;
-                    pollingActive = gpuPollingActive;
-                }
-                else
-                {
+                    lastDetail = detail;
                     bool wasActive = gpuPollingActive;
-                    if (status.IsActive)
+                    if (status.IsActive == false)
                     {
-                        activeSamples++;
-                        idleSamples = 0;
-                        if (activeSamples >= ActiveSamplesToWake)
-                        {
-                            gpuPollingActive = true;
-                        }
-                    }
-                    else
-                    {
-                        idleSamples++;
-                        activeSamples = 0;
+                        idleSamples = Math.Min(idleSamples + 1, DeepIdleSamplesThreshold);
                         if (idleSamples >= IdleSamplesToSleep)
-                        {
                             gpuPollingActive = false;
-                        }
                     }
-
+                    else if (status.IsActive == true)
+                    {
+                        idleSamples = 0;
+                        gpuPollingActive = true;
+                    }
+                    else if (gpuPollingActive)
+                    {
+                        idleSamples = 0;
+                    }
                     changed = wasActive != gpuPollingActive;
                     pollingActive = gpuPollingActive;
                 }
@@ -183,19 +195,9 @@ namespace FanControl.TempBridge
                 log("GPU auto read " + (pollingActive ? "enabled" : "paused") + ": " + detail);
             }
 
-            if (stopwatch.ElapsedMilliseconds >= SlowProbeLogThresholdMs && log != null)
+            if (timingDetail != null)
             {
-                log("GPU activity probe completed in " + stopwatch.ElapsedMilliseconds + " ms: " + detail);
-            }
-        }
-
-        private void RecordIdleSampleLocked()
-        {
-            idleSamples++;
-            activeSamples = 0;
-            if (idleSamples >= IdleSamplesToSleep)
-            {
-                gpuPollingActive = false;
+                log("Slow GPU activity probe (" + timingDetail + "): " + detail);
             }
         }
 

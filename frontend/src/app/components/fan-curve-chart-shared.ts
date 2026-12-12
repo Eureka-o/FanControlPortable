@@ -7,6 +7,21 @@ import { HISTORY_TIMELINE_EVENT_ORDER } from '../hooks/useHistoryDisplayPreferen
 // 纵轴下端定为 0（与横轴口径一致）。`YAxis` 与拖拽的 Y 映射都必须用它 ——
 // 两边各写一个数就会漂（拖拽把光标位置按错误的域换算成转速）。
 export const FAN_CURVE_AXIS_MIN_SPEED = 0;
+export const FAN_CURVE_TEMP_STEP = 5;
+const FAN_CURVE_MIN_TEMP = 20;
+const FAN_CURVE_MAX_TEMP = 110;
+export const DEFAULT_CURVE_TEMPERATURE_RANGE = {
+  min: FAN_CURVE_MIN_TEMP,
+  max: FAN_CURVE_MAX_TEMP,
+  ticks: Array.from(
+    { length: (FAN_CURVE_MAX_TEMP - FAN_CURVE_MIN_TEMP) / FAN_CURVE_TEMP_STEP + 1 },
+    (_, index) => FAN_CURVE_MIN_TEMP + index * FAN_CURVE_TEMP_STEP,
+  ),
+};
+
+export function normalizeSpeedValue(value: number, minSpeed: number, maxSpeed: number) {
+  return Math.max(minSpeed, Math.min(maxSpeed, Math.round(value)));
+}
 
 export function formatSpeedValue(value: number) {
   if (!Number.isFinite(value)) {

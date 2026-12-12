@@ -29,6 +29,7 @@ import {
 } from '../../lib/fan-speed';
 import { useLocale } from '../../lib/i18n';
 import { apiService } from '../../services/api';
+import { useAppStore } from '../../store/app-store';
 import { Input } from '@/components/ui/input';
 import {
   Badge,
@@ -50,8 +51,6 @@ interface FanControlSectionProps {
   config: types.AppConfig;
   onConfigChange: (config: types.AppConfig) => void;
   isConnected: boolean;
-  fanData: types.FanData | null;
-  temperature: types.TemperatureData | null;
   runtimeDeviceProfile?: types.DeviceProfile | null;
   supportsCustomSpeed: boolean;
   isActive?: boolean;
@@ -85,8 +84,6 @@ export default function FanControlSection({
   config,
   onConfigChange,
   isConnected,
-  fanData,
-  temperature,
   runtimeDeviceProfile,
   supportsCustomSpeed,
   isActive = true,
@@ -102,7 +99,7 @@ export default function FanControlSection({
   const [gpuPowerSpoofPercentDraft, setGpuPowerSpoofPercentDraft] = useState(100);
   const [gpuPowerSpoofOffsetDraft, setGpuPowerSpoofOffsetDraft] = useState(0);
   const overviewRuntimeProfile = isConnected ? runtimeDeviceProfile : null;
-  const overviewSpeedUnit = getFanSpeedUnit(fanData as any, config as any, overviewRuntimeProfile as any);
+  const overviewSpeedUnit = useAppStore((state) => getFanSpeedUnit(state.fanData, config, overviewRuntimeProfile));
   const overviewSpeedLabel = fanSpeedUnitLabel(overviewSpeedUnit);
   const overviewSpeedRange = useMemo(() => getFanSpeedRange(config as any, overviewSpeedUnit, overviewRuntimeProfile as any), [config, overviewRuntimeProfile, overviewSpeedUnit]);
   const defaultCustomSpeed = useMemo(() => {
@@ -119,7 +116,7 @@ export default function FanControlSection({
   );
   const customSpeedMinLabel = `${formatFanSpeedValue(overviewSpeedRange.min)}${overviewSpeedLabel}`;
   const customSpeedMaxLabel = `${formatFanSpeedValue(overviewSpeedRange.max)}${overviewSpeedLabel}`;
-  const driverMinActivePercent = getDriverMinActivePercent(fanData);
+  const driverMinActivePercent = useAppStore((state) => getDriverMinActivePercent(state.fanData));
 
   const sampleCountOptions = useMemo(
     () => SAMPLE_COUNT_OPTIONS.map((item) => ({ value: item.value, label: t(item.labelKey) })),
@@ -378,7 +375,6 @@ export default function FanControlSection({
 
         <TemperatureBaselineSection
           config={config}
-          temperature={temperature}
           loadingStates={loadingStates}
           isActive={isActive}
           onTempSourceChange={handleTempSourceChange}

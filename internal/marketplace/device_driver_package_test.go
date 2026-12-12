@@ -107,6 +107,12 @@ func TestDeviceDriverPackageTransaction(t *testing.T) {
 
 			var phases []string
 			lifecycle := DeviceDriverPackageLifecycle{
+				ValidateLuaSource: func(driverID, scriptName, source string) error {
+					if driverID != "test-driver" || scriptName != "driver.lua" || source != newDriver {
+						t.Fatalf("unexpected Lua validation request: id=%q entry=%q source=%q", driverID, scriptName, source)
+					}
+					return nil
+				},
 				Prepare: func(preparedID string) error {
 					if preparedID != id {
 						t.Fatalf("preparing ID %q, want %q", preparedID, id)
@@ -156,6 +162,56 @@ func TestDeviceDriverPackageTransaction(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestInstallDeviceDriverRejectsLuaWithoutCoreValidation(t *testing.T) {
+	const newDriver = `return {connect = function() end, set_target = function() end}`
+	path := writeDriverTestZip(t, testDeviceDriverManifest, map[string]string{"driver.lua": newDriver})
+	driversDir := t.TempDir()
+	prepared := false
+	_, err := InstallDeviceDriverFromZip(path, driversDir, "test-driver", plugins.CurrentPlatform(), "3.0.0", DeviceDriverPackageLifecycle{
+		Prepare: func(string) error { prepared = true; return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "核心不支持") {
+		t.Fatalf("error = %v; want missing Core validation error", err)
+	}
+	if prepared {
+		t.Fatal("package lifecycle started before Core Lua validation")
+	}
+}
+
+func TestInstallDeviceDriverCoreValidationRejectsBeforePrepare(t *testing.T) {
+	const newDriver = `return {connect = function() end, set_target = function() end}`
+	path := writeDriverTestZip(t, testDeviceDriverManifest, map[string]string{"driver.lua": newDriver})
+	prepared := false
+	_, err := InstallDeviceDriverFromZip(path, t.TempDir(), "test-driver", plugins.CurrentPlatform(), "3.0.0", DeviceDriverPackageLifecycle{
+		ValidateLuaSource: func(_, _, _ string) error { return errors.New("old core rejected Lua validation") },
+		Prepare:           func(string) error { prepared = true; return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "old core rejected") {
+		t.Fatalf("error = %v; want Core rejection", err)
+	}
+	if prepared {
+		t.Fatal("package lifecycle started after Core rejected Lua validation")
+	}
+}
+
+func TestInstallDeviceDriverRejectsOversizedLuaBeforeCoreAndPrepare(t *testing.T) {
+	path := writeDriverTestZip(t, testDeviceDriverManifest, map[string]string{
+		"driver.lua": strings.Repeat(" ", MaxLuaDriverSourceBytes+1),
+	})
+	coreCalled := false
+	prepareCalled := false
+	_, err := InstallDeviceDriverFromZip(path, t.TempDir(), "test-driver", plugins.CurrentPlatform(), "3.0.0", DeviceDriverPackageLifecycle{
+		ValidateLuaSource: func(_, _, _ string) error { coreCalled = true; return nil },
+		Prepare:           func(string) error { prepareCalled = true; return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "大小限制") {
+		t.Fatalf("error = %v; want Lua size limit error", err)
+	}
+	if coreCalled || prepareCalled {
+		t.Fatalf("validation phases ran for oversized source: core=%t prepare=%t", coreCalled, prepareCalled)
 	}
 }
 

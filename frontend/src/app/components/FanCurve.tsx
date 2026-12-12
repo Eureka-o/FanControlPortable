@@ -7,7 +7,6 @@ import {
   RotateCw,
   Check,
   X,
-  History,
   Info,
   Spline,
   Plus,
@@ -19,9 +18,6 @@ import {
   Pencil,
   Radar,
   Settings2,
-  GripVertical,
-  ArrowUp,
-  ArrowDown,
   AudioLines,
   Ear,
   TriangleAlert,
@@ -35,11 +31,8 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { Input } from '@/components/ui/input';
 import { apiService } from '../services/api';
-import { useTemperatureHistory } from '../hooks/useTemperatureHistory';
-import { HISTORY_SERIES_ORDER, HISTORY_TIMELINE_EVENT_ORDER, useHistoryDisplayPreferences } from '../hooks/useHistoryDisplayPreferences';
 import { useLocale } from '../lib/i18n';
-import { getFanSpeedUnit, getFanSpeedRange, getFanSpeedTicks, fanSpeedUnitLabel, getDriverMinActivePercent, type FanSpeedUnit } from '../lib/fan-speed';
-import { downsampleHistoryPoints, HISTORY_RETENTION_HOUR_OPTIONS, type HistorySeriesKey, type TemperatureHistoryPoint } from '../lib/temperature-history';
+import { getFanSpeedUnit, getFanSpeedRange, getFanSpeedTicks, fanSpeedUnitLabel, getDriverMinActivePercent } from '../lib/fan-speed';
 import {
   cancelCurveEditorSwitch,
   createCurveEditorSession,
@@ -95,22 +88,14 @@ import {
   supportsManualGearsFromCapabilities,
   type ManualGearRpmMap,
 } from '../lib/manualGearPresets';
-import {
-  FAN_CURVE_AXIS_MIN_SPEED,
-  TIMELINE_EVENT_COLORS,
-  formatPowerValue,
-  formatSpeedValue,
-} from './fan-curve-chart-shared';
-// 仅类型引用（编译期整体擦除）：不会把 recharts 图表 chunk 拉回主包。
-import type { HistorySeriesMeta, HistoryStatisticsData, HistoryStatisticsMarker } from './fan-curve-charts';
+import { DEFAULT_CURVE_TEMPERATURE_RANGE, FAN_CURVE_AXIS_MIN_SPEED, FAN_CURVE_TEMP_STEP, formatSpeedValue, normalizeSpeedValue } from './fan-curve-chart-shared';
+import { FanCurveHistory } from './FanCurveHistory';
+import { isBlackSharkBRB03Profile } from '../lib/blackshark-profile';
 
-const FAN_CURVE_MIN_TEMP = 20;
-const FAN_CURVE_MAX_TEMP = 110;
-const FAN_CURVE_TEMP_STEP = 5;
-const DEFAULT_CURVE_LENGTH = ((FAN_CURVE_MAX_TEMP - FAN_CURVE_MIN_TEMP) / FAN_CURVE_TEMP_STEP) + 1;
+const { min: FAN_CURVE_MIN_TEMP, max: FAN_CURVE_MAX_TEMP, ticks: FAN_CURVE_TEMPERATURE_TICKS } = DEFAULT_CURVE_TEMPERATURE_RANGE;
+const DEFAULT_CURVE_LENGTH = FAN_CURVE_TEMPERATURE_TICKS.length;
 const RPM_RECOMMENDED_MIN = 1000;
 const RPM_HARD_FLOOR_WARN = 800;
-const FAN_CURVE_TEMPERATURE_TICKS = Array.from({ length: DEFAULT_CURVE_LENGTH }, (_, i) => FAN_CURVE_MIN_TEMP + i * FAN_CURVE_TEMP_STEP);
 
 // 黑鲨四个可拖点的设备工作范围是 10–100℃；飞智及通用曲线仍使用 20–110℃。
 const BLACKSHARK_CURVE_AXIS_MIN_TEMP = 10;
@@ -169,10 +154,6 @@ function normalizeTargetTemp(value: number) {
   return Math.max(SMART_CONTROL_TARGET_TEMP_MIN, Math.min(SMART_CONTROL_TARGET_TEMP_MAX, Math.round(value)));
 }
 
-function normalizeSpeedValue(value: number, minSpeed: number, maxSpeed: number) {
-  return Math.max(minSpeed, Math.min(maxSpeed, Math.round(value)));
-}
-
 function learnedOffsetTicksToPercent(value: number) {
   if (!Number.isFinite(value)) {
     return 0;
@@ -183,45 +164,6 @@ function learnedOffsetTicksToPercent(value: number) {
 function learnedOffsetForDisplay(value: number, speedUnit: string) {
   return speedUnit === 'percent' ? learnedOffsetTicksToPercent(value) : value;
 }
-
-const MIN_VALID_POWER_WATTS = 0.05;
-
-function getAvailableTotalPowerWatts(point: TemperatureHistoryPoint) {
-  const rawCpu = Number(point.cpuPowerWatts || 0);
-  const rawGpu = Number(point.gpuPowerWatts || 0);
-  const cpu = Number.isFinite(rawCpu) && rawCpu >= MIN_VALID_POWER_WATTS ? rawCpu : 0;
-  const gpu = Number.isFinite(rawGpu) && rawGpu >= MIN_VALID_POWER_WATTS ? rawGpu : 0;
-  const total = cpu + gpu;
-  return total >= MIN_VALID_POWER_WATTS ? Math.round(total * 10) / 10 : undefined;
-}
-
-// formatSpeedValue / formatPowerValue / HistoryChartPoint（图表数据点类型）挪到了
-// ./fan-curve-chart-shared 与 ./fan-curve-charts：图表分包与主包共用同一份实现。
-
-const CPU_TEMP_STROKE = 'var(--chart-cpu-temperature)';
-const GPU_TEMP_STROKE = 'var(--chart-gpu-temperature)';
-const FAN_SPEED_STROKE = 'var(--chart-fan-speed)';
-const CPU_POWER_STROKE = 'var(--chart-cpu-power)';
-const GPU_POWER_STROKE = 'var(--chart-gpu-power)';
-const TOTAL_POWER_STROKE = 'var(--chart-primary)';
-
-const HISTORY_SERIES_DATA_KEY: Record<HistorySeriesKey, 'cpuTemp' | 'gpuTemp' | 'fanRpm' | 'cpuPowerWatts' | 'gpuPowerWatts' | 'totalPowerWatts'> = {
-  cpu: 'cpuTemp',
-  gpu: 'gpuTemp',
-  fan: 'fanRpm',
-  cpuPower: 'cpuPowerWatts',
-  gpuPower: 'gpuPowerWatts',
-  totalPower: 'totalPowerWatts',
-};
-
-const HISTORY_SERIES_AXIS: Record<HistorySeriesKey, 'temp' | 'fan' | 'power'> = {
-  cpu: 'temp',
-  gpu: 'temp',
-  fan: 'fan',
-  cpuPower: 'power',
-  gpuPower: 'power',
-  totalPower: 'power',
-};
 
 function normalizeCurvePoint(point: types.FanCurvePoint, minSpeed: number, maxSpeed: number): types.FanCurvePoint {
   return { temperature: Math.round(point.temperature), rpm: normalizeSpeedValue(point.rpm, minSpeed, maxSpeed) };
@@ -256,11 +198,17 @@ function interpolateCurveSpeed(curve: types.FanCurvePoint[], temperature: number
   return last.rpm;
 }
 
-function normalizeFanCurve(curve: types.FanCurvePoint[] | null | undefined, minSpeed = 0, maxSpeed = 100, fallbackCurve = DEFAULT_FAN_CURVE): types.FanCurvePoint[] {
+function normalizeFanCurve(
+  curve: types.FanCurvePoint[] | null | undefined,
+  minSpeed: number,
+  maxSpeed: number,
+  fallbackCurve: types.FanCurvePoint[],
+  minTemperature = FAN_CURVE_MIN_TEMP,
+): types.FanCurvePoint[] {
   const source = Array.isArray(curve)
     ? curve
       .map((point) => normalizeCurvePoint(point, minSpeed, maxSpeed))
-      .filter((point) => point.temperature >= FAN_CURVE_MIN_TEMP && point.temperature <= FAN_CURVE_MAX_TEMP)
+      .filter((point) => point.temperature >= minTemperature && point.temperature <= FAN_CURVE_MAX_TEMP)
       .sort((left, right) => left.temperature - right.temperature)
     : [];
 
@@ -351,38 +299,6 @@ interface FanCurveProps {
   deviceModel: string | null;
   focusTarget: CurveFocusTarget | null;
   onFocusHandled: () => void;
-  historyOnly?: boolean;
-}
-
-// formatHistoryTime（时间轴 tick 用）只服务于图表，挪到 ./fan-curve-charts。
-
-function formatHistoryDateTime(timestamp: number, locale: string) {
-  return new Date(timestamp).toLocaleTimeString(locale, {
-    hour12: false,
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
-
-function formatHistoryDuration(
-  startTimestamp: number,
-  endTimestamp: number,
-  t: (key: string, options?: Record<string, unknown>) => string,
-) {
-  const durationMs = Math.max(0, endTimestamp - startTimestamp);
-  if (durationMs < 60_000) {
-    return t('fanCurve.history.duration.ltOneMinute');
-  }
-  const totalMinutes = Math.round(durationMs / 60_000);
-  if (totalMinutes < 60) {
-    return t('fanCurve.history.duration.minutes', { count: totalMinutes });
-  }
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  return minutes > 0
-    ? t('fanCurve.history.duration.hoursAndMinutes', { hours, minutes })
-    : t('fanCurve.history.duration.hours', { hours });
 }
 
 /* ── Shared chart grid geometry observer (independent of telemetry & drags) ── */
@@ -597,9 +513,11 @@ const LiveTemperatureIndicator = memo(function LiveTemperatureIndicator({
 
 const LiveBlackSharkUsbSupplyWarning = memo(function LiveBlackSharkUsbSupplyWarning({
   visibleDevice,
+  isBRB03,
   fanDataProp,
 }: {
   visibleDevice: boolean;
+  isBRB03: boolean;
   fanDataProp?: types.FanData | null;
 }) {
   const { t } = useTranslation();
@@ -615,7 +533,7 @@ const LiveBlackSharkUsbSupplyWarning = memo(function LiveBlackSharkUsbSupplyWarn
         >
           <div className="flex items-start gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-sm text-destructive">
             <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
-            <p className="flex-1 leading-relaxed">{t('fanCurve.powerSupply.usbWarning')}</p>
+            <p className="flex-1 leading-relaxed">{t(isBRB03 ? 'fanCurve.powerSupply.insufficient' : 'fanCurve.powerSupply.usbWarning')}</p>
           </div>
         </m.div>
       )}
@@ -632,13 +550,14 @@ const CURVE_EXTENSION_MIN_TEMP = 10;
 const CURVE_EXTENSION_MAX_TEMP = 100;
 
 const CurveExtensions = memo(function CurveExtensions({
-  chartRef, anchors, temperatureRange, speedMax, floorSpeed,
+  chartRef, anchors, temperatureRange, speedMax, floorSpeed, clampToEndpoints,
 }: {
   chartRef: React.RefObject<HTMLDivElement | null>;
   anchors: { temperature: number; rpm: number }[];
   temperatureRange: { min: number; max: number };
   speedMax: number;
   floorSpeed: number;
+  clampToEndpoints: boolean;
 }) {
   const geom = useChartGridGeometry(chartRef);
 
@@ -652,8 +571,12 @@ const CurveExtensions = memo(function CurveExtensions({
   const first = anchors[0];
   const last = anchors[anchors.length - 1];
   // 两个端点的坐标：左/右端温度与两端转速都在这里算一次。
-  const leftEnd = { temperature: CURVE_EXTENSION_MIN_TEMP, rpm: floorSpeed };
-  const rightEnd = { temperature: CURVE_EXTENSION_MAX_TEMP, rpm: speedMax };
+  const leftEnd = clampToEndpoints
+    ? { temperature: temperatureRange.min, rpm: first.rpm }
+    : { temperature: CURVE_EXTENSION_MIN_TEMP, rpm: floorSpeed };
+  const rightEnd = clampToEndpoints
+    ? { temperature: temperatureRange.max, rpm: last.rpm }
+    : { temperature: CURVE_EXTENSION_MAX_TEMP, rpm: speedMax };
   const stroke = 'var(--chart-primary)';
   return (
     <svg className="absolute inset-0 pointer-events-none overflow-visible" style={{ width: '100%', height: '100%' }}>
@@ -759,20 +682,15 @@ const DraggablePoint = memo(function DraggablePoint({
 // recharts 体积大：三张图表组件整体搬进 fan-curve-charts.tsx 单独分包，主包不再解析 recharts。
 // 组件仍是首帧后按需拉取；ssr:false（Wails 静态导出无服务端渲染，图表只在客户端挂载），
 // 加载完成前 loading 渲染 null，图表区域高度由外层容器撑住，不产生布局抖动。
-// chunk 会在首帧后由 requestIdleCallback 预取（见 FanCurve 内的 effect），打开曲线页零等待。
 const CurveEditorChart = dynamic(() => import('./fan-curve-charts').then((mod) => mod.CurveEditorChart), { ssr: false, loading: () => null });
-const HistoryThermalChart = dynamic(() => import('./fan-curve-charts').then((mod) => mod.HistoryThermalChart), { ssr: false, loading: () => null });
-const HistoryPowerChart = dynamic(() => import('./fan-curve-charts').then((mod) => mod.HistoryPowerChart), { ssr: false, loading: () => null });
 
 /* ═══════════════════════════════════════════════════════════
    ─── Main FanCurve Component ───
    ═══════════════════════════════════════════════════════════ */
 
-const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, fanData, temperature: temperatureProp, runtimeDeviceProfile, runtimeDeviceCapabilities, deviceModel, focusTarget, onFocusHandled, historyOnly = false }: FanCurveProps) {
+const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, fanData, temperature: temperatureProp, runtimeDeviceProfile, runtimeDeviceCapabilities, deviceModel, focusTarget, onFocusHandled }: FanCurveProps) {
   const storeFanTransport = useAppStore((state) => state.fanData?.transport ?? '');
   const storeFanSpeedUnit = useAppStore((state) => state.fanData?.speedUnit ?? '');
-  const storeFanTelemetryUnit = useAppStore((state) => state.fanData?.telemetryUnit ?? '');
-  const storeFanPhysicalValid = useAppStore((state) => Boolean(state.fanData?.physicalRpmValid));
   const storeFlyDigiCapability = useAppStore((state) => state.fanData?.flyDigiCapability ?? null);
   const storeDriverMinActivePercent = useAppStore((state) => getDriverMinActivePercent(state.fanData));
   const driverMinActivePercent = fanData ? getDriverMinActivePercent(fanData) : storeDriverMinActivePercent;
@@ -785,16 +703,21 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     [fanSpeedUnit, fanTransport],
   );
   // 是否黑鲨设备：用运行时档案判断（原生 BLE/HID 下配置里的 activeDeviceProfileId 会被清空）。
-  const isBlackSharkDevice = ((runtimeDeviceProfile as { id?: string } | null | undefined)?.id ?? '')
-    .startsWith('builtin.blackshark');
+  const runtimeProfileID = runtimeDeviceProfile?.id ?? '';
+  const isBlackSharkDevice = runtimeProfileID.startsWith('builtin.blackshark.');
+  const isBlackSharkBRB03 = isBlackSharkBRB03Profile(runtimeProfileID);
 
   // 黑鲨曲线那 4 个点能被拖到的温度取值域，同样由后端拥有（纯计算，未连设备也能取）。
-  const [blackSharkCurveTempRange, setBlackSharkCurveTempRange] = useState<{ minTempC: number; maxTempC: number } | null>(null);
+  const [blackSharkCurveTempRange, setBlackSharkCurveTempRange] = useState<{
+    profileID: string;
+    minTempC: number;
+    maxTempC: number;
+  } | null>(null);
 
   // 「设备侧四档曲线」模式：黑鲨 + 未被主机侧调速接管。
   // 主机侧调速下曲线集换成通用单方案（默认 17 点，见后端 blackSharkHostSpeedCurveSuffix），
   // 四档那套"4 点可横拖、温度轴受设备约束"的交互一律不适用。
-  const blackSharkGearCurveMode = isBlackSharkDevice && !config.blackSharkHostVariableSpeed;
+  const blackSharkGearCurveMode = isBlackSharkDevice && (isBlackSharkBRB03 || !config.blackSharkHostVariableSpeed);
 
   // 黑鲨手动挡位的转速/量程/步进由后端按标定表派生；这里只负责取一次并注入。
   const [blackSharkRpmsRev, setBlackSharkRpmsRev] = useState(0);
@@ -809,18 +732,20 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     }
     let cancelled = false;
     void (async () => {
-      try {
-        const payload = await apiService.getBlackSharkManualGearPresets();
-        if (cancelled) return;
-        setBlackSharkGearRpmsFromCore(payload);
-      } catch {
-        if (cancelled) return;
-        setBlackSharkGearRpmsFromCore(null);
+      if (!isBlackSharkBRB03) {
+        try {
+          const payload = await apiService.getBlackSharkManualGearPresets();
+          if (cancelled) return;
+          setBlackSharkGearRpmsFromCore(payload);
+        } catch {
+          if (cancelled) return;
+          setBlackSharkGearRpmsFromCore(null);
+        }
       }
       try {
         const range = await apiService.getBlackSharkCurveTempRange();
         if (!cancelled && typeof range?.minTempC === 'number' && typeof range?.maxTempC === 'number') {
-          setBlackSharkCurveTempRange({ minTempC: range.minTempC, maxTempC: range.maxTempC });
+          setBlackSharkCurveTempRange({ profileID: runtimeProfileID, minTempC: range.minTempC, maxTempC: range.maxTempC });
         }
       } catch {
         // 取不到就只允许纵向拖动：宁可退化成原来的行为，也不猜一个区间。
@@ -831,7 +756,8 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     return () => {
       cancelled = true;
     };
-  }, [blackSharkGearCurveMode, isBlackSharkDevice, isConnected]);
+  }, [blackSharkGearCurveMode, isBlackSharkBRB03, isBlackSharkDevice, isConnected, runtimeProfileID]);
+  const hardwareCurveTempRange = blackSharkCurveTempRange?.profileID === runtimeProfileID ? blackSharkCurveTempRange : null;
 
   const { t } = useTranslation();
   const { locale } = useLocale();
@@ -858,8 +784,6 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
   const hasUnsavedChanges = editorSession.dirty;
   const pendingProfileId = editorSession.pendingProfileId;
   const pendingTab = useAppStore((state) => state.pendingTab);
-  const monitorOnlyActive = useAppStore((state) => state.monitorOnlyActive);
-  const timelineEvents = useAppStore((state) => state.timelineEvents);
   const setCurveDraftDirty = useAppStore((state) => state.setCurveDraftDirty);
   const completePendingTabChange = useAppStore((state) => state.completePendingTabChange);
   const cancelPendingTabChange = useAppStore((state) => state.cancelPendingTabChange);
@@ -882,28 +806,6 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
   const [monotonicPushedIndices, setMonotonicPushedIndices] = useState<number[]>([]);
   const [isInteracting, setIsInteracting] = useState(false);
   const [historyDisplayDialogOpen, setHistoryDisplayDialogOpen] = useState(false);
-  const [historyChartsReady, setHistoryChartsReady] = useState(false);
-  const [historyZoomDomain, setHistoryZoomDomain] = useState<[number, number] | null>(null);
-  const [historyZoomSelect, setHistoryZoomSelect] = useState<{ start: number; end: number } | null>(null);
-  const [draggedHistorySeries, setDraggedHistorySeries] = useState<HistorySeriesKey | null>(null);
-  const {
-    orderedSeries,
-    seriesVisibility: historySeriesVisibility,
-    homeSeriesVisibility,
-    toggleSeriesVisible,
-    toggleHomeSeriesVisible,
-    moveSeries,
-    reorderSeries,
-    resetPreferences: resetHistoryDisplayPreferences,
-    showStatistics: historyShowStatistics,
-    setShowStatistics: setHistoryShowStatistics,
-    splitTooltipByChart: historySplitTooltipByChart,
-    setSplitTooltipByChart: setHistorySplitTooltipByChart,
-    showTimelineEvents: historyShowTimelineEvents,
-    setShowTimelineEvents: setHistoryShowTimelineEvents,
-    timelineEventVisibility: historyTimelineEventVisibility,
-    toggleTimelineEventVisible,
-  } = useHistoryDisplayPreferences();
   const chartRef = useRef<HTMLDivElement>(null);
   const profileFileInputRef = useRef<HTMLInputElement>(null);
   const profileListRef = useRef<HTMLDivElement>(null);
@@ -921,10 +823,6 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
   const curveSavedBaselineRef = useRef<types.FanCurvePoint[] | null>(null);
   const lowRpmWarnedLevelRef = useRef<'none' | 'below1000' | 'below800'>('none');
   const pendingLowRpmSaveRef = useRef(false);
-  const historySeriesItemRefs = useRef<Partial<Record<HistorySeriesKey, HTMLDivElement>>>({});
-  const historySeriesDragRef = useRef<{ key: HistorySeriesKey; target?: HistorySeriesKey; placement?: 'before' | 'after' } | null>(null);
-  const historySeriesDragCleanupRef = useRef<(() => void) | null>(null);
-
   const runtimeProfileForSpeed = useMemo(() => {
     if (!isConnected) {
       return null;
@@ -944,13 +842,6 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
   }, [fanSpeedUnit, fanTransport, isConnected, runtimeDeviceCapabilities, runtimeDeviceProfile]);
   const speedUnit = useMemo(() => getFanSpeedUnit(fanCapabilitiesMeta as any, config as any, runtimeProfileForSpeed as any), [config, fanCapabilitiesMeta, runtimeProfileForSpeed]);
   const speedUnitSuffix = fanSpeedUnitLabel(speedUnit);
-  const isSplitDomainHistoryTelemetry = useMemo(() => {
-    if (speedUnit !== 'percent') return false;
-    const rawTelemetry = (fanData?.telemetryUnit || storeFanTelemetryUnit).trim().toLowerCase();
-    return rawTelemetry === 'rpm' || Boolean(fanData?.physicalRpmValid) || storeFanPhysicalValid;
-  }, [fanData?.physicalRpmValid, fanData?.telemetryUnit, speedUnit, storeFanPhysicalValid, storeFanTelemetryUnit]);
-  const historyFanUnit: FanSpeedUnit = isSplitDomainHistoryTelemetry ? 'rpm' : speedUnit;
-  const historyFanUnitSuffix = fanSpeedUnitLabel(historyFanUnit);
   const configuredSpeedRange = useMemo(() => getFanSpeedRange(config as any, speedUnit, runtimeProfileForSpeed as any), [config, runtimeProfileForSpeed, speedUnit]);
   const speedRange = useMemo(() => ({
     min: configuredSpeedRange.min,
@@ -982,39 +873,13 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
   }, [blackSharkGearCurveMode, speedRange.max, speedUnit]);
 
   const defaultCurve = speedUnit === 'rpm' ? DEFAULT_RPM_FAN_CURVE : DEFAULT_FAN_CURVE;
-  const {
-    points: temperatureHistory,
-    enabled: temperatureHistoryEnabled,
-	    saving: temperatureHistorySaving,
-	    setEnabled: setTemperatureHistoryEnabled,
-	    retentionHours: historyRetentionHours,
-	    setRetentionHours: setHistoryRetentionHours,
-	  } = useTemperatureHistory();
-
-  const historyFanSpeedRange = useMemo(() => {
-    if (!isSplitDomainHistoryTelemetry) {
-      return speedRange;
-    }
-    let maxObserved = 0;
-    for (const pt of temperatureHistory) {
-      const val = Number(pt.fanRpm || 0);
-      if (Number.isFinite(val) && val > maxObserved) {
-        maxObserved = val;
-      }
-    }
-    const maxRpm = Math.max(4000, Math.ceil(maxObserved / 500) * 500);
-    return {
-      min: 0,
-      max: maxRpm,
-      ticks: getFanSpeedTicks(0, maxRpm),
-    };
-  }, [isSplitDomainHistoryTelemetry, speedRange, temperatureHistory]);
-
-  useEffect(() => {
-    setHistoryZoomSelect(null);
-    setHistoryZoomDomain(null);
-  }, [isConnected, temperatureHistoryEnabled]);
-
+  const minimumEditorTemp = isBlackSharkBRB03 ? (hardwareCurveTempRange?.minTempC ?? 0) : FAN_CURVE_MIN_TEMP;
+  const normalizeEditorCurve = useCallback(
+    (curve: types.FanCurvePoint[] | null | undefined) => normalizeFanCurve(
+      curve, speedRange.min, speedRange.max, defaultCurve, minimumEditorTemp,
+    ),
+    [defaultCurve, minimumEditorTemp, speedRange.max, speedRange.min],
+  );
   const activeProfile = useMemo(() => curveProfiles.find((p) => p.id === activeProfileId) ?? null, [curveProfiles, activeProfileId]);
   const pendingDeleteProfile = useMemo(
     () => curveProfiles.find((profile) => profile.id === pendingDeleteProfileId) ?? null,
@@ -1028,12 +893,18 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     isConnected ? ((runtimeDeviceProfile as any)?.id || (runtimeDeviceProfile as any)?.model || fanSpeedUnit || '') as string : '',
   ].join(':');
 
-  const temperatureRange = useMemo(() => ({
-    // 黑鲨设备侧曲线保留完整 0℃ 轴域；飞智及通用曲线从 20℃ 起，避免出现无意义的空白段。
-    min: blackSharkGearCurveMode ? BLACKSHARK_CURVE_AXIS_MIN_TEMP : FAN_CURVE_MIN_TEMP,
-    max: blackSharkGearCurveMode ? BLACKSHARK_CURVE_AXIS_MAX_TEMP : FAN_CURVE_MAX_TEMP,
-    ticks: blackSharkGearCurveMode ? BLACKSHARK_CURVE_AXIS_TEMPERATURE_TICKS : FAN_CURVE_TEMPERATURE_TICKS,
-  }), [blackSharkGearCurveMode]);
+  const temperatureRange = useMemo(() => {
+    if (isBlackSharkBRB03) {
+      const min = minimumEditorTemp;
+      const max = hardwareCurveTempRange?.maxTempC ?? FAN_CURVE_MAX_TEMP;
+      return { min, max, ticks: Array.from({ length: Math.floor((max - min) / 10) + 1 }, (_, i) => min + i * 10) };
+    }
+    return {
+      min: blackSharkGearCurveMode ? BLACKSHARK_CURVE_AXIS_MIN_TEMP : FAN_CURVE_MIN_TEMP,
+      max: blackSharkGearCurveMode ? BLACKSHARK_CURVE_AXIS_MAX_TEMP : FAN_CURVE_MAX_TEMP,
+      ticks: blackSharkGearCurveMode ? BLACKSHARK_CURVE_AXIS_TEMPERATURE_TICKS : FAN_CURVE_TEMPERATURE_TICKS,
+    };
+  }, [blackSharkGearCurveMode, hardwareCurveTempRange?.maxTempC, isBlackSharkBRB03, minimumEditorTemp]);
 
   const syncConfigFromBackend = useCallback(async () => {
     try {
@@ -1063,7 +934,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
 
       if (!isBlackSharkDevice) {
         if (current) {
-          const normalized = normalizeFanCurve(current.curve, speedRange.min, speedRange.max, defaultCurve);
+          const normalized = normalizeEditorCurve(current.curve);
           curveSavedBaselineRef.current = cloneCurvePoints(normalized);
           setLocalCurve(normalized);
           setEditorSession((session) => markCurveEditorSaved(session, true));
@@ -1075,14 +946,14 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
       const latest = latestConfigRef.current;
       const cacheCurve = latest.fanCurve && latest.fanCurve.length > 0 ? latest.fanCurve : null;
       const curveToRender = ipcCurve ?? cacheCurve ?? defaultCurve;
-      const normalized = normalizeFanCurve(curveToRender, speedRange.min, speedRange.max, defaultCurve);
+      const normalized = normalizeEditorCurve(curveToRender);
       curveSavedBaselineRef.current = cloneCurvePoints(normalized);
       setLocalCurve(normalized);
       setEditorSession((session) => markCurveEditorSaved(session, true));
     } catch {
       /* noop */
     }
-  }, [defaultCurve, isBlackSharkDevice, isConnected, speedRange.max, speedRange.min]);
+  }, [defaultCurve, isBlackSharkDevice, isConnected, normalizeEditorCurve]);
 
   const curveSpeedBounds = useMemo(() => {
     const source = localCurve.length > 0 ? localCurve : (config.fanCurve ?? []);
@@ -1271,37 +1142,6 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     };
   }, [focusTarget, isConnected, onFocusHandled]);
 
-  useEffect(() => {
-    if (historyChartsReady) return;
-    if (typeof IntersectionObserver === 'undefined') {
-      setHistoryChartsReady(true);
-      return;
-    }
-    if (!historyDetailsRef.current) return;
-
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry?.isIntersecting) return;
-      setHistoryChartsReady(true);
-      observer.disconnect();
-    }, { rootMargin: '360px 0px' });
-    observer.observe(historyDetailsRef.current);
-    return () => observer.disconnect();
-  }, [historyChartsReady]);
-
-  // 首帧后趁空闲预取 recharts 图表分包（fan-curve-charts），用户打开曲线页/历史图前把 chunk 拉热，
-  // dynamic 挂载零等待；失败静默吞掉（各图表的 loading 兜底为 null，不影响页面其余部分）。
-  useEffect(() => {
-    const prefetchFanCurveCharts = () => {
-      void import('./fan-curve-charts').catch(() => {});
-    };
-    if (typeof window.requestIdleCallback === 'function') {
-      const idleId = window.requestIdleCallback(prefetchFanCurveCharts, { timeout: 1500 });
-      return () => window.cancelIdleCallback(idleId);
-    }
-    const timer = window.setTimeout(prefetchFanCurveCharts, 1500);
-    return () => window.clearTimeout(timer);
-  }, []);
-
   const learningComfortBand = useMemo(() => {
     const low = Math.max(temperatureRange.min, targetTempDraft - Math.max((smartControl.hysteresis ?? 2) + 3, 3));
     const high = Math.min(temperatureRange.max, targetTempDraft);
@@ -1341,489 +1181,6 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     };
   }, [learnedOffsetPoints, speedUnit]);
 
-  const detailHistoryPoints = useMemo(
-    () => historyChartsReady ? temperatureHistory : [],
-    [historyChartsReady, temperatureHistory],
-  );
-
-  // 摘要统计同样改在降采样切片上计算（峰值/均值随抽样略有偏移，已确认可接受）；
-  // 与原先语义一致：摘要不看缩放窗口、也不等图表就绪门槛。
-  const historySummaryPoints = useMemo(
-    () => downsampleHistoryPoints(temperatureHistory, 600),
-    [temperatureHistory],
-  );
-
-  const historySummary = useMemo(() => {
-    const latest = historySummaryPoints[historySummaryPoints.length - 1] ?? null;
-    const first = historySummaryPoints[0] ?? null;
-    let cpuPeak = 0;
-    let gpuPeak = 0;
-    let fanPeak = 0;
-    let cpuPowerPeak = 0;
-    let gpuPowerPeak = 0;
-    let cpuSum = 0;
-    let gpuSum = 0;
-    let fanSum = 0;
-    let cpuPowerSum = 0;
-    let gpuPowerSum = 0;
-    let cpuCount = 0;
-    let gpuCount = 0;
-    let fanCount = 0;
-    let cpuPowerCount = 0;
-    let gpuPowerCount = 0;
-
-    for (const point of historySummaryPoints) {
-      if (point.cpuTemp > 0) {
-        cpuPeak = Math.max(cpuPeak, point.cpuTemp);
-        cpuSum += point.cpuTemp;
-        cpuCount += 1;
-      }
-      if (point.gpuTemp > 0) {
-        gpuPeak = Math.max(gpuPeak, point.gpuTemp);
-        gpuSum += point.gpuTemp;
-        gpuCount += 1;
-      }
-      const rawFan = Number(point.fanRpm || 0);
-      if (rawFan > 0) {
-        const fan = normalizeSpeedValue(rawFan, historyFanSpeedRange.min, historyFanSpeedRange.max);
-        fanPeak = Math.max(fanPeak, fan);
-        fanSum += fan;
-        fanCount += 1;
-      }
-      const cpuPower = Number(point.cpuPowerWatts || 0);
-      if (Number.isFinite(cpuPower) && cpuPower >= MIN_VALID_POWER_WATTS) {
-        cpuPowerPeak = Math.max(cpuPowerPeak, cpuPower);
-        cpuPowerSum += cpuPower;
-        cpuPowerCount += 1;
-      }
-      const gpuPower = Number(point.gpuPowerWatts || 0);
-      if (Number.isFinite(gpuPower) && gpuPower >= MIN_VALID_POWER_WATTS) {
-        gpuPowerPeak = Math.max(gpuPowerPeak, gpuPower);
-        gpuPowerSum += gpuPower;
-        gpuPowerCount += 1;
-      }
-    }
-    const average = (sum: number, count: number) => count > 0 ? Math.round(sum / count) : 0;
-
-    return {
-      sampleCount: historySummaryPoints.length,
-      latest,
-      latestLabel: latest ? formatHistoryDateTime(latest.timestamp, locale) : '--',
-      durationLabel: first && latest ? formatHistoryDuration(first.timestamp, latest.timestamp, t) : '--',
-      cpuPeak: Number(formatSpeedValue(cpuPeak)),
-      cpuAverage: average(cpuSum, cpuCount),
-      gpuPeak: Number(formatSpeedValue(gpuPeak)),
-      gpuAverage: average(gpuSum, gpuCount),
-      fanPeak,
-      fanAverage: average(fanSum, fanCount),
-      cpuPowerPeak,
-      cpuPowerAverage: average(cpuPowerSum, cpuPowerCount),
-      gpuPowerPeak,
-      gpuPowerAverage: average(gpuPowerSum, gpuPowerCount),
-    };
-  }, [historyFanSpeedRange.max, historyFanSpeedRange.min, historySummaryPoints, locale, t]);
-
-  // 缩放窗口先作用在原始点（时间戳与取值映射无关），再降采样，最后才做逐点取值映射与统计，
-  // 让每个刷新周期（约 5s 一点）的重活都落在 ≤601 点的显示切片上；与首页详图保持一致，显著减轻 SVG DOM 与重绘开销。
-  const zoomedHistoryPoints = useMemo(() => {
-    if (!historyZoomDomain) {
-      return detailHistoryPoints;
-    }
-    const [from, to] = historyZoomDomain;
-    const selected = detailHistoryPoints.filter((point) => point.timestamp >= from && point.timestamp <= to);
-    return selected.length >= 2 ? selected : detailHistoryPoints;
-  }, [detailHistoryPoints, historyZoomDomain]);
-  const historyDisplayPoints = useMemo(
-    () => downsampleHistoryPoints(zoomedHistoryPoints, 600),
-    [zoomedHistoryPoints],
-  );
-
-  const historyChartStats = useMemo(() => {
-    let maxPower = 0;
-    const data = historyDisplayPoints.map((point) => {
-      const rawCpuPowerWatts = Number(point.cpuPowerWatts || 0);
-      const rawGpuPowerWatts = Number(point.gpuPowerWatts || 0);
-      const cpuPowerWatts = Number.isFinite(rawCpuPowerWatts) && rawCpuPowerWatts >= MIN_VALID_POWER_WATTS ? rawCpuPowerWatts : 0;
-      const gpuPowerWatts = Number.isFinite(rawGpuPowerWatts) && rawGpuPowerWatts >= MIN_VALID_POWER_WATTS ? rawGpuPowerWatts : 0;
-      const totalPowerWatts = getAvailableTotalPowerWatts(point);
-      if (historySeriesVisibility.cpuPower) {
-        maxPower = Math.max(maxPower, cpuPowerWatts);
-      }
-      if (historySeriesVisibility.gpuPower) {
-        maxPower = Math.max(maxPower, gpuPowerWatts);
-      }
-      if (historySeriesVisibility.totalPower) {
-        maxPower = Math.max(maxPower, totalPowerWatts || 0);
-      }
-      const rawFanRpm = Number(point.fanRpm || 0);
-      return {
-        ...point,
-        cpuTemp: point.cpuTemp > 0 ? point.cpuTemp : undefined,
-        gpuTemp: point.gpuTemp > 0 ? point.gpuTemp : undefined,
-        fanRpm: rawFanRpm > 0 ? normalizeSpeedValue(rawFanRpm, historyFanSpeedRange.min, historyFanSpeedRange.max) : undefined,
-        cpuPowerWatts: cpuPowerWatts >= MIN_VALID_POWER_WATTS ? Math.round(cpuPowerWatts * 10) / 10 : undefined,
-        gpuPowerWatts: gpuPowerWatts >= MIN_VALID_POWER_WATTS ? Math.round(gpuPowerWatts * 10) / 10 : undefined,
-        totalPowerWatts,
-      };
-    });
-
-    const powerMax = maxPower > 0 ? Math.max(20, Math.ceil((maxPower + 10) / 10) * 10) : 20;
-
-    return {
-      data,
-      powerMax,
-      hasPower: maxPower > 0,
-    };
-  }, [historyDisplayPoints, historyFanSpeedRange.max, historyFanSpeedRange.min, historySeriesVisibility.cpuPower, historySeriesVisibility.gpuPower, historySeriesVisibility.totalPower]);
-  // 降采样提前后，“缩放窗口的图表数据 / 图表显示数据 / 统计输入”收敛为同一份切片。
-  const zoomedHistoryChartData = historyChartStats.data;
-  const historyDisplayData = zoomedHistoryChartData;
-  const historyChartData = zoomedHistoryChartData;
-  const historyPowerMax = historyChartStats.powerMax;
-  const historyHasPower = historyChartStats.hasPower;
-  const historySeriesMeta = useMemo<HistorySeriesMeta[]>(() => {
-    const meta: Record<HistorySeriesKey, HistorySeriesMeta> = {
-      cpu: { key: 'cpu', label: t('fanCurve.history.series.cpu'), color: CPU_TEMP_STROKE, dataKey: HISTORY_SERIES_DATA_KEY.cpu, axisId: HISTORY_SERIES_AXIS.cpu },
-      gpu: { key: 'gpu', label: t('fanCurve.history.series.gpu'), color: GPU_TEMP_STROKE, dataKey: HISTORY_SERIES_DATA_KEY.gpu, axisId: HISTORY_SERIES_AXIS.gpu },
-      fan: { key: 'fan', label: t('fanCurve.history.series.fan'), color: FAN_SPEED_STROKE, dataKey: HISTORY_SERIES_DATA_KEY.fan, axisId: HISTORY_SERIES_AXIS.fan },
-      cpuPower: { key: 'cpuPower', label: t('fanCurve.history.series.cpuPower'), color: CPU_POWER_STROKE, dataKey: HISTORY_SERIES_DATA_KEY.cpuPower, axisId: HISTORY_SERIES_AXIS.cpuPower },
-      gpuPower: { key: 'gpuPower', label: t('fanCurve.history.series.gpuPower'), color: GPU_POWER_STROKE, dataKey: HISTORY_SERIES_DATA_KEY.gpuPower, axisId: HISTORY_SERIES_AXIS.gpuPower },
-      totalPower: { key: 'totalPower', label: t('fanCurve.history.series.totalPower'), color: TOTAL_POWER_STROKE, dataKey: HISTORY_SERIES_DATA_KEY.totalPower, axisId: HISTORY_SERIES_AXIS.totalPower },
-    };
-    return orderedSeries
-      .filter((key) => !(monitorOnlyActive && key === 'fan'))
-      .map((key) => meta[key])
-      .filter(Boolean);
-  }, [locale, monitorOnlyActive, orderedSeries, t]);
-  // 图表子组件只收“当前可见”的系列数组：可见性切换才变化，遥测节拍保持引用稳定。
-  const visibleThermalSeries = useMemo(
-    () => historySeriesMeta.filter((series) => series.axisId !== 'power' && historySeriesVisibility[series.key]),
-    [historySeriesMeta, historySeriesVisibility],
-  );
-  const visiblePowerSeries = useMemo(
-    () => historySeriesMeta.filter((series) => series.axisId === 'power' && historySeriesVisibility[series.key]),
-    [historySeriesMeta, historySeriesVisibility],
-  );
-  const historyStatistics = useMemo<HistoryStatisticsData>(() => {
-    const values: Partial<Record<HistorySeriesKey, { min: number; max: number; average: number; minTimestamps: number[]; maxTimestamps: number[] }>> = {};
-    const seriesWithData = historySeriesMeta.filter((series) => {
-      if (!historySeriesVisibility[series.key]) {
-        return false;
-      }
-      let count = 0;
-      let sum = 0;
-      let min = Number.POSITIVE_INFINITY;
-      let max = Number.NEGATIVE_INFINITY;
-      let minTimestamps: number[] = [];
-      let maxTimestamps: number[] = [];
-      for (const point of zoomedHistoryChartData) {
-        const value = Number(point[series.dataKey] ?? 0);
-        if (!Number.isFinite(value) || value <= 0) {
-          continue;
-        }
-        count += 1;
-        sum += value;
-        if (value < min) {
-          min = value;
-          minTimestamps = [point.timestamp];
-        } else if (value === min) {
-          minTimestamps.push(point.timestamp);
-        }
-        if (value > max) {
-          max = value;
-          maxTimestamps = [point.timestamp];
-        } else if (value === max) {
-          maxTimestamps.push(point.timestamp);
-        }
-      }
-      if (count === 0) {
-        return false;
-      }
-      values[series.key] = {
-        min,
-        max,
-        average: Math.round((sum / count) * 10) / 10,
-        minTimestamps,
-        maxTimestamps,
-      };
-      return true;
-    });
-
-    return {
-      values,
-      thermalSeries: seriesWithData.filter((series) => series.axisId !== 'power'),
-      powerSeries: seriesWithData.filter((series) => series.axisId === 'power'),
-    };
-  }, [historySeriesMeta, historySeriesVisibility, zoomedHistoryChartData]);
-  const historyRightTimestamp = zoomedHistoryChartData[zoomedHistoryChartData.length - 1]?.timestamp ?? 0;
-  // 统计标线（max/min/average）改为返回纯数据描述符：ReferenceLine/ReferenceDot 元素由
-  // fan-curve-charts 创建，主包因此不需要任何 recharts 运行时引用。
-  // 判定门槛、取值、格式化、key 规则与原先完全一致；label 文案在这里算好随描述符传下去。
-  const renderHistoryStatistics = useCallback((series: HistorySeriesMeta | undefined, yAxisId: 'temp' | 'fan' | 'power', showStatisticsForSingleSeries = true): HistoryStatisticsMarker[] | null => {
-    if (!historyShowStatistics || !showStatisticsForSingleSeries || !series) {
-      return null;
-    }
-    const statistics = historyStatistics.values[series.key];
-    if (!statistics) {
-      return null;
-    }
-    const formatValue = (value: number) => series.axisId === 'power'
-      ? formatPowerValue(value)
-      : formatSpeedValue(value);
-    const entries = [
-      { key: 'max', value: statistics.max, timestamps: statistics.maxTimestamps, color: 'var(--chart-stat-max)', opacity: 0.9 },
-      { key: 'min', value: statistics.min, timestamps: statistics.minTimestamps, color: 'var(--chart-stat-min)', opacity: 0.72 },
-      { key: 'average', value: statistics.average, timestamps: [], color: 'var(--chart-stat-average)', opacity: 0.82 },
-    ] as const;
-    return entries.flatMap(({ key, value, timestamps, color, opacity }) => {
-      const leftmostTimestamp = timestamps[0] ?? 0;
-      const emphasizedTimestamps = timestamps.slice(0, 1);
-      return [
-        {
-          kind: 'line',
-          key: `${series.key}-${key}`,
-          yAxisId,
-          y: key === 'average' ? value : undefined,
-          segment: key === 'average' ? undefined : [
-            { x: leftmostTimestamp, y: value },
-            { x: historyRightTimestamp, y: value },
-          ],
-          stroke: color,
-          strokeOpacity: opacity,
-          statKey: key,
-          labelText: `${t(`fanCurve.history.statistics.${key}`)} ${formatValue(value)}`,
-        } satisfies HistoryStatisticsMarker,
-        ...emphasizedTimestamps.map((timestamp) => ({
-          kind: 'dot',
-          key: `${series.key}-${key}-point-${timestamp}`,
-          yAxisId,
-          x: timestamp,
-          y: value,
-          fill: color,
-        } satisfies HistoryStatisticsMarker)),
-      ];
-    });
-  }, [historyRightTimestamp, historyShowStatistics, historyStatistics.values, t]);
-  const handleHistoryZoomMouseDown = useCallback((state: { activeLabel?: string | number } | null) => {
-    if (state?.activeLabel == null) {
-      return;
-    }
-    const timestamp = Number(state.activeLabel);
-    if (!Number.isFinite(timestamp)) {
-      return;
-    }
-    setHistoryZoomSelect({ start: timestamp, end: timestamp });
-  }, []);
-  const handleHistoryZoomMouseMove = useCallback((state: { activeLabel?: string | number } | null) => {
-    if (state?.activeLabel == null) {
-      return;
-    }
-    const timestamp = Number(state.activeLabel);
-    if (!Number.isFinite(timestamp)) {
-      return;
-    }
-    setHistoryZoomSelect((current) => current ? { ...current, end: timestamp } : current);
-  }, []);
-  const handleHistoryZoomMouseUp = useCallback(() => {
-    setHistoryZoomSelect((selection) => {
-      if (selection) {
-        const from = Math.min(selection.start, selection.end);
-        const to = Math.max(selection.start, selection.end);
-        // 采样数按原始全窗数据计（与显示切片无关），保证小范围缩放的判定不变。
-        const sampleCount = detailHistoryPoints.filter((point) => point.timestamp >= from && point.timestamp <= to).length;
-        if (sampleCount >= 2) {
-          setHistoryZoomDomain([from, to]);
-        }
-      }
-      return null;
-    });
-  }, [detailHistoryPoints]);
-  const resetHistoryZoom = useCallback(() => {
-    setHistoryZoomSelect(null);
-    setHistoryZoomDomain(null);
-  }, []);
-  const historyZoomSelectionBounds = useMemo(
-    () => (historyZoomSelect && historyZoomSelect.start !== historyZoomSelect.end
-      ? [Math.min(historyZoomSelect.start, historyZoomSelect.end), Math.max(historyZoomSelect.start, historyZoomSelect.end)] as const
-      : null),
-    [historyZoomSelect],
-  );
-  // 温度副轴只显示每 4 格一个刻度；useMemo 稳住数组引用，避免子组件 memo 失效。
-  const historyTempTicks = useMemo(
-    () => temperatureRange.ticks.filter((value) => value === temperatureRange.max || (value - temperatureRange.min) % (FAN_CURVE_TEMP_STEP * 4) === 0),
-    [temperatureRange],
-  );
-  const visibleTimelineEvents = useMemo(() => {
-    const firstTimestamp = zoomedHistoryChartData[0]?.timestamp ?? 0;
-    const lastTimestamp = zoomedHistoryChartData[zoomedHistoryChartData.length - 1]?.timestamp ?? firstTimestamp;
-    if (!historyShowTimelineEvents || !firstTimestamp) return [];
-    return timelineEvents.filter((event) => (
-      !(monitorOnlyActive && (event.type === 'disconnect' || event.type === 'reconnect'))
-      &&
-      historyTimelineEventVisibility[event.type]
-      && event.timestamp >= firstTimestamp
-      && event.timestamp <= lastTimestamp
-    )).slice(-12);
-  }, [historyShowTimelineEvents, historyTimelineEventVisibility, monitorOnlyActive, timelineEvents, zoomedHistoryChartData]);
-  const historyTimelineAxisId = monitorOnlyActive ? 'temp' : 'fan';
-  const historyTimeDomain = useMemo<[number, number]>(() => {
-    const firstTimestamp = zoomedHistoryChartData[0]?.timestamp ?? 0;
-    const lastSampleTimestamp = zoomedHistoryChartData[zoomedHistoryChartData.length - 1]?.timestamp ?? firstTimestamp;
-    const lastEventTimestamp = visibleTimelineEvents[visibleTimelineEvents.length - 1]?.timestamp ?? firstTimestamp;
-    return [firstTimestamp, Math.max(firstTimestamp + 1, lastSampleTimestamp, lastEventTimestamp)];
-  }, [visibleTimelineEvents, zoomedHistoryChartData]);
-  const timelineEventLayout = useMemo(() => {
-    const [firstTimestamp, lastTimestamp] = historyTimeDomain;
-    const range = Math.max(1, lastTimestamp - firstTimestamp);
-    const minGap = range * 0.07;
-    const rowLastTimestamps: number[] = [];
-    return visibleTimelineEvents.map((event) => {
-      let row = rowLastTimestamps.findIndex((timestamp) => event.timestamp - timestamp >= minGap);
-      if (row === -1) {
-        row = rowLastTimestamps.length < 4
-          ? rowLastTimestamps.length
-          : rowLastTimestamps.reduce((best, timestamp, index) => (timestamp < rowLastTimestamps[best] ? index : best), 0);
-      }
-      rowLastTimestamps[row] = event.timestamp;
-      return { event, row, anchorEnd: (event.timestamp - firstTimestamp) / range > 0.55 };
-    });
-  }, [historyTimeDomain, visibleTimelineEvents]);
-
-  const showHistoryPowerChart = historyHasPower && (historySeriesVisibility.cpuPower || historySeriesVisibility.gpuPower || historySeriesVisibility.totalPower);
-
-  const renderHistoryTooltip = useCallback(({ active, label, payload }: any, chartScope?: 'thermal' | 'power') => {
-    const point = payload?.[0]?.payload;
-    if (!active || !point) {
-      return null;
-    }
-
-    const rows = historySeriesMeta.flatMap((series) => {
-      if (!historySeriesVisibility[series.key]) {
-        return [];
-      }
-      if (historySplitTooltipByChart && chartScope) {
-        if (chartScope === 'thermal' && series.axisId === 'power') {
-          return [];
-        }
-        if (chartScope === 'power' && series.axisId !== 'power') {
-          return [];
-        }
-      }
-      const numericValue = Number(formatSpeedValue(Number(point[series.dataKey] ?? 0)));
-      if (!Number.isFinite(numericValue) || numericValue <= 0) {
-        return [];
-      }
-      const value = series.key === 'fan'
-        ? `${formatSpeedValue(numericValue)}${historyFanUnitSuffix}`
-        : series.axisId === 'power'
-          ? `${formatPowerValue(numericValue)} W`
-          : `${numericValue} °C`;
-      return [{ key: series.key, label: series.label, value, color: series.color }];
-    });
-
-    if (rows.length === 0) {
-      return null;
-    }
-
-    return (
-      <div
-        className="rounded-lg border px-3 py-2 text-sm shadow-lg"
-        style={{
-          backgroundColor: 'var(--chart-tooltip-bg)',
-          borderColor: 'var(--chart-tooltip-border)',
-          boxShadow: 'var(--chart-tooltip-shadow)',
-          color: 'var(--chart-tooltip-text)',
-        }}
-      >
-        <div className="mb-2 font-semibold">{formatHistoryDateTime(Number(label), locale)}</div>
-        <div className="space-y-1.5">
-          {rows.map((row) => (
-            <div key={row.key} className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: row.color }} />
-              <span>{row.label}：{row.value}</span>
-            </div>
-          ))}
-        </div>
-      </div>
-    );
-  }, [historyFanUnitSuffix, historySeriesMeta, historySeriesVisibility, historySplitTooltipByChart, locale]);
-
-  const renderThermalHistoryTooltip = useCallback(
-    (props: any) => renderHistoryTooltip(props, 'thermal'),
-    [renderHistoryTooltip],
-  );
-  const renderPowerHistoryTooltip = useCallback(
-    (props: any) => renderHistoryTooltip(props, 'power'),
-    [renderHistoryTooltip],
-  );
-
-  const handleHistorySeriesPointerDown = useCallback((event: React.PointerEvent<HTMLButtonElement>, key: HistorySeriesKey) => {
-    if (event.pointerType === 'mouse' && event.button !== 0) {
-      return;
-    }
-
-    historySeriesDragCleanupRef.current?.();
-    event.preventDefault();
-    event.stopPropagation();
-    setDraggedHistorySeries(key);
-    historySeriesDragRef.current = { key };
-
-    // Avoid native HTML drag previews in WebView2; they repaint translucent shadows and feel jumpy.
-    const handlePointerMove = (moveEvent: PointerEvent) => {
-      const dragState = historySeriesDragRef.current;
-      if (!dragState) {
-        return;
-      }
-
-      for (const series of historySeriesMeta) {
-        if (series.key === dragState.key) {
-          continue;
-        }
-
-        const element = historySeriesItemRefs.current[series.key];
-        if (!element) {
-          continue;
-        }
-
-        const rect = element.getBoundingClientRect();
-        if (moveEvent.clientY < rect.top || moveEvent.clientY > rect.bottom) {
-          continue;
-        }
-
-        const placement = moveEvent.clientY > rect.top + rect.height / 2 ? 'after' : 'before';
-        if (dragState.target === series.key && dragState.placement === placement) {
-          return;
-        }
-
-        historySeriesDragRef.current = { key: dragState.key, target: series.key, placement };
-        reorderSeries(dragState.key, series.key, placement);
-        return;
-      }
-    };
-
-    const cleanup = () => {
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerEnd);
-      window.removeEventListener('pointercancel', handlePointerEnd);
-      if (historySeriesDragCleanupRef.current === cleanup) {
-        historySeriesDragCleanupRef.current = null;
-      }
-    };
-
-    const handlePointerEnd = () => {
-      historySeriesDragRef.current = null;
-      setDraggedHistorySeries(null);
-      cleanup();
-    };
-
-    window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerEnd);
-    window.addEventListener('pointercancel', handlePointerEnd);
-    historySeriesDragCleanupRef.current = cleanup;
-  }, [historySeriesMeta, reorderSeries]);
-
-  useEffect(() => () => historySeriesDragCleanupRef.current?.(), []);
-
   /* ── Init ── */
 
   // 黑鲨专享：不等连接就先用 config 里的曲线把页面画出来（非黑鲨影响审计后拆分）。
@@ -1831,21 +1188,21 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     if (!isBlackSharkDevice) return;
     if (localCurve.length > 0 || isInteracting) return; // 已经有曲线/正在拖动：不覆盖
     if (!config.fanCurve || config.fanCurve.length === 0) return;
-    const normalized = normalizeFanCurve(config.fanCurve, speedRange.min, speedRange.max, defaultCurve);
+    const normalized = normalizeEditorCurve(config.fanCurve);
     curveSavedBaselineRef.current = cloneCurvePoints(normalized);
     setLocalCurve(normalized);
     setIsInitialized(true);
-  }, [config.fanCurve, defaultCurve, isBlackSharkDevice, isInteracting, localCurve.length, speedRange.max, speedRange.min]);
+  }, [config.fanCurve, isBlackSharkDevice, isInteracting, localCurve.length, normalizeEditorCurve]);
 
   useEffect(() => {
     if (!isConnected) return;
     if ((!isInitialized || !hasUnsavedChanges) && !isInteracting && config.fanCurve && config.fanCurve.length > 0) {
-      const normalized = normalizeFanCurve(config.fanCurve, speedRange.min, speedRange.max, defaultCurve);
+      const normalized = normalizeEditorCurve(config.fanCurve);
       curveSavedBaselineRef.current = cloneCurvePoints(normalized);
       setLocalCurve(normalized);
       setIsInitialized(true);
     }
-  }, [config.fanCurve, defaultCurve, hasUnsavedChanges, isConnected, isInitialized, isInteracting, speedRange.max, speedRange.min]);
+  }, [config.fanCurve, hasUnsavedChanges, isConnected, isInitialized, isInteracting, normalizeEditorCurve]);
 
   useEffect(() => {
     clearEditorHistory();
@@ -1964,10 +1321,10 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
 
   // 黑鲨那 4 个点的温度可以左右拖（取值域来自后端）；取不到范围时退化为只允许纵向拖动。
   // 主机侧调速下曲线是通用 17 点，不套用这套设备侧约束（见 blackSharkGearCurveMode）。
-  const canDragPointHorizontally = blackSharkGearCurveMode && blackSharkCurveTempRange !== null;
+  const canDragPointHorizontally = blackSharkGearCurveMode && hardwareCurveTempRange !== null;
 
   const updatePointTemperature = useCallback((index: number, targetTemperature: number) => {
-    if (!blackSharkCurveTempRange) return;
+    if (!hardwareCurveTempRange) return;
     let didChange = false;
 
     setLocalCurve((prev) => {
@@ -1975,8 +1332,8 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
         prev,
         index,
         targetTemperature,
-        blackSharkCurveTempRange.minTempC,
-        blackSharkCurveTempRange.maxTempC,
+        hardwareCurveTempRange.minTempC,
+        hardwareCurveTempRange.maxTempC,
       );
 
       if (!nextState.changed) {
@@ -1990,7 +1347,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     if (didChange) {
       setEditorSession(markCurveEditorDirty);
     }
-  }, [blackSharkCurveTempRange]);
+  }, [hardwareCurveTempRange]);
 
   const handleDragStart = useCallback((index: number, clientX?: number, clientY?: number) => {
     setSelectedPointIndex(index);
@@ -2177,7 +1534,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
   }, [checkLowRpmThreshold, pushUndoSnapshot, selectedPointIndex, speedRange.max, speedRange.min, triggerMonotonicHighlight]);
 
   const applySelectedPointTemperature = useCallback((targetTemp: number) => {
-    if (selectedPointIndex === null || !blackSharkCurveTempRange) {
+    if (selectedPointIndex === null || !hardwareCurveTempRange) {
       return;
     }
     const current = localCurveRef.current;
@@ -2189,8 +1546,8 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
       current,
       selectedPointIndex,
       targetTemp,
-      blackSharkCurveTempRange.minTempC,
-      blackSharkCurveTempRange.maxTempC,
+      hardwareCurveTempRange.minTempC,
+      hardwareCurveTempRange.maxTempC,
     );
     if (!nextState.changed) {
       setPointTempDraft(String(point.temperature));
@@ -2199,7 +1556,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     pushUndoSnapshot(current);
     setLocalCurve(nextState.curve);
     setEditorSession(markCurveEditorDirty);
-  }, [blackSharkCurveTempRange, pushUndoSnapshot, selectedPointIndex]);
+  }, [hardwareCurveTempRange, pushUndoSnapshot, selectedPointIndex]);
 
   const handleUndoCurve = useCallback(() => {
     const stack = curveUndoStackRef.current;
@@ -2243,7 +1600,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
   }, [dragIndex, handleDragEnd, scheduleDrag]);
 
   useEffect(() => {
-    if (historyOnly || !isConnected) {
+    if (!isConnected) {
       return;
     }
     const anyDialogOpen =
@@ -2315,7 +1672,6 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     gearEditOpen,
     handleUndoCurve,
     historyDisplayDialogOpen,
-    historyOnly,
     isConnected,
     lowRpmDialogOpen,
     manageProfilesDialogOpen,
@@ -2333,7 +1689,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     try {
       setIsSaving(true);
       const sourceCurve = overrideCurve ?? localCurve;
-      const curveToSave = normalizeFanCurve(sourceCurve, speedRange.min, speedRange.max, defaultCurve);
+      const curveToSave = normalizeEditorCurve(sourceCurve);
       const profileID = activeProfileId || (((config as any).activeFanCurveProfileId || '') as string);
       const profileName = activeProfile?.name || t('fanCurve.profiles.currentCurveName');
       await apiService.saveFanCurveProfile(profileID, profileName, curveToSave, true);
@@ -2350,7 +1706,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     } finally {
       setIsSaving(false);
     }
-  }, [activeProfile?.name, activeProfileId, config, defaultCurve, isConnected, isSaving, loadCurveProfiles, localCurve, speedRange.max, speedRange.min, syncConfigFromBackend, t]);
+  }, [activeProfile?.name, activeProfileId, config, isConnected, isSaving, loadCurveProfiles, localCurve, normalizeEditorCurve, syncConfigFromBackend, t]);
 
   const saveCurve = useCallback(async () => {
     if (checkLowRpmThreshold(localCurve, true)) {
@@ -2361,14 +1717,11 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
 
   const raiseCurveToRecommendedRpm = useCallback(async () => {
     const floor = Math.min(speedRange.max, RPM_RECOMMENDED_MIN);
-    const adjusted = normalizeFanCurve(
+    const adjusted = normalizeEditorCurve(
       localCurve.map((point) => ({
         ...point,
         rpm: Math.max(floor, point.rpm),
       })),
-      speedRange.min,
-      speedRange.max,
-      defaultCurve,
     );
     pushUndoSnapshot(localCurve);
     lowRpmWarnedLevelRef.current = 'none';
@@ -2379,7 +1732,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
       pendingLowRpmSaveRef.current = false;
       await persistCurrentCurve(adjusted);
     }
-  }, [defaultCurve, localCurve, persistCurrentCurve, pushUndoSnapshot, speedRange.max, speedRange.min]);
+  }, [localCurve, normalizeEditorCurve, persistCurrentCurve, pushUndoSnapshot, speedRange.max]);
 
   const confirmLowRpmKeep = useCallback(async () => {
     setLowRpmDialogOpen(false);
@@ -2676,9 +2029,9 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     }
 
     pushUndoSnapshot(localCurveRef.current);
-    setLocalCurve(normalizeFanCurve(defaultCurve, speedRange.min, speedRange.max, defaultCurve));
+    setLocalCurve(normalizeEditorCurve(defaultCurve));
     setEditorSession(markCurveEditorDirty);
-  }, [config, defaultCurve, isBlackSharkDevice, isConnected, onConfigChange, pushUndoSnapshot, runtimeDeviceCapabilities, runtimeDeviceProfile, speedRange.max, speedRange.min, speedUnit, t]);
+  }, [config, defaultCurve, isBlackSharkDevice, isConnected, normalizeEditorCurve, onConfigChange, pushUndoSnapshot, runtimeDeviceCapabilities, runtimeDeviceProfile, speedUnit, t]);
 
   // 一键把四个档位的曲线恢复成出厂值。
   const resetCoolingAll = useCallback(async () => {
@@ -2699,12 +2052,12 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
   // 黑鲨按屏幕走（开变频 → 四档恢复出厂曲线；关变频 → 重置手动挡位转速），其它设备沿用原本的"重置曲线"。
   // 主机侧调速模式下没有四档曲线（曲线集是通用单方案 17 点），只重置当前这条曲线。
   const handleResetButton = useCallback(() => {
-    if (isBlackSharkDevice && isConnected && config.autoControl && !config.blackSharkHostVariableSpeed) {
+    if (isBlackSharkDevice && !isBlackSharkBRB03 && isConnected && config.autoControl && !config.blackSharkHostVariableSpeed) {
       void resetCoolingAll();
       return;
     }
     void resetCurve();
-  }, [config.autoControl, config.blackSharkHostVariableSpeed, isConnected, isBlackSharkDevice, resetCoolingAll, resetCurve]);
+  }, [config.autoControl, config.blackSharkHostVariableSpeed, isBlackSharkBRB03, isConnected, isBlackSharkDevice, resetCoolingAll, resetCurve]);
 
   /* ── Auto control / smart control handlers ── */
 
@@ -2787,7 +2140,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
         rpm: Math.max(speedRange.min, Math.min(speedRange.max, point.rpm + delta)),
       };
     });
-    const mergedCurve = normalizeFanCurve(rawMerged, speedRange.min, speedRange.max, defaultCurve);
+    const mergedCurve = normalizeEditorCurve(rawMerged);
     const profileID = activeProfileId || (((config as any).activeFanCurveProfileId || '') as string);
     const profileName = activeProfile?.name || t('fanCurve.profiles.currentCurveName');
 
@@ -2808,7 +2161,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     } finally {
       setLearningApplyLoading(false);
     }
-  }, [activeProfile?.name, activeProfileId, blackSharkGearCurveMode, config, currentLearningBias, defaultCurve, hasLearnedOffsets, isConnected, learningApplyLoading, loadCurveProfiles, localCurve, smartControl.learnedOffsets, speedRange.max, speedRange.min, speedUnit, syncConfigFromBackend, t]);
+  }, [activeProfile?.name, activeProfileId, blackSharkGearCurveMode, config, currentLearningBias, hasLearnedOffsets, isConnected, learningApplyLoading, loadCurveProfiles, localCurve, normalizeEditorCurve, smartControl.learnedOffsets, speedRange.max, speedRange.min, speedUnit, syncConfigFromBackend, t]);
 
   const handleResetLearnedOffsets = useCallback(async () => {
     setLearningResetLoading(true);
@@ -2844,7 +2197,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
     return getManualGearValueRange(speedUnit, isBlackSharkDevice);
   }, [blackSharkRpmsRev, isBlackSharkDevice, speedUnit]);
 
-  const supportsManualGears = supportsManualGearsFromCapabilities(
+  const supportsManualGears = !isBlackSharkBRB03 && supportsManualGearsFromCapabilities(
     isConnected && runtimeDeviceCapabilities ? runtimeDeviceCapabilities : runtimeDeviceProfile?.capabilities,
   );
   const flyDigiCapabilitySource = useMemo(
@@ -3064,9 +2417,9 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
       data-page-reveal={initialFocusTarget === 'history-details'
         ? 'cards-reverse'
         : (!isConnected && !initialFocusTarget ? 'cards-delayed' : (!initialFocusTarget ? 'cards' : undefined))}
-      className={clsx('relative space-y-4', !historyOnly && 'px-1 pb-2')}
+      className="relative space-y-4 px-1 pb-2"
     >
-      {!historyOnly && isConnected && (
+      {isConnected && (
         <>
         <m.div
           data-theme-card="curve-header"
@@ -3090,9 +2443,11 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
                 {/* 「重置」：与官方那颗一致 —— 文案「重置」、点一次就执行、不做二次确认。
                     黑鲨按屏幕走（开变频 → 四档恢复出厂曲线；关变频 → 重置手动挡位转速），
                     其它设备仍是重置曲线。 */}
-                <Button variant="secondary" size="sm" className="rounded-lg" onClick={handleResetButton} icon={<RotateCw className="h-3.5 w-3.5" />}>
-                  {t('fanCurve.actions.reset')}
-                </Button>
+                {!isBlackSharkBRB03 && (
+                  <Button variant="secondary" size="sm" className="rounded-lg" onClick={handleResetButton} icon={<RotateCw className="h-3.5 w-3.5" />}>
+                    {t('fanCurve.actions.reset')}
+                  </Button>
+                )}
                 <Button variant="primary" size="sm" className="rounded-lg" onClick={saveCurve} disabled={!hasUnsavedChanges} loading={isSaving} icon={<Check className="h-3.5 w-3.5" />}>
                   {t('common.actions.save')}
                 </Button>
@@ -3137,31 +2492,35 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
                     <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-card/90 to-transparent" />
                   )}
                 </div>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="shrink-0 rounded-lg"
-                  onClick={() => setCreateProfileDialogOpen(true)}
-                  disabled={profileOpLoading}
-                  icon={<Plus className="h-3.5 w-3.5" />}
-                >
-                  {t('fanCurve.profiles.add')}
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="shrink-0 rounded-lg"
-                  onClick={() => {
-                    setSelectedExportProfileIds(activeProfileId ? [activeProfileId] : []);
-                    setEditingProfileId('');
-                    setManageDialogTab('list');
-                    setManageProfilesDialogOpen(true);
-                  }}
-                  disabled={profileOpLoading || curveProfiles.length === 0}
-                  icon={<Settings2 className="h-3.5 w-3.5" />}
-                >
-                  {t('fanCurve.profiles.manage')}
-                </Button>
+                {!isBlackSharkBRB03 && (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="shrink-0 rounded-lg"
+                      onClick={() => setCreateProfileDialogOpen(true)}
+                      disabled={profileOpLoading}
+                      icon={<Plus className="h-3.5 w-3.5" />}
+                    >
+                      {t('fanCurve.profiles.add')}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0 rounded-lg"
+                      onClick={() => {
+                        setSelectedExportProfileIds(activeProfileId ? [activeProfileId] : []);
+                        setEditingProfileId('');
+                        setManageDialogTab('list');
+                        setManageProfilesDialogOpen(true);
+                      }}
+                      disabled={profileOpLoading || curveProfiles.length === 0}
+                      icon={<Settings2 className="h-3.5 w-3.5" />}
+                    >
+                      {t('fanCurve.profiles.manage')}
+                    </Button>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -3170,7 +2529,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
         {/* 供电状态提示：0x06 状态帧第 3 字节 = 供电模式位（0x00 = USB 供电，0x01 = 专用电源）。
             USB 供电下设备转速被供电能力封顶（官方 App 同款红字），只提示、不参与任何控制逻辑。
             取不到数据时按专用电源处理，避免连接瞬间先闪一条误报。 */}
-        <LiveBlackSharkUsbSupplyWarning visibleDevice={isBlackSharkDevice} fanDataProp={fanData} />
+        <LiveBlackSharkUsbSupplyWarning visibleDevice={isBlackSharkDevice} isBRB03={isBlackSharkBRB03} fanDataProp={fanData} />
 
         {/* 手动挡位面板直接接入黑鲨：0x24 写 form=value，档位映射 = 飞智 静音/标准/强劲/超频 ↔ 黑鲨 1/2/3/4。 */}
 
@@ -3437,6 +2796,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
               onTouchStart={handleChartTouchStart}
             >
               <CurveEditorChart
+                linear={isBlackSharkBRB03}
                 data={chartData}
                 temperatureRange={temperatureRange}
                 speedMax={speedRange.max}
@@ -3455,6 +2815,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
                   temperatureRange={temperatureRange}
                   speedMax={speedRange.max}
                   floorSpeed={manualGearValueRange.min}
+                  clampToEndpoints={isBlackSharkBRB03}
                 />
               )}
               <LiveTemperatureIndicator config={config} temperatureProp={temperatureProp} chartRef={chartRef} temperatureRange={temperatureRange} curvePoints={chartData} speedMax={speedRange.max} />
@@ -3485,7 +2846,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
                           aria-label={t('fanCurve.editor.prevPointAria')}
                           icon={<ChevronLeft className="h-3.5 w-3.5" />}
                         />
-                        {canDragPointHorizontally && blackSharkCurveTempRange ? (
+                        {canDragPointHorizontally && hardwareCurveTempRange ? (
                           <div
                             className="w-24"
                             onKeyDown={(event) => {
@@ -3512,8 +2873,8 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
                                   setPointTempDraft(String(selectedCurvePoint.temperature));
                                 }
                               }}
-                              min={blackSharkCurveTempRange.minTempC}
-                              max={blackSharkCurveTempRange.maxTempC}
+                              min={hardwareCurveTempRange.minTempC}
+                              max={hardwareCurveTempRange.maxTempC}
                               step={1}
                               suffix="°C"
                             />
@@ -3655,7 +3016,7 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
           </div>
         </div>
 
-        <section data-theme-card="curve-learning" className="rounded-2xl border border-border/70 bg-card p-5 shadow-sm">
+        {!isBlackSharkBRB03 && <section data-theme-card="curve-learning" className="rounded-2xl border border-border/70 bg-card p-5 shadow-sm">
           <div className="flex items-start justify-between gap-4">
             <div className="flex min-w-0 items-center gap-3">
               <div data-theme-ui="setting-row-icon" data-icon-tone="blue" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px] bg-muted/70 text-muted-foreground">
@@ -3857,9 +3218,9 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
               </div>
             </div>
           )}
-        </section>
+        </section>}
 
-        <section data-theme-card="device-noise" className="rounded-2xl border border-border/70 bg-card p-4 shadow-sm">
+        {!isBlackSharkBRB03 && <section data-theme-card="device-noise" className="rounded-2xl border border-border/70 bg-card p-4 shadow-sm">
           <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div className="flex min-w-0 items-center gap-3">
               <div data-theme-ui="setting-row-icon" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-muted/70 text-muted-foreground shadow-inner shadow-white/20">
@@ -3882,356 +3243,19 @@ const FanCurve = memo(function FanCurve({ config, onConfigChange, isConnected, f
               </Button>
             </div>
           </div>
-        </section>
+        </section>}
         </>
       )}
 
-        <section ref={historyDetailsRef} data-theme-card="curve-history" className="rounded-2xl border border-border/70 bg-card p-4 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <History className="h-4 w-4 text-primary" />
-              <div>
-                <div className="text-sm font-medium text-foreground">
-                  {monitorOnlyActive ? t('deviceStatus.monitorOnly.historyTitle') : t('fanCurve.history.detailsTitle')}
-                </div>
-                <div className="text-xs text-muted-foreground">
-                  {monitorOnlyActive ? t('deviceStatus.monitorOnly.historyDescription') : t('fanCurve.history.detailsDescription')}
-                </div>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-muted-foreground">{t('fanCurve.history.retention.label')}</span>
-                <Select
-                  value={historyRetentionHours}
-                  onChange={(value) => { void setHistoryRetentionHours(Number(value)); }}
-                  disabled={temperatureHistorySaving || !temperatureHistoryEnabled}
-                  size="sm"
-                  className="min-w-28"
-                  triggerClassName="h-8 rounded-lg px-3 text-xs"
-                  options={HISTORY_RETENTION_HOUR_OPTIONS.map((hours) => ({
-                    value: hours,
-                    label: t('fanCurve.history.retention.hours', { count: hours }),
-                  }))}
-                />
-              </div>
-              <ToggleSwitch
-                enabled={temperatureHistoryEnabled}
-                onChange={setTemperatureHistoryEnabled}
-                loading={temperatureHistorySaving}
-                label={temperatureHistorySaving ? t('fanCurve.history.saving') : t('fanCurve.history.backgroundRecording')}
-                size="sm"
-                color="blue"
-              />
-              {temperatureHistory.length > 0 && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  icon={<Settings2 className="h-3.5 w-3.5" />}
-                  className="h-8 rounded-lg px-2.5 text-xs"
-                  onClick={() => setHistoryDisplayDialogOpen(true)}
-                >
-                  {t('fanCurve.history.displaySettings')}
-                </Button>
-              )}
-            </div>
-          </div>
-
-          {temperatureHistory.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border/70 bg-background/35 px-4 py-8 text-center text-sm text-muted-foreground">
-              {temperatureHistoryEnabled ? t('fanCurve.history.emptyEnabled') : t('fanCurve.history.emptyDisabled')}
-            </div>
-          ) : (
-            <>
-              <div className={clsx('grid grid-cols-2 gap-3', monitorOnlyActive ? 'md:grid-cols-4' : 'md:grid-cols-5')}>
-                {[
-                  [t('fanCurve.history.summary.cpuPeak'), historySummary.cpuPeak ? `${historySummary.cpuPeak}°C` : '--', historySummary.cpuAverage ? t('fanCurve.history.summary.averageTemperature', { value: historySummary.cpuAverage }) : t('fanCurve.history.summary.noCpuTemperature')],
-                  [t('fanCurve.history.summary.gpuPeak'), historySummary.gpuPeak ? `${historySummary.gpuPeak}°C` : '--', historySummary.gpuAverage ? t('fanCurve.history.summary.averageTemperature', { value: historySummary.gpuAverage }) : t('fanCurve.history.summary.noGpuTemperature')],
-                  ...(!monitorOnlyActive
-                    ? [[t('fanCurve.history.summary.fanPeak'), historySummary.fanPeak ? `${formatSpeedValue(historySummary.fanPeak)}${historyFanUnitSuffix}` : '--', historySummary.fanAverage ? t('fanCurve.history.summary.averageFan', { value: formatSpeedValue(historySummary.fanAverage), unit: historyFanUnitSuffix }) : t('fanCurve.history.summary.noFanData')]]
-                    : []),
-                  [t('fanCurve.history.summary.cpuPowerPeak'), historySummary.cpuPowerPeak ? `${formatPowerValue(historySummary.cpuPowerPeak)} W` : '-- W', historySummary.cpuPowerAverage ? t('fanCurve.history.summary.averagePower', { value: formatPowerValue(historySummary.cpuPowerAverage) }) : t('fanCurve.history.summary.noPowerData')],
-                  [t('fanCurve.history.summary.gpuPowerPeak'), historySummary.gpuPowerPeak ? `${formatPowerValue(historySummary.gpuPowerPeak)} W` : '-- W', historySummary.gpuPowerAverage ? t('fanCurve.history.summary.averagePower', { value: formatPowerValue(historySummary.gpuPowerAverage) }) : t('fanCurve.history.summary.noPowerData')],
-                ].map(([label, value, hint]) => (
-                  <div key={label} data-theme-card="curve-history-summary" className="min-w-0 rounded-xl border border-border/70 bg-background/35 p-3">
-                    <div className="truncate text-[11px] text-muted-foreground">{label}</div>
-                    <div className="mt-1 truncate font-mono text-sm font-semibold tabular-nums text-foreground">{value}</div>
-                    <div className="mt-1 truncate text-[11px] text-muted-foreground">{hint}</div>
-                  </div>
-                ))}
-              </div>
-
-              <div data-theme-card="curve-history-chart" className="rounded-xl border border-border/70 bg-background/35 p-3 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-	                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-	                    <div className="text-xs font-medium text-muted-foreground">{t('fanCurve.history.recentTrend')}</div>
-                    {historyZoomSelectionBounds ? (
-                      <span className="rounded-full border border-primary/45 bg-primary/12 px-2 py-0.5 text-[11px] font-medium text-primary">
-                        {t('fanCurve.history.zoomSelecting', {
-                          from: formatHistoryDateTime(historyZoomSelectionBounds[0], locale),
-                          to: formatHistoryDateTime(historyZoomSelectionBounds[1], locale),
-                        })}
-                      </span>
-                    ) : historyZoomDomain ? (
-                      <button
-                        type="button"
-                        onClick={resetHistoryZoom}
-                        className="cursor-pointer rounded-full border border-border/70 bg-card px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25"
-                      >
-                        {t('fanCurve.history.resetZoom')}
-                      </button>
-                    ) : (
-	                      <span className="text-[11px] text-muted-foreground/60">{t('fanCurve.history.zoomHint')}</span>
-	                    )}
-                  </div>
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                    {historySeriesMeta.map((series) => (
-                      <button
-                        key={series.key}
-                        type="button"
-                        onClick={() => toggleSeriesVisible(series.key)}
-                        className={clsx(
-                          'inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] transition-colors',
-                          historySeriesVisibility[series.key]
-                            ? 'border-border bg-card text-foreground'
-                            : 'border-border/60 bg-transparent text-muted-foreground/65',
-                        )}
-                      >
-                        <span className="h-2 w-2 rounded-full" style={{ backgroundColor: series.color }} />
-                        {series.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {historyChartsReady ? (
-                  historyChartData.length < 2 ? (
-                    <div className="flex h-64 items-center justify-center text-sm text-muted-foreground">{t('fanCurve.history.waitingMoreSamples')}</div>
-                  ) : (
-                    <>
-                    <div data-history-chart="thermal-fan" className="h-72 cursor-crosshair select-none">
-                      <HistoryThermalChart
-                        data={historyDisplayData}
-                        timeDomain={historyTimeDomain}
-                        monitorOnlyActive={monitorOnlyActive}
-                        speedRange={historyFanSpeedRange}
-                        temperatureRange={temperatureRange}
-                        temperatureTicks={historyTempTicks}
-                        visibleThermalSeries={visibleThermalSeries}
-                        timelineLayout={timelineEventLayout}
-                        historyTimelineAxisId={historyTimelineAxisId}
-                        historyStatistics={historyStatistics}
-                        renderStatistics={renderHistoryStatistics}
-                        zoomSelectionBounds={historyZoomSelectionBounds}
-                        tooltipContent={renderThermalHistoryTooltip}
-                        speedUnitSuffix={historyFanUnitSuffix}
-                        onMouseDown={handleHistoryZoomMouseDown}
-                        onMouseMove={handleHistoryZoomMouseMove}
-                        onMouseUp={handleHistoryZoomMouseUp}
-                        onDoubleClick={resetHistoryZoom}
-                      />
-                    </div>
-
-                    {showHistoryPowerChart && (
-                      <div data-history-chart="power" className="border-t border-border/60 pt-3">
-                        <div className="mb-2 text-xs font-medium text-muted-foreground">{t('fanCurve.history.powerTrend')}</div>
-                        <div className="h-48 cursor-crosshair select-none">
-                          <HistoryPowerChart
-                            data={historyDisplayData}
-                            timeDomain={historyTimeDomain}
-                            monitorOnlyActive={monitorOnlyActive}
-                            powerMax={historyPowerMax}
-                            visiblePowerSeries={visiblePowerSeries}
-                            historyStatistics={historyStatistics}
-                            renderStatistics={renderHistoryStatistics}
-                            zoomSelectionBounds={historyZoomSelectionBounds}
-                            tooltipContent={renderPowerHistoryTooltip}
-                            onMouseDown={handleHistoryZoomMouseDown}
-                            onMouseMove={handleHistoryZoomMouseMove}
-                            onMouseUp={handleHistoryZoomMouseUp}
-                            onDoubleClick={resetHistoryZoom}
-                          />
-                        </div>
-                      </div>
-                    )}
-                    </>
-                  )
-                ) : null}
-              </div>
-              <Dialog open={historyDisplayDialogOpen} onOpenChange={setHistoryDisplayDialogOpen}>
-                <DialogContent data-theme-ui="history-display-dialog" className="max-w-4xl will-change-auto">
-                  <DialogHeader>
-                    <DialogTitle>{t('fanCurve.history.displaySettings')}</DialogTitle>
-                    <DialogDescription>{t('fanCurve.history.displaySettingsDescription')}</DialogDescription>
-                  </DialogHeader>
-                  <div className="grid gap-5 lg:grid-cols-2">
-                    <div className="space-y-3">
-                      <div>
-                        <div className="text-sm font-semibold text-foreground">{t('fanCurve.history.detailDisplayTitle')}</div>
-                        <div className="mt-1 text-xs text-muted-foreground">{t('fanCurve.history.detailDisplayDescription')}</div>
-                      </div>
-                      <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/45 px-3 py-2">
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-foreground">{t('fanCurve.history.statistics.enabled')}</div>
-                          <div className="text-[11px] text-muted-foreground">{t('fanCurve.history.statistics.description')}</div>
-                        </div>
-                        <ToggleSwitch
-                          enabled={historyShowStatistics}
-                          onChange={() => setHistoryShowStatistics(!historyShowStatistics)}
-                          size="sm"
-                          color="blue"
-                          srLabel={t('fanCurve.history.statistics.enabled')}
-                        />
-                      </div>
-                      <div
-                        data-theme-ui="history-split-tooltip-toggle"
-                        className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/45 px-3 py-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-foreground">{t('fanCurve.history.splitTooltip.title')}</div>
-                          <div className="text-[11px] text-muted-foreground">{t('fanCurve.history.splitTooltip.description')}</div>
-                        </div>
-                        <ToggleSwitch
-                          enabled={historySplitTooltipByChart}
-                          onChange={() => setHistorySplitTooltipByChart(!historySplitTooltipByChart)}
-                          size="sm"
-                          color="blue"
-                          srLabel={t('fanCurve.history.splitTooltip.title')}
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        {historySeriesMeta.map((series, index) => (
-                          <div
-                            key={series.key}
-                            ref={(element) => {
-                              if (element) {
-                                historySeriesItemRefs.current[series.key] = element;
-                              } else {
-                                delete historySeriesItemRefs.current[series.key];
-                              }
-                            }}
-                            data-theme-ui="history-display-row"
-                            className={clsx(
-                              'flex select-none items-center gap-2 rounded-xl border border-border/70 bg-background/45 px-3 py-2 transition-[background-color,border-color] duration-150',
-                              draggedHistorySeries === series.key && 'border-primary/45 bg-primary/10',
-                            )}
-                          >
-                            <button
-                              type="button"
-                              className={clsx(
-                                'inline-flex h-7 w-6 shrink-0 touch-none items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25',
-                                draggedHistorySeries === series.key && 'cursor-grabbing bg-primary/10 text-primary',
-                              )}
-                              onPointerDown={(event) => handleHistorySeriesPointerDown(event, series.key)}
-                              aria-label={series.label}
-                            >
-                              <GripVertical className="h-4 w-4" />
-                            </button>
-                            <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: series.color }} />
-                            <div className="min-w-0 flex-1 text-sm font-medium text-foreground">{series.label}</div>
-                            <div className="flex shrink-0 items-center gap-1">
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                icon={<ArrowUp className="h-3.5 w-3.5" />}
-                                className="h-7 w-7 px-0"
-                                disabled={index === 0}
-                                aria-label={t('fanCurve.history.moveUp')}
-                                onClick={() => moveSeries(series.key, -1)}
-                              />
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                icon={<ArrowDown className="h-3.5 w-3.5" />}
-                                className="h-7 w-7 px-0"
-                                disabled={index === historySeriesMeta.length - 1}
-                                aria-label={t('fanCurve.history.moveDown')}
-                                onClick={() => moveSeries(series.key, 1)}
-                              />
-                            </div>
-                            <ToggleSwitch
-                              enabled={historySeriesVisibility[series.key]}
-                              onChange={() => toggleSeriesVisible(series.key)}
-                              size="sm"
-                              color="blue"
-                              srLabel={series.label}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                    <div className="space-y-3 border-t border-border/70 pt-5 lg:border-l lg:border-t-0 lg:pl-5 lg:pt-0">
-                      <div>
-                        <div className="text-sm font-semibold text-foreground">{t('fanCurve.history.homeDisplayTitle')}</div>
-                        <div className="mt-1 text-xs text-muted-foreground">{t('fanCurve.history.homeDisplayDescription')}</div>
-                      </div>
-                      <div className="space-y-2">
-                        {HISTORY_SERIES_ORDER.map((seriesKey) => historySeriesMeta.find((series) => series.key === seriesKey)).filter(Boolean).map((series) => series && (
-                          <div
-                            key={series.key}
-                            data-theme-ui="home-history-display-row"
-                            className="flex items-center gap-3 rounded-xl border border-border/70 bg-background/45 px-3 py-2"
-                          >
-                            <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: series.color }} />
-                            <div className="min-w-0 flex-1 text-sm font-medium text-foreground">{series.label}</div>
-                            <ToggleSwitch
-                              enabled={homeSeriesVisibility[series.key]}
-                              onChange={() => toggleHomeSeriesVisible(series.key)}
-                              size="sm"
-                              color="blue"
-                              srLabel={series.label}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                      <div data-history-timeline-settings className="space-y-2 border-t border-border/70 pt-3">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="text-sm font-medium text-foreground">{t('fanCurve.history.timelineEvents.title')}</div>
-                            <div className="text-[11px] text-muted-foreground">{t('fanCurve.history.timelineEvents.description')}</div>
-                          </div>
-                          <ToggleSwitch
-                            enabled={historyShowTimelineEvents}
-                            onChange={() => setHistoryShowTimelineEvents(!historyShowTimelineEvents)}
-                            size="sm"
-                            color="blue"
-                            srLabel={t('fanCurve.history.timelineEvents.title')}
-                          />
-                        </div>
-                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                          {HISTORY_TIMELINE_EVENT_ORDER.map((eventType) => (
-                            <div key={eventType} className="flex items-center gap-2 rounded-lg bg-background/35 px-2.5 py-1.5">
-                              <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: TIMELINE_EVENT_COLORS[eventType] }} />
-                              <span className="min-w-0 flex-1 truncate text-xs text-foreground">{t(`fanCurve.history.events.${eventType}`)}</span>
-                              <ToggleSwitch
-                                enabled={historyTimelineEventVisibility[eventType]}
-                                onChange={() => toggleTimelineEventVisible(eventType)}
-                                size="sm"
-                                color="blue"
-                                srLabel={t(`fanCurve.history.events.${eventType}`)}
-                              />
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                  <DialogFooter>
-                    <Button type="button" variant="outline" onClick={resetHistoryDisplayPreferences}>
-                      {t('fanCurve.history.resetDisplaySettings')}
-                    </Button>
-                    <Button type="button" onClick={() => setHistoryDisplayDialogOpen(false)}>
-                      {t('common.actions.close')}
-                    </Button>
-                  </DialogFooter>
-                </DialogContent>
-              </Dialog>
-            </>
-          )}
-        </section>
+      <FanCurveHistory
+        isConnected={isConnected}
+        fanData={fanData}
+        speedUnit={speedUnit}
+        speedRange={speedRange}
+        temperatureRange={temperatureRange}
+        sectionRef={historyDetailsRef}
+        onDisplayDialogOpenChange={setHistoryDisplayDialogOpen}
+      />
 
       {isConnected && (
         <>

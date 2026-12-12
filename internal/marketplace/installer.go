@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Eureka-o/FanControlPortable/internal/driverlua"
 	"github.com/Eureka-o/FanControlPortable/internal/ghmirror"
 	"github.com/Eureka-o/FanControlPortable/internal/plugins"
 	"github.com/Eureka-o/FanControlPortable/internal/theme"
@@ -25,6 +24,7 @@ const (
 	MaxPackageDownloadBytes = 64 << 20
 	MaxZipEntryCount        = 2000
 	MaxExtractedBytes       = 256 << 20
+	MaxLuaDriverSourceBytes = 256 << 10
 )
 
 var deviceDriverPackageMu sync.Mutex
@@ -504,9 +504,12 @@ func ValidateDeviceDriverPackageID(id string) error {
 
 // DeviceDriverPackageLifecycle brackets the filesystem change with the Core runtime lifecycle.
 type DeviceDriverPackageLifecycle struct {
-	Prepare func(id string) error
-	Finish  func(id string) error
-	Restore func(id string) error
+	// ValidateLuaSource runs after package/entry checks and before any installed
+	// directory is moved.
+	ValidateLuaSource func(driverID, scriptName, source string) error
+	Prepare           func(id string) error
+	Finish            func(id string) error
+	Restore           func(id string) error
 }
 
 // InstallDeviceDriverFromZip validates the complete package before preparing its runtime for replacement.
@@ -545,7 +548,14 @@ func InstallDeviceDriverFromZip(zipPath, driversDir, expectedID, platform, coreV
 		return nil, fmt.Errorf("安装包必须包含 Lua 或 Sidecar 设备驱动")
 	}
 	if info.Runtime == plugins.RuntimeLuaDriver {
-		if err := driverlua.ValidateFile(filepath.Join(stagedDir, filepath.FromSlash(manifest.Entry))); err != nil {
+		source, err := readLuaDriverSource(filepath.Join(stagedDir, filepath.FromSlash(manifest.Entry)))
+		if err != nil {
+			return nil, fmt.Errorf("设备驱动脚本读取失败: %w", err)
+		}
+		if lifecycle.ValidateLuaSource == nil {
+			return nil, fmt.Errorf("核心不支持 Lua 设备驱动脚本校验，已取消安装")
+		}
+		if err := lifecycle.ValidateLuaSource(manifest.ID, manifest.Entry, source); err != nil {
 			return nil, fmt.Errorf("设备驱动脚本校验失败: %w", err)
 		}
 	}
@@ -561,6 +571,27 @@ func InstallDeviceDriverFromZip(zipPath, driversDir, expectedID, platform, coreV
 		Runtime: info.Runtime,
 		Message: "设备驱动安装完成",
 	}, nil
+}
+
+func readLuaDriverSource(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("入口是目录")
+	}
+	if info.Size() > MaxLuaDriverSourceBytes {
+		return "", fmt.Errorf("脚本超过大小限制 (%d bytes)", MaxLuaDriverSourceBytes)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > MaxLuaDriverSourceBytes {
+		return "", fmt.Errorf("脚本超过大小限制 (%d bytes)", MaxLuaDriverSourceBytes)
+	}
+	return string(raw), nil
 }
 
 // UninstallDeviceDriver removes the package only after Core successfully reloads the driver directory.

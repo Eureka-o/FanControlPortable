@@ -144,6 +144,9 @@ func (a *CoreApp) setTargetSpeedWithMode(value int, unit string, blackSharkInver
 }
 
 func (a *CoreApp) setLegacyTargetSpeedWithMode(value int, unit string, blackSharkInverter bool) bool {
+	if a.deviceManager != nil && a.deviceManager.IsBRB03Active() && blackSharkInverter {
+		return true
+	}
 	// 黑鲨（RPM 域）：变频/固定两条路都在这里分流。
 	if a.deviceManager != nil && types.IsBlackSharkDeviceProfileID(a.deviceManager.ActiveProfile().ID) &&
 		types.IsRPMSpeedUnit(unit) {

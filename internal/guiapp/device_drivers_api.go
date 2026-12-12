@@ -351,7 +351,7 @@ type deviceDriverPackageConnection struct {
 func (a *App) deviceDriverPackageLifecycle(installing bool) (marketplace.DeviceDriverPackageLifecycle, *deviceDriverPackageConnection) {
 	connection := &deviceDriverPackageConnection{}
 	var snapshotTaken, needsRestore, finishing bool
-	var previouslyDisabled bool
+	var previouslyInstalled, previouslyDisabled bool
 
 	finish := func(id string, autoEnable bool) (bool, error) {
 		return decodeDeviceDriverIPCResult(a.sendRequest(ipc.ReqFinishDeviceDriverHotReload, ipc.FinishDeviceDriverHotReloadParams{
@@ -360,6 +360,23 @@ func (a *App) deviceDriverPackageLifecycle(installing bool) (marketplace.DeviceD
 		}))
 	}
 	return marketplace.DeviceDriverPackageLifecycle{
+		ValidateLuaSource: func(driverID, scriptName, source string) error {
+			resp, err := a.sendRequest(ipc.ReqValidateLuaDriverSource, ipc.ValidateLuaDriverSourceParams{
+				DriverID:   driverID,
+				ScriptName: scriptName,
+				Source:     source,
+			})
+			if err != nil {
+				return err
+			}
+			if resp == nil {
+				return fmt.Errorf("核心未返回 Lua 设备驱动校验结果")
+			}
+			if !resp.Success {
+				return fmt.Errorf("%s", resp.Error)
+			}
+			return nil
+		},
 		Prepare: func(id string) error {
 			if !snapshotTaken {
 				drivers, err := a.GetDeviceDrivers()
@@ -369,6 +386,7 @@ func (a *App) deviceDriverPackageLifecycle(installing bool) (marketplace.DeviceD
 				connection.busy = a.hasConnectedCooler()
 				for _, state := range drivers {
 					if state.ID == id {
+						previouslyInstalled = true
 						if !state.CanUninstall {
 							return fmt.Errorf("无法替换或卸载内置驱动: %s", id)
 						}
@@ -395,7 +413,7 @@ func (a *App) deviceDriverPackageLifecycle(installing bool) (marketplace.DeviceD
 		},
 		Finish: func(id string) error {
 			finishing = true
-			connected, err := finish(id, installing)
+			connected, err := finish(id, driverPackageShouldAutoEnable(installing, previouslyInstalled, previouslyDisabled))
 			if err != nil {
 				return fmt.Errorf("完成驱动热重载失败: %w", err)
 			}
@@ -417,6 +435,10 @@ func (a *App) deviceDriverPackageLifecycle(installing bool) (marketplace.DeviceD
 			return nil
 		},
 	}, connection
+}
+
+func driverPackageShouldAutoEnable(installing, previouslyInstalled, previouslyDisabled bool) bool {
+	return installing && (!previouslyInstalled || !previouslyDisabled)
 }
 
 func decodeDeviceDriverIPCResult(resp *ipc.Response, err error) (bool, error) {

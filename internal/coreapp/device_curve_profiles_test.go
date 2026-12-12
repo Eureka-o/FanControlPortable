@@ -233,3 +233,146 @@ func TestLearningOffsetsAreScopedByDeviceAndCurveProfile(t *testing.T) {
 		t.Fatalf("rpm offsets = %#v, want %#v", gotRPMAgain.SmartControl.LearnedOffsets, rpmOffsets)
 	}
 }
+
+func testCustomizedRPMCurveState(curveOffset, manualGearRPM int) types.DeviceFanCurveProfilesState {
+	state := defaultDeviceFanCurveStateForUnit(types.FanSpeedUnitRPM)
+	state.FanCurve = offsetCurveSpeeds(state.FanCurve, curveOffset)
+	state.Profiles[0].Curve = state.FanCurve
+	state.ManualGearRPM["强劲"]["高"] = manualGearRPM
+	return state
+}
+
+func TestNewNativeDeviceIgnoresAnotherDevicesSavedState(t *testing.T) {
+	const unit = types.FanSpeedUnitRPM
+	for _, tc := range []struct {
+		name   string
+		target types.DeviceProfile
+		other  types.DeviceProfile
+	}{
+		{"HID", types.FlyDigiBS3PROProfile(), types.FlyDigiBS2Profile()},
+		{"BLE", types.FlyDigiBS1Profile(), types.BlackSharkBRB02Profile()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := types.GetDefaultConfig(false)
+			otherKey := deviceCurveScopeKeyForProfile(tc.other)
+			otherState := testCustomizedRPMCurveState(-220, 4200)
+			cfg.FanCurveProfilesByDevice = map[string]types.DeviceFanCurveProfilesState{otherKey: otherState}
+
+			if !loadDeviceFanCurveStateForProfile(&cfg, tc.target, unit, false) {
+				t.Fatal("expected new device state to be saved")
+			}
+			if want := defaultDeviceFanCurveStateForUnit(unit); !reflect.DeepEqual(cfg.FanCurve, want.FanCurve) || !reflect.DeepEqual(cfg.ManualGearRPM, want.ManualGearRPM) {
+				t.Fatalf("new %s device inherited another device's settings: %v, %v", tc.name, cfg.FanCurve, cfg.ManualGearRPM)
+			}
+			if got := cfg.FanCurveProfilesByDevice[otherKey]; !reflect.DeepEqual(got, otherState) {
+				t.Fatal("loading the new device changed the other device's stored state")
+			}
+		})
+	}
+}
+
+func TestNewNativeDeviceIgnoresCurrentStateOfAnotherDevice(t *testing.T) {
+	const unit = types.FanSpeedUnitRPM
+	target := types.FlyDigiBS3PROProfile()
+	other := types.FlyDigiBS2Profile()
+	cfg := types.GetDefaultConfig(false)
+	otherState := testCustomizedRPMCurveState(-280, 4300)
+	applyDeviceFanCurveStateForUnit(&cfg, otherState, unit)
+	cfg.FanCurveProfilesByDevice = map[string]types.DeviceFanCurveProfilesState{
+		deviceCurveScopeKeyForProfile(other): otherState,
+	}
+
+	if !loadDeviceFanCurveStateForProfile(&cfg, target, unit, true) {
+		t.Fatal("expected new device state to be saved")
+	}
+	want := defaultDeviceFanCurveStateForUnit(unit)
+	if !reflect.DeepEqual(cfg.FanCurve, want.FanCurve) || !reflect.DeepEqual(cfg.ManualGearRPM, want.ManualGearRPM) {
+		t.Fatalf("new device inherited the previous device's current settings: %v, %v", cfg.FanCurve, cfg.ManualGearRPM)
+	}
+	if stored := cfg.FanCurveProfilesByDevice[deviceCurveScopeKeyForProfile(target)]; !reflect.DeepEqual(stored.FanCurve, want.FanCurve) || !reflect.DeepEqual(stored.ManualGearRPM, want.ManualGearRPM) {
+		t.Fatalf("new device's scoped settings = %+v", stored)
+	}
+}
+
+func TestNativeDeviceKeepsItsCustomizedSettings(t *testing.T) {
+	const unit = types.FanSpeedUnitRPM
+	target := types.FlyDigiBS3PROProfile()
+	other := types.FlyDigiBS2Profile()
+	cfg := types.GetDefaultConfig(false)
+	want := normalizeDeviceFanCurveStateForUnit(cfg, testCustomizedRPMCurveState(-240, 4200), unit)
+	cfg.FanCurveProfilesByDevice = map[string]types.DeviceFanCurveProfilesState{
+		deviceCurveScopeKeyForProfile(target): want,
+		deviceCurveScopeKeyForProfile(other):  testCustomizedRPMCurveState(-100, 4500),
+	}
+	loadDeviceFanCurveStateForProfile(&cfg, target, unit, true)
+	if !reflect.DeepEqual(cfg.FanCurve, want.FanCurve) || !reflect.DeepEqual(cfg.ManualGearRPM, want.ManualGearRPM) {
+		t.Fatalf("runtime did not restore the selected device's settings: %v, %v", cfg.FanCurve, cfg.ManualGearRPM)
+	}
+}
+
+func TestNativeDeviceWithSavedCurveAndMissingManualGears(t *testing.T) {
+	const unit = types.FanSpeedUnitRPM
+	target := types.FlyDigiBS3PROProfile()
+	other := types.FlyDigiBS2Profile()
+	cfg := types.GetDefaultConfig(false)
+	otherState := testCustomizedRPMCurveState(-280, 4300)
+	applyDeviceFanCurveStateForUnit(&cfg, otherState, unit)
+	savedState := testCustomizedRPMCurveState(-120, 4200)
+	savedState.ManualGearRPM = nil
+	cfg.FanCurveProfilesByDevice = map[string]types.DeviceFanCurveProfilesState{
+		deviceCurveScopeKeyForProfile(target): savedState,
+		deviceCurveScopeKeyForProfile(other):  otherState,
+	}
+
+	loadDeviceFanCurveStateForProfile(&cfg, target, unit, true)
+
+	if !reflect.DeepEqual(cfg.FanCurve, savedState.FanCurve) {
+		t.Fatalf("saved curve = %v, want %v", cfg.FanCurve, savedState.FanCurve)
+	}
+	if want := types.CloneDefaultRPMManualGearRPM(); !reflect.DeepEqual(cfg.ManualGearRPM, want) {
+		t.Fatalf("manual gears = %v, want RPM defaults %v", cfg.ManualGearRPM, want)
+	}
+}
+
+func TestNativeDeviceKeepsSecondaryCurveWhenActiveCurveIsDefault(t *testing.T) {
+	const unit = types.FanSpeedUnitRPM
+	target := types.FlyDigiBS1Profile()
+	cfg := types.GetDefaultConfig(false)
+	savedState := defaultDeviceFanCurveStateForUnit(unit)
+	customCurve := offsetCurveSpeeds(savedState.FanCurve, -120)
+	savedState.Profiles = append(savedState.Profiles, types.FanCurveProfile{ID: "custom", Name: "Custom", Curve: customCurve})
+	cfg.FanCurveProfilesByDevice = map[string]types.DeviceFanCurveProfilesState{
+		deviceCurveScopeKeyForProfile(target):                                                savedState,
+		deviceCurveScopeKeyForTransportProfileID(target.Transport, types.LegacyRPMProfileID): testCustomizedRPMCurveState(-240, 4200),
+	}
+
+	loadDeviceFanCurveStateForProfile(&cfg, target, unit, false)
+
+	if cfg.ActiveFanCurveProfileID != savedState.ActiveID || len(cfg.FanCurveProfiles) != 2 ||
+		!reflect.DeepEqual(cfg.FanCurveProfiles[1].Curve, customCurve) {
+		t.Fatalf("device's saved profiles were replaced: %+v", cfg.FanCurveProfiles)
+	}
+}
+
+func TestBlackSharkBRB02KeepsFactoryGearCurves(t *testing.T) {
+	const unit = types.FanSpeedUnitRPM
+	target := types.BlackSharkBRB02Profile()
+	other := types.FlyDigiBS1Profile()
+	cfg := types.GetDefaultConfig(false)
+	otherState := testCustomizedRPMCurveState(-200, 4200)
+	applyDeviceFanCurveStateForUnit(&cfg, otherState, unit)
+	cfg.FanCurveProfilesByDevice = map[string]types.DeviceFanCurveProfilesState{
+		deviceCurveScopeKeyForProfile(other): otherState,
+	}
+
+	loadDeviceFanCurveStateForProfile(&cfg, target, unit, true)
+
+	if len(cfg.FanCurveProfiles) != 4 {
+		t.Fatalf("BRB02 received %d curve profiles, want four factory gears", len(cfg.FanCurveProfiles))
+	}
+	for i, profile := range cfg.FanCurveProfiles {
+		if profile.ID != types.BlackSharkGearCurveProfileID(i+1) || len(profile.Curve) != 4 {
+			t.Fatalf("BRB02 gear %d: %+v", i+1, profile)
+		}
+	}
+}
