@@ -4,16 +4,16 @@ FanControl 是面向 Windows 的多设备散热控制工具，用于连接和控
 
 FanControl is a Windows tool for controlling external coolers, fan controllers, and DIY boards. It provides device discovery, fan curves, manual speed control, plugins, an online plugin/theme store, tray operation, and configuration migration.
 
-当前版本内置 Slim 压风散热器 Pro、飞智（FlyDigi）BS 系列和黑鲨（Black Shark）风神 Pro 的设备档案。WiFi 与虚拟串口/COM 仍可通过兼容模式手动配置；黑鲨风神 Pro 仅支持 USB 有线和 BLE。
+当前版本内置 Slim 压风散热器 Pro、飞智（FlyDigi）BS 系列、黑鲨（Black Shark）风神（BRB03）与风神 Pro 的设备档案，并支持在「设备管理 → 获取更多设备」按需安装 HKC F50 Pro 等外置设备驱动。WiFi 与虚拟串口/COM 仍可通过兼容模式手动配置；黑鲨风神系列仅支持 USB 有线和 BLE。
 
-The current build includes profiles for Slim 压风散热器 Pro, FlyDigi BS-series devices, and Black Shark Fengshen Pro. WiFi and virtual serial/COM remain available through compatibility mode; Black Shark Fengshen Pro supports USB wired and BLE only.
+The current build includes profiles for Slim 压风散热器 Pro, FlyDigi BS-series devices, Black Shark Fengshen (BRB03), and Black Shark Fengshen Pro, plus on-demand external device drivers (such as HKC F50 Pro) under **Device Management → Get More Devices**. WiFi and virtual serial/COM remain available through compatibility mode; Black Shark Fengshen models support USB wired and BLE only.
 
 [下载最新版 / Download latest](https://github.com/Eureka-o/FanControlPortable/releases/latest)
 
 ## 适用范围 / Scope
 
 - 系统 / System：Windows 10 或 Windows 11（64 位） / Windows 10 or Windows 11 (64-bit).
-- 内置设备 / Built-in devices：Slim 压风散热器 Pro、飞智（FlyDigi）BS1/BS2/BS2PRO/BS3/BS3PRO、黑鲨（Black Shark）风神 Pro。
+- 内置设备 / Built-in devices：Slim 压风散热器 Pro、飞智（FlyDigi）BS1/BS2/BS2PRO/BS3/BS3PRO、黑鲨（Black Shark）风神（BRB03）、黑鲨（Black Shark）风神 Pro。
 - 兼容设备 / Compatibility devices：WiFi 与虚拟串口/COM 设备可手动添加地址或扫描发现 / WiFi and virtual serial/COM devices can be added manually or discovered by scanning.
 - 插件 / Plugins：内置轻量扩展与官方「插件市场」（提供 RTSS OSD 叠加层转速显示、HP OMEN 笔记本控制等扩展），支持独立启停、本地包导入与按需安装 / Built-in extensions and the Official Plugin Store (including RTSS OSD overlay telemetry and HP OMEN laptop control), supporting toggling, local `.zip` import, and on-demand installation.
 - 外置设备驱动 / External device drivers：在设备管理中安装或导入，存放于 `device-drivers/`。升级时会迁移旧目录中兼容的设备驱动，已有的新目录版本优先。PawnIO 安装组件位于 `drivers/PawnIO/` / Install or import external drivers in Device Management. Compatible packages migrate to `device-drivers/` on upgrade, with existing packages in that folder taking precedence. PawnIO installers are kept in `drivers/PawnIO/`.
@@ -30,8 +30,10 @@ FanControl loads the matching transport, speed unit, curves, and capabilities fr
 | Slim 压风散热器 Pro | WiFi | 百分比 / Percent | 速度读取与下发、曲线控制、IP 查找、动态 IP 兼容、智能启停 / Speed read/write, curve control, IP discovery, dynamic-IP compatibility, smart start/stop |
 | 飞智（FlyDigi）BS1 | BLE | RPM | 速度读取与下发、手动挡位、通电自启 / Speed read/write, manual gears, power-on start |
 | 飞智（FlyDigi）BS2 / BS2PRO / BS3 / BS3PRO | HID | RPM | 速度读取与下发、手动挡位、挡位灯、灯光、亮度、通电自启、智能启停 / Speed read/write, manual gears, gear indicator, lighting, brightness, power-on start, smart start/stop |
+| 黑鲨（Black Shark）风神（BRB03） | BLE / USB 有线 / USB wired | RPM | 速度读取与下发、四点温控曲线、CPU/GPU 温度同步、灯效模式、供电不足提示 / Speed read/write, 4-point curve sync, CPU/GPU temperature sync, RGB lighting modes, insufficient-power alert |
 | 黑鲨（Black Shark）风神 Pro | BLE | RPM | 速度读取与下发、灯光、亮度、屏幕图片上传（速度较慢） / Speed read/write, lighting, brightness, screen image upload (slower) |
 | 黑鲨（Black Shark）风神 Pro | USB 有线 / USB wired | RPM | 速度读取与下发、灯光、亮度、屏幕图片上传 / Speed read/write, lighting, brightness, screen image upload |
+| HKC F50 Pro（外置驱动 / External driver） | HID | RPM 显示 / PWM 控速 | 真实 RPM 回读与展示、0%–100%（0.1% 精度）PWM 曲线/固定转速/手动档位、0% 停转与 20% 起转保护 / Real RPM telemetry, 0%–100% (0.1% step) PWM curve/fixed/manual gear control, 0% fan stop & 20% start floor |
 
 飞智和黑鲨设备会优先通过内置档案自动匹配。点击设置页的「扫描设备」后，软件会扫描原生 HID/BLE/USB 设备；开启兼容模式后，还会扫描 WiFi 和虚拟串口/COM 设备。
 
@@ -39,8 +41,8 @@ FlyDigi and Black Shark devices are matched through built-in profiles first. The
 
 ## 下载文件 / Downloads
 
-- `FanControl-3.0.0-amd64-installer.exe`：安装版，升级时保留已有配置 / Installer; preserves existing configuration during upgrades.
-- `FanControl-3.0.0-portable.zip`：便携版，解压后运行 `FanControl.exe` / Portable package; extract and run `FanControl.exe`.
+- `FanControl-3.1.0-amd64-installer.exe`：安装版，升级时保留已有配置 / Installer; preserves existing configuration during upgrades.
+- `FanControl-3.1.0-portable.zip`：便携版，解压后运行 `FanControl.exe` / Portable package; extract and run `FanControl.exe`.
 
 首次启动时如 Windows 弹出权限确认，请选择允许。软件可能需要管理员权限读取硬件温度或安装温度读取组件。
 
@@ -68,12 +70,12 @@ When Windows asks for permission on first launch, allow it. Administrator access
 
 ## 最新版本 / Latest version
 
-当前构建版本：`3.0.0` / Current build: `3.0.0`
+当前构建版本：`3.1.0` / Current build: `3.1.0`
 
-- 新增「插件与扩展」及官方「插件市场」，支持启停管理、日志查看、本地 `.zip` 导入与多镜像下载回退，首发提供 **RTSS OSD** 屏幕转速显示与 **HP OMEN** 双风扇/性能功耗控制插件 / Added Plugins & Extensions and the Official Plugin Store with toggles, logs, local `.zip` import, multi-mirror fallback, and launch plugins for **RTSS OSD** and **HP OMEN**.
-- 将 9 套官方自定义主题从安装包中拆分为按需获取，新增「主题管理」与「主题市场」支持筛选、一键更新与免重启切换，减小安装包与便携包体积 / Decoupled the 9 official custom themes into on-demand downloads via Theme Management and Theme Store with filtering, batch updates, hot-switching, and smaller distribution packages.
-- 重构仅监控模式双栏首页（内置 60 秒功耗变化折线与完整历史面板），对齐正常模式半圆仪表盘与独显休眠上方提示，并新增曲线节点微调、整体微调、步进吸附、`Ctrl+Z` 撤销、低转速提示、方案管理升级及一键将学习偏移应用到曲线 / Redesigned the Monitor-Only homepage with 60-second power trends and integrated history, aligned Normal-mode gauges with above-dial GPU sleep notices, and added point tuning, global shift, snap-to-step, `Ctrl+Z` undo, low-RPM guidance, upgraded profile management, and applying learned offsets to curves.
-- 新增独显休眠功耗单位保留与按需传感器探测、菜单防截断及折叠动效，修复休眠唤醒无法调速与退出后温度辅助进程残留问题，并精简安装与卸载等待流程 / Preserved `0 W` units on sleeping dGPUs with on-demand sensor probing, added non-clipping menus and collapse transitions, fixed sleep-resume fan control recovery and clean helper shutdown on exit, and streamlined install/uninstall flows.
+- 引入轻量化外置设备驱动架构并与插件市场分离，在「设备管理 → 获取更多设备」上线 **HKC F50 Pro** 外置 HID 驱动（全界面真实 RPM 显示 + 0%–100% PWM 控速），并新增内置 **黑鲨风神（BRB03）** USB/BLE 支持 / Added a lightweight external device driver architecture separate from the Plugin Store, launched the on-demand **HKC F50 Pro** HID driver (real RPM display with 0%–100% PWM control), and added built-in USB/BLE support for **Black Shark BRB03**.
+- 重构在线市场目录新鲜度竞速与镜像/源站并发下载（支持代理与直连同步竞速及异常自动切换），修复第三方 CDN 缓存滞后导致新设备刷新不出的问题 / Rebuilt marketplace catalog freshness racing and concurrent mirror/origin downloads (with proxy+direct racing and automatic failover), preventing stale CDN caches from hiding newly published items.
+- 新增「离电启动仅监控（节能）」，将默认窗口材质调整为 Mica（离电自动降级 Acrylic），并升级温度采集辅助进程的独显分级休眠检测与按负载内存回收 / Added **Battery launch monitor-only**, switched the default backdrop to Mica (with battery Acrylic fallback), and upgraded TempBridge dGPU sleep detection and load-aware memory trimming.
+- 历史记录改用带校验的增量日志写入并拆分历史视图组件，优化黑鲨屏幕预设缩略图懒加载、Windows 通知与重连/唤醒恢复稳定性 / Switched history persistence to an integrity-checked append-only journal, decoupled the history view, added lazy thumbnail loading for Black Shark screen presets, and hardened notifications and sleep-wake recovery.
 
 完整记录请查看 [GitHub Releases](https://github.com/Eureka-o/FanControlPortable/releases) 或 [docs/release-notes/](docs/release-notes/)。
 
