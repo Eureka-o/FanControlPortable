@@ -28,9 +28,15 @@ temp/LibreHardwareMonitor/
 *.zip
 
 # Local Codex/project memory
+AGENTS.md
+CLAUDE.md
+GEMINI.md
 MEMORY_INDEX.md
 SKILL_ROUTER_MEMORY.md
 .codegraph/
+/docs/codex-handoffs/
+/docs/fancontrol-diy-platform-checklist.md
+/docs/superpowers/
 
 # Agent/IDE scratch (not part of the product)
 .workbuddy/
